@@ -34,7 +34,7 @@
     targets.forEach((target) => observer.observe(target));
   }
 
-  // Soft violet light that follows the pointer across cards.
+  // Soft green light that follows the pointer across cards.
   if (window.matchMedia("(hover: hover)").matches) {
     document.querySelectorAll(".card").forEach((card) => {
       card.addEventListener("pointermove", (event) => {
