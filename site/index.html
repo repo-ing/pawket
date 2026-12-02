@@ -11,22 +11,112 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://repo-ing.github.io/pawket/">
 <meta property="og:image" content="https://repo-ing.github.io/pawket/pawket-logo-320.png">
+<meta name="theme-color" content="#09090a">
 <link rel="icon" href="pawket-logo-320.png">
-<link rel="stylesheet" href="theme.css?v=linear-steps">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Instrument+Serif:ital@1&display=swap">
+<link rel="stylesheet" href="theme.css?v=sage2">
+<script src="site.js?v=sage2" defer></script>
 </head>
-<body><nav aria-label="Main"><a class="brand" href="./"><img src="pawket-logo-320.png" alt="" width="32" height="32">Pawket</a><div class="navlinks"><a href="#first-download">How it works</a><a href="https://github.com/repo-ing/pawket">GitHub ↗</a></div></nav>
+<body>
+<nav aria-label="Main">
+  <a class="brand" href="./"><img src="pawket-logo-320.png" alt="" width="32" height="32">Pawket</a>
+  <div class="navlinks">
+    <a href="#first-download">How it works</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/repo-ing/pawket">GitHub <span aria-hidden="true">↗</span></a>
+  </div>
+</nav>
+
 <main>
-<header><div><h1>Save a link as<br><span>MP3 or MP4.</span></h1>
-<p>Paste a video link. Get the video or just the audio. No account needed.</p>
-<div class="actions"><a href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe">Download for Windows</a><a href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip">Download for Mac</a><a href="iphone/">Get Pawket for iPhone</a></div></div>
-<figure><figcaption><span class="lights" aria-hidden="true">● ● ●</span>Pawket</figcaption><img src="picker.png" width="820" height="625" alt="Pawket with Audio and MP3 selected"></figure></header>
-<section id="first-download"><h2>How it works</h2><ol class="steps">
-<li><div class="shot"><img src="paste.png" width="786" height="96" alt="A video link in Pawket’s link field"></div><h3>Paste a link.</h3><p>Copy a public video link and click Find media.</p></li>
-<li><div class="shot"><img src="choose.png" width="752" height="174" alt="Audio selected with MP3 and bitrate options"></div><h3>Pick your file.</h3><p>Choose MP4 for video or MP3 for audio.</p></li>
-<li><div class="shot"><img src="save.png" width="778" height="145" alt="The downloaded file in Pawket’s download list"></div><h3>Hit Save.</h3><p>Find the file in your browser’s Downloads.</p></li>
-</ol></section>
-<section id="install"><details><summary>Installation and supported links</summary>
-<p><strong>Windows 10 or 11 (64-bit Intel or AMD):</strong> Open the installer and choose Finish. <strong>Mac (M1 or newer, macOS 14+):</strong> Open the ZIP and double-click Pawket. Both include the media tools.</p>
-<p>On iPhone, install a-Shell mini and the SW-DLT shortcut to save supported video links on the phone. On desktop, public YouTube Shorts and Instagram Reels are supported. Some posts require login. DRM-protected videos and live streams are unsupported.</p>
-<a href="https://github.com/repo-ing/pawket/releases/latest">Other downloads</a> · <a href="https://github.com/repo-ing/pawket/actions/runs/46078348988">Windows install test</a> · <a href="https://github.com/repo-ing/pawket/blob/main/docs/GUIDE.md">Developer guide</a></details></section>
-</main><footer><span>Pawket by repo.ing</span><a href="https://github.com/repo-ing/pawket/releases">GitHub releases</a></footer></body></html>
+<header class="hero">
+  <div class="hero-copy">
+    <p class="eyebrow" style="--i:0"><span class="pulse" aria-hidden="true"></span>Open source · Windows, Mac and iPhone</p>
+    <h1 style="--i:1">Save a link as <em>MP3 or MP4.</em></h1>
+    <p class="lede" style="--i:2">Paste a video link. Get the video or just the audio. No account needed.</p>
+    <div class="actions" style="--i:3">
+      <a class="primary" data-os="windows" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 1.5h6v6h-6zM8.5 1.5h6v6h-6zM1.5 8.5h6v6h-6zM8.5 8.5h6v6h-6z" fill="currentColor"/></svg>Download for Windows</a>
+      <a data-os="mac" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="7.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M1 13h14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Download for Mac</a>
+      <a data-os="iphone" href="iphone/"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.2" y="1.5" width="7.6" height="13" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7 12.4h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Get Pawket for iPhone</a>
+    </div>
+    <ul class="facts" style="--i:4">
+      <li>No account</li>
+      <li>Saved on your computer</li>
+      <li>MP4 video or MP3 audio</li>
+    </ul>
+  </div>
+  <div class="stage">
+    <figure class="window">
+      <figcaption><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>Pawket</figcaption>
+      <img src="picker.png" width="722" height="531" alt="Pawket with Audio and MP3 selected" fetchpriority="high">
+    </figure>
+  </div>
+</header>
+
+<section id="first-download" aria-labelledby="how-title">
+  <div class="section-head reveal">
+    <p class="kicker">How it works</p>
+    <h2 id="how-title">Link in. <em>File out.</em></h2>
+  </div>
+  <ol class="steps">
+    <li class="step reveal">
+      <div class="step-copy"><span class="num" aria-hidden="true">01</span><h3>Paste a link.</h3><p>Copy a public video link and click Find media.</p></div>
+      <div class="shot"><img src="paste.png" width="720" height="110" loading="lazy" alt="A video link in Pawket’s link field"></div>
+    </li>
+    <li class="step reveal">
+      <div class="step-copy"><span class="num" aria-hidden="true">02</span><h3>Pick your file.</h3><p>Choose MP4 for video or MP3 for audio.</p></div>
+      <div class="shot"><img src="choose.png" width="694" height="162" loading="lazy" alt="Audio selected with MP3 and bitrate options"></div>
+    </li>
+    <li class="step reveal">
+      <div class="step-copy"><span class="num" aria-hidden="true">03</span><h3>Hit Save.</h3><p>Find the file in Downloads/Pawket.</p></div>
+      <div class="shot"><img src="save.png" width="718" height="120" loading="lazy" alt="The downloaded file in Pawket’s download list"></div>
+    </li>
+  </ol>
+</section>
+
+<section id="install" aria-labelledby="install-title">
+  <div class="section-head reveal">
+    <p class="kicker">Installation and supported links</p>
+    <h2 id="install-title">Pick your <em>platform.</em></h2>
+  </div>
+  <div class="platforms">
+    <article class="platform card reveal">
+      <p class="req">Windows 10 or 11 · 64-bit Intel or AMD</p>
+      <h3>Windows</h3>
+      <p>Open the installer and choose Finish. The media tools are included.</p>
+      <a class="go" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe">Pawket-Setup.exe <span aria-hidden="true">↓</span></a>
+    </article>
+    <article class="platform card reveal">
+      <p class="req">M1 or newer · macOS 14+</p>
+      <h3>Mac</h3>
+      <p>Open the ZIP and double-click Pawket. The media tools are included.</p>
+      <a class="go" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip">Pawket-for-Mac.zip <span aria-hidden="true">↓</span></a>
+    </article>
+    <article class="platform card reveal">
+      <p class="req">a-Shell mini · SW-DLT shortcut</p>
+      <h3>iPhone</h3>
+      <p>Install a-Shell mini and the SW-DLT shortcut to save supported video links on the phone.</p>
+      <a class="go" href="iphone/">Open the iPhone page <span aria-hidden="true">→</span></a>
+    </article>
+  </div>
+  <div class="support reveal">
+    <p><strong>Supported links.</strong> On desktop, public YouTube Shorts and Instagram Reels are supported. Some posts require login. DRM-protected videos and live streams are unsupported.</p>
+    <p class="more"><a href="https://github.com/repo-ing/pawket/releases/latest">Other downloads</a><a href="https://github.com/repo-ing/pawket/actions/runs/46078348988">Windows install test</a><a href="https://github.com/repo-ing/pawket/blob/main/docs/GUIDE.md">Developer guide</a></p>
+  </div>
+</section>
+
+<section class="closer reveal" aria-labelledby="closer-title">
+  <img src="pawket-logo-320.png" alt="" width="112" height="112" loading="lazy">
+  <h2 id="closer-title">Paste. Pick. <em>Save.</em></h2>
+  <div class="actions">
+    <a class="primary" data-os="windows" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe">Download for Windows</a>
+    <a data-os="mac" href="https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip">Download for Mac</a>
+    <a data-os="iphone" href="iphone/">Get Pawket for iPhone</a>
+  </div>
+</section>
+</main>
+
+<footer><span>Pawket by repo.ing</span><a href="https://github.com/repo-ing/pawket/releases">GitHub releases</a></footer>
+</body>
+</html>
