@@ -1,5 +1,8 @@
-//! One yt-dlp process: its own process group, bounded output, and cleanup
-//! of the whole group (including FFmpeg children) on every early exit.
+//! One yt-dlp process with bounded output and early-exit cleanup.
+//!
+//! On Unix, a dedicated process group includes descendants such as FFmpeg.
+//! On Windows, kill_on_drop stops yt-dlp itself; descendant termination is
+//! not guaranteed.
 
 use crate::{PawketError, Result};
 use std::{process::ExitStatus, time::Duration};
@@ -62,7 +65,7 @@ impl Run {
     }
 
     /// Wait for a process whose output has closed. A process that lingers
-    /// past `limit` is stopped (with its group) when `self` is dropped.
+    /// past `limit` is stopped (with its Unix process group) when `self` is dropped.
     pub(crate) async fn finish(mut self, limit: Duration) -> Result<ExitStatus> {
         let status = timeout(limit, self.child.wait())
             .await

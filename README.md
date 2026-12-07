@@ -22,9 +22,21 @@ Paste a YouTube link and click **Save MP3**. You can save the video as MP4 too.
 
 The Windows installer and Apple silicon Mac app include the media tools. Pawket opens in your web browser. On Windows, leave the Pawket window running while you download.
 
+### Command-line install on macOS or Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/repo-ing/pawket/main/install.sh | sh
+```
+
+The installer prints a **Start it** command with the full installed path, so you can open Pawket immediately even if `~/.local/bin` is not on your PATH. These portable builds use separately installed media tools; see the [installation guide](docs/GUIDE.md#install).
+
+Use `PAWKET_INSTALL_DIR` and `PAWKET_BIN_DIR` to choose other folders. The installer preserves unrelated files in an existing managed install and refuses to replace another program named `pawket`. `PAWKET_ZIP` accepts a trusted release ZIP you already downloaded; automatic release downloads are checked against `SHA256SUMS`.
+
 ## Update Pawket
 
 Quit Pawket first. On Windows, run the latest **Pawket-Setup.exe**. On an Apple silicon Mac, unzip the latest **Pawket-for-Mac.zip**, drag **Pawket.app** into the same Applications folder as your current copy, and choose **Replace**. Open that copy to use the update. [Latest release and downloads](https://github.com/repo-ing/pawket/releases/latest)
+
+If you used the command-line installer, quit Pawket and run it again with the same folder settings. It checks the new program before replacing the current copy and restores the previous install if the replacement fails. Your existing downloads, history and settings are preserved.
 
 ## Save your first file
 

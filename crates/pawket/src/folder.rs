@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -105,51 +104,17 @@ impl Folder {
     }
 }
 
-pub(crate) fn keep(source: &Path, directory: &Path, filename: &str) -> io::Result<String> {
-    let name = Path::new(filename);
-    if name.file_name() != Some(OsStr::new(filename)) || filename.is_empty() {
-        return Err(io::Error::other("Invalid media filename"));
-    }
-    let mut tmp = NamedTempFile::new_in(directory)?;
-    io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
-    tmp.as_file().sync_all()?;
-    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
-    let suffix = name
-        .extension()
-        .map(|x| format!(".{}", x.to_string_lossy()))
-        .unwrap_or_default();
-    for number in 1u32.. {
-        let candidate = if number == 1 {
-            filename.to_owned()
-        } else {
-            format!("{stem} ({number}){suffix}")
-        };
-        match tmp.persist_noclobber(directory.join(&candidate)) {
-            Ok(_) => return Ok(candidate),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => tmp = e.file,
-            Err(e) => return Err(e.error),
-        }
-    }
-    Err(io::Error::other("Too many files with this name"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn saves_survive_restart_and_colliding_names() -> io::Result<()> {
+    fn chosen_folder_survives_restart_and_reports_unavailable_storage() -> io::Result<()> {
         let config = tempfile::tempdir()?;
         let library = tempfile::tempdir()?;
         Folder::new(config.path()).remember(library.path())?;
-        let source = config.path().join("input");
-        fs::write(&source, b"first")?;
         let path = Folder::new(config.path()).destination()?;
-        assert_eq!(keep(&source, &path, "clip.mp4")?, "clip.mp4");
-        fs::write(&source, b"second")?;
-        assert_eq!(keep(&source, &path, "clip.mp4")?, "clip (2).mp4");
-        assert_eq!(fs::read(path.join("clip.mp4"))?, b"first");
-        assert_eq!(fs::read(path.join("clip (2).mp4"))?, b"second");
+        assert_eq!(path, library.path());
         drop(library);
         assert!(Folder::new(config.path()).destination().is_err());
         Ok(())

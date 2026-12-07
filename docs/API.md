@@ -85,17 +85,37 @@ Starts a download that keeps running after the request returns. Same body as `/v
 {"url":"https://example.org/media/video.mp4","format_id":"opaque-inspection-format-id","client":"web"}
 ```
 
-A bad link or unknown format is rejected here, before anything is queued. Otherwise the response is `{"id":"…","jobs":[…]}`. At most three transfers run at once; further jobs are `queued`. More than 12 queued or running jobs returns `busy`.
+A bad link or unknown format is rejected here, before anything is queued. Otherwise the response is `{"id":"…","jobs":[…]}`. At most three transfers run at once; further jobs are `queued`. Twelve queued or running jobs fill the queue, and further submissions return `busy`. Admission and saving the job intention happen atomically. One-shot requests that need an inspection also use a work slot and may return `busy` while all three slots are occupied; an existing inspection plan can still be queued.
+
+Set `"save_to_folder":true` to save to the locally configured Pawket folder without requiring a browser download. This does not accept a filesystem path. The final copy never overwrites an existing file.
 
 ## GET /v1/jobs
 
 Requires `X-Pawket-Token`. Returns jobs newest first:
 
 ```json
-{"jobs":[{"id":"…","title":"Clip","source_url":"https://example.org/media/video.mp4","label":"1280×720","client":"web","status":"running","bytes_done":4063223,"bytes_total":14601970,"delivered":false}]}
+{"jobs":[{"id":"…","title":"Clip","source_url":"https://example.org/media/video.mp4","label":"1280×720","client":"web","status":"running","bytes_done":4063223,"bytes_total":14601970,"delivered":false,"cancellable":true,"retryable":false}]}
 ```
 
-`status` is `queued`, `running`, `done` or `failed`. `bytes_total` is `null` when the source states no size. A `done` job adds `filename` and `url` (the ticketed `/v1/files/…` link). A `failed` job adds `error` with `code` and `message`. Finished jobs expire with their file after 30 minutes, and the list keeps at most 30. Jobs are held in memory and do not survive an engine restart. Poll about twice a second while anything is active.
+`status` is `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`. `bytes_total` is `null` when the source states no size or the attempt is no longer active. A `done` job adds `filename`; a prepared browser download also has a ticketed `url`, while a completed local-folder save has `delivered:true` and needs no URL. Errors contain `code` and `message`. Use the returned `cancellable` and `retryable` booleans to enable actions instead of guessing from status alone. Poll about twice a second while anything is active.
+
+Job metadata survives restarts in `jobs.json` in the engine's state directory. The list retains at most 30 jobs and evicts the oldest finished entries first; it never drops active work to make room. The journal is replaced atomically, synced, bounded to 1 MiB, and protected by an exclusive operating-system lock. A second engine using the same state directory refuses to start rather than overwriting another engine's queue. A malformed journal is left unchanged and reported as a startup error.
+
+On startup, queued/running work becomes `interrupted`; nothing automatically downloads. Completed local files remain `done` if their recorded path still exists. Temporary prepared files and their tickets are never restored: these jobs become `interrupted` with `prepared_file_expired`. A job interrupted during final publication is marked `save_unconfirmed`; ask the user to check their folder before retrying because a file may already have been written. Session files still expire after 30 minutes or earlier retention eviction, independently of retained job metadata.
+
+The journal stores the original pasted source link (including its query string), title, selected-format identity and final local path when applicable. URL fragments are removed. It does not store extracted/signed CDN URLs, browser cookies, pairing tokens, inspection-plan IDs, or download tickets. Source-media identities are stored as SHA-256 fingerprints. A directly pasted signed media link is still an original source link and is retained locally; expired links require the user to supply a fresh link.
+
+## POST /v1/jobs/{id}/cancel
+
+Requires `X-Pawket-Token`; no request body is needed. Cancels queued or running work and returns `{"id":"…","jobs":[…]}` after Pawket has stopped the attempt and cleaned up its private partial files. Cancellation drops active network/encoding futures. On Linux and macOS, cancellation stops yt-dlp's process group, including FFmpeg children. On Windows, Pawket terminates the main yt-dlp process; termination of its child processes is not guaranteed. Local copying checks cancellation between chunks and is awaited before acknowledging cancellation. Final publication and cancellation are serialized, so a cancelled attempt cannot later report success or publish a local copy. If completion has already won that race, this returns `409 job_not_actionable` and the job stays `done`.
+
+## POST /v1/jobs/{id}/retry
+
+Requires `X-Pawket-Token`; no request body is needed. A failed, cancelled or interrupted job can be manually retried once its previous attempt has stopped. The same job ID is queued with fresh progress and a new internal attempt number. The response is `{"id":"…","jobs":[…]}`. This is a fresh download, not byte-range resume, and there is no automatic retry loop.
+
+When its slot opens, the retry reinspects the original source and matches the saved provider, media identity and format choices. Changed, unavailable or ambiguous selections fail with `format_unavailable` and require the user to Find media again. Playlist entry identity is checked independently of its old index. Quick MP3/original-audio intentions are retained; for playlists and ordinary pages, quick retries still identify the originally chosen item. Single-YouTube-video fast shortcuts resolve their audio again at download time. An expired inspection-plan ID is never replayed and no saved CDN URL is fetched directly. Local-folder retries use the currently configured Pawket folder.
+
+Both actions return `404 job_not_found` for a missing row, `409 job_not_actionable` for an incompatible state, `409 job_stopping` while cleanup or engine shutdown is in progress, `429 busy` when the queue is full, and `500 storage_error` if the required state transition could not be saved. A failed persistence operation is not acknowledged as accepted or cancelled.
 
 ## POST /v1/jobs/{id}/delivered
 
@@ -103,7 +123,7 @@ Claims a finished file for one browser and returns `{"claimed":true}` to the fir
 
 ## POST /v1/jobs/clear
 
-Forgets finished jobs. Jobs still downloading are kept.
+Durably forgets done, failed, cancelled and interrupted jobs. Queued/running jobs are kept. This does not delete files the user has already saved.
 
 ## GET /v1/history
 
@@ -131,4 +151,4 @@ Retrieves a prepared file as `application/octet-stream` with an attachment filen
 
 Clients should show the message and use the code for branching. Codes include `pairing_required`, `invalid_url`, `blocked_address`, `unsupported_source`, `unsupported_provider` (unsupported providers and link types), `source_unavailable` (protected, deleted or media-less X posts), `rate_limited` (source returned HTTP 429), `format_unavailable`, `inspection_required`, `inspection_expired`, `too_large`, `not_media`, `converter_unavailable`, `conversion_failed`, and `proxy_unsupported`. Expected cases include pairing required, invalid/blocked URLs, unsupported inputs, unsupported proxy transport, unavailable formats, oversized files, storage failures, and a busy engine. The UI does not fake success or download progress percentages.
 
-Jobs that survive an engine restart, cancelling a job, background notifications, remote authentication, streamable HTTP MCP, and cloud storage are outside v0.2.
+Automatic retries, byte-range resume, background notifications, remote authentication, streamable HTTP MCP, and cloud storage are outside this release. Restart recovery retains intentions and offers manual retry.

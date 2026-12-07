@@ -233,17 +233,23 @@ h1 {
 .jobs { border-top: 1px solid var(--line); }
 .jobs-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 0 18px; }
 .jobs h2 { font-size: 13px; font-weight: 500; color: var(--muted); }
-.jobs-list { margin: 0; padding: 0 0 6px; list-style: none; }
+.jobs-list { margin: 0; padding: 0 0 6px; list-style: none; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
 .job { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; padding: 10px 18px; }
 .job strong { grid-column: 1 / -1; font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job progress { grid-column: 1 / -1; width: 100%; height: 4px; appearance: none; -webkit-appearance: none; border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
 .job progress::-webkit-progress-bar { background: rgba(255, 255, 255, 0.08); }
 .job progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; transition: width 0.3s linear; }
 .job progress::-moz-progress-bar { background: var(--accent); }
-.job span { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.job span { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.job-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.job-action { min-height: 32px; padding: 5px 11px; border: 1px solid var(--line-strong); border-radius: 7px; background: transparent; color: var(--text-2); font: inherit; font-size: 12.5px; cursor: pointer; }
+.job-action:hover { color: var(--text); border-color: var(--accent); }
+.job-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.job-action:disabled { opacity: .55; cursor: wait; }
 .job a { color: var(--text-2); font-size: 12.5px; border-bottom: 1px solid var(--line-strong); }
 .job a:hover { color: var(--text); }
 .job[data-status="failed"] span { color: var(--error); }
+.job[data-status="interrupted"] span { color: var(--text-2); }
 
 /* Recent downloads */
 .history { max-width: 720px; margin: -48px auto 72px; }

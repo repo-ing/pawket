@@ -51,6 +51,16 @@ The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public em
 - **Right-click.** With the extension installed, right-click any page, link, video or image and choose **Save with Pawket**. A small Pawket window opens with the link already looked up.
 - **Background downloads with progress.** **Save file** hands the download to the engine and shows a progress bar under the link bar. You can look up another link, or close the page or popup, while it runs. Desktop saves go to your Pawket folder even if you close the page and leave the engine running. The Chrome extension uses browser Downloads. Up to three downloads run at once; the rest wait their turn.
 
+### Cancel, retry and restart
+
+Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** once the previous attempt has stopped. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find media** to choose again.
+
+Pawket remembers recent jobs in its local state folder. Restarting with that same folder brings unfinished jobs back as **Interrupted**. Nothing starts downloading automatically: choose **Retry** for the files you still want. Reload the local Pawket page after a restart; the Chrome extension needs the new pairing code from **Connection**.
+
+Completed saves in your Pawket folder stay complete while those files remain in place. A file only prepared for browser download belongs to the old session and may need Retry after a restart or expiry. Check your browser's Downloads first if you might already have saved it. If Pawket stopped while copying a file to your folder, its row also asks you to check that folder before retrying because a copy may already exist.
+
+On Linux and macOS, cancellation stops yt-dlp's process group, including FFmpeg children. On Windows, Pawket terminates the main yt-dlp process; termination of its child processes is not guaranteed.
+
 ## Releases
 
 Each release has ZIPs for macOS (Apple silicon and Intel), Linux and Windows, plus `SHA256SUMS`. A ZIP contains the `pawket` program, a double-click launcher, `START.md` and the Chrome extension. `install.sh` downloads the right ZIP, checks it against `SHA256SUMS` and links `pawket` into `~/.local/bin`.
@@ -127,7 +137,7 @@ The repository includes a ready-to-load `extension` directory with the compiled 
 5. Open the extension, open **Connection**, and save that pairing code.
 6. Open an X post (or another supported page) and click the Pawket icon. The current tab URL is filled in. Inspect, choose a file, and save.
 
-The pairing code changes when the native engine restarts. If replacing an earlier build, load the updated Pawket extension and pair it again; the application name and local pairing namespace changed. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. If you loaded the extension before the right-click item existed, reload it at `chrome://extensions`. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. Downloads in progress do not survive an engine restart.
+The pairing code changes when the native engine restarts. Reload the local Pawket page, copy its new code from **Connection**, and pair the extension again. When updating, also reload the updated extension at `chrome://extensions`. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. If the engine itself restarts, unfinished jobs are remembered as **Interrupted** and await an explicit **Retry**. See [Cancel, retry and restart](#cancel-retry-and-restart).
 
 ## Agent MCP
 
@@ -193,6 +203,7 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 - HTML and X embed JSON are capped at 2 MiB and X HLS playlists (read only to detect audio) at 64 KiB.
 - Original bytes are streamed to a temporary file and committed without overwriting an existing destination.
 - The local HTTP API checks Host, Origin, and its pairing token; completed file links use unguessable download tickets.
+- Queue recovery stores the original pasted link, including its query string, selected-format identity and final local path when applicable. The queue does not store extracted CDN links, cookies, pairing codes or download tickets. A signed media link pasted directly is still an original source link and is retained locally; if it expires, paste a fresh link.
 - There are no analytics, external font requests, cloud accounts, or hard-coded API keys. Logins are opt-in: only `--cookies-from-browser` or `--cookies` hands yt-dlp your sessions.
 - Outbound proxy transport is intentionally unsupported until it can preserve destination validation. Do not remove a required proxy to work around this limit.
 - Rust/WASM is subject to browser platform rules. Chrome still requires a JSON manifest, HTML, and JavaScript entry-point/binding glue.
@@ -217,6 +228,6 @@ Offline tests use real X responses saved on 2026-11-06 in `crates/pawket-core/te
 
 ## Next implementation milestone
 
-Keep the UI small. Next candidates: recording live streams after they end; a visual check of the picker in the Chrome extension popup; a tested login flow with a real browser profile; job persistence before background Chrome notifications; and authenticated hosted operation before exposing the API publicly.
+Keep the UI small. The queue now remembers jobs and offers Cancel and manual Retry. Next candidates: picker and login checks in a real Chrome profile; background completion notifications; and authenticated hosted operation before exposing the API publicly. Automatic retries and byte-range resume remain outside this release.
 
 See [docs/PRODUCT.md](PRODUCT.md) for the locked product direction.

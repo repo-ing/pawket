@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::history::{History, HistoryEntry};
-use crate::jobs::{JobStatus, JobStore, JobView};
+use crate::jobs::{wait_for_signal, JobRun, JobSpec, JobStore, Selection, StoreError};
 use axum::{
     body::Body,
     extract::{
@@ -41,8 +41,6 @@ const FILE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAN_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILES: usize = 20;
 const MAX_PLANS: usize = 64;
-/// Queued plus running background downloads allowed at once.
-const MAX_ACTIVE_JOBS: usize = 12;
 
 #[derive(Clone)]
 struct AppState {
@@ -75,7 +73,7 @@ impl AppState {
             plans: Default::default(),
             slots: Arc::new(Semaphore::new(3)),
             history: Arc::new(History::load(output).await),
-            jobs: Arc::new(JobStore::new(FILE_TTL)),
+            jobs: Arc::new(JobStore::load(output)?),
             port,
         })
     }
@@ -167,18 +165,41 @@ pub async fn run(
         .map_err(|error| anyhow::anyhow!("Could not start Pawket on {host}:{port}: {error}"))?;
     let address = listener.local_addr()?;
     let state = AppState::new(engine, address.port(), &output).await?;
-    let app = build_router(state, assets.as_deref());
+    let app = build_router(state.clone(), assets.as_deref());
     eprintln!("Pawket is ready at http://{address}");
     eprintln!("Open Connection in the website to pair the Chrome extension. Stop with Ctrl+C.");
     if open {
         open_browser(&format!("http://{address}/"));
     }
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let (stopped, persisted) = state.jobs.interrupt_all();
+            if let Err(error) = persisted {
+                eprintln!("Pawket stopped its jobs but could not save the shutdown state: {error}");
+            }
+            for signal in stopped {
+                wait_for_signal(signal).await;
+            }
         })
         .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn open_browser(url: &str) {
@@ -250,6 +271,8 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
         .route("/v1/jobs", get(list_jobs).post(start_job))
         .route("/v1/jobs/clear", post(clear_jobs))
         .route("/v1/jobs/{id}/delivered", post(job_delivered))
+        .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/retry", post(retry_job))
         .route("/v1/history", get(history))
         .route("/v1/history/clear", post(clear_history))
         .route("/v1/files/{id}", get(file))
@@ -724,100 +747,322 @@ async fn start_job(
         Ok(Json(input)) => input,
         Err(error) => return json_error(error),
     };
-    if state
-        .jobs
-        .list()
-        .iter()
-        .filter(|job| is_active(job))
-        .count()
-        >= MAX_ACTIVE_JOBS
-    {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "busy",
-            "Too many downloads are waiting. Let some finish first.",
-        );
+    if let Err(error) = state.jobs.check_admission() {
+        return job_error(error);
     }
+    let source = match pawket_core::validate_public_url(&input.url) {
+        Ok(url) => url.to_string(),
+        Err(error) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code(), error),
+    };
+    // Reusing an inspection plan needs no work slot. One-shot shortcuts can
+    // inspect a source, so keep those subprocesses under the same global cap.
+    let needs_inspection = input.format_id.is_none()
+        || matches!(
+            input.format_id.as_deref(),
+            Some("quick-mp3" | "quick-original")
+        );
+    let inspection_slot = if needs_inspection {
+        match state.slots.clone().try_acquire_owned() {
+            Ok(slot) => Some(slot),
+            Err(_) => return api_error(StatusCode::TOO_MANY_REQUESTS, "busy", "Pawket is already inspecting or downloading three sources. Try this one-shot save again shortly."),
+        }
+    } else {
+        None
+    };
     prune_files(&state).await;
     let (info, format) = match planned_selection(&state, &input).await {
         Ok(selected) => selected,
         Err(response) => return response,
     };
+    drop(inspection_slot);
     let id = Uuid::new_v4().simple().to_string();
-    let destination = if input.save_to_folder {
-        match state.folder.destination() {
-            Ok(path) => Some(path),
-            Err(e) => return api_error(StatusCode::BAD_REQUEST, "folder_error", e),
+    if input.save_to_folder {
+        if let Err(error) = state.folder.destination() {
+            return api_error(StatusCode::BAD_REQUEST, "folder_error", error);
         }
-    } else {
-        None
+    }
+    let spec = JobSpec {
+        source_url: source,
+        selection: Selection::capture(input.format_id.as_deref(), &info, &format),
+        save_to_folder: input.save_to_folder,
     };
-    let progress = state.jobs.add(
+    let run = match state.jobs.enqueue(
         &id,
         &info.title,
-        &info.source_url,
         format.label.as_deref(),
         &client_tag(&input),
-    );
-    tokio::spawn({
-        let state = state.clone();
-        let id = id.clone();
-        async move {
-            // Waiting here is what "queued" means: at most three transfers run at once.
-            let Ok(_permit) = state.slots.clone().acquire_owned().await else {
-                state.jobs.fail(&id, "busy", "Pawket is shutting down.");
-                return;
-            };
-            state.jobs.start(&id);
-            match perform_download(&state, &id, &info, &format, &progress).await {
-                Ok((result, url)) => {
-                    let Some(folder) = destination else {
-                        state.jobs.finish(&id, &result.filename, &url);
-                        return;
-                    };
-                    match tokio::task::spawn_blocking(move || {
-                        crate::folder::keep(FilePath::new(&result.path), &folder, &result.filename)
-                    })
-                    .await
-                    {
-                        Ok(Ok(name)) => state.jobs.finish_local(&id, &name),
-                        Ok(Err(e)) => state.jobs.fail(
-                            &id,
-                            "folder_error",
-                            &format!("Could not save to Pawket: {e}"),
-                        ),
-                        Err(e) => state.jobs.fail(&id, "folder_error", &e.to_string()),
-                    }
-                }
-                Err(error) => state.jobs.fail(&id, error.code(), &error.to_string()),
-            }
-        }
-    });
+        spec.clone(),
+    ) {
+        Ok(run) => run,
+        Err(error) => return job_error(error),
+    };
+    spawn_job(state.clone(), run, spec, Some((info, format)));
     Json(json!({ "id": id, "jobs": state.jobs.list() })).into_response()
 }
 
-fn is_active(job: &JobView) -> bool {
-    matches!(job.status, JobStatus::Queued | JobStatus::Running)
+fn spawn_job(
+    state: AppState,
+    run: JobRun,
+    spec: JobSpec,
+    inspected: Option<(MediaInfo, MediaFormat)>,
+) {
+    tokio::spawn(async move {
+        let directory = state
+            .session
+            .path()
+            .join(&run.id)
+            .join(run.attempt.to_string());
+        // The select drops the entire download future on cancellation. The
+        // engine's guards stop direct subprocesses (and yt-dlp's full process
+        // group on Unix) and discard partials; Windows descendants can outlive
+        // the main yt-dlp process. No cancelled attempt may publish a file.
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_signal(run.cancellation()) => None,
+            result = prepare_job(&state, &run, &spec, inspected, &directory) => Some(result),
+        };
+        let mut retained = false;
+        match outcome {
+            Some(Ok((result, info, _permit))) => {
+                // A blocking disk copy cannot be aborted by dropping its
+                // JoinHandle. Always await it; the cancellation flag stops
+                // copying at the next chunk, then the publication gate refuses
+                // the cancelled attempt. The API acknowledges only after this.
+                let staged = if spec.save_to_folder {
+                    stage_local_copy(&state, &run, &result).await.map(Some)
+                } else {
+                    Ok(None)
+                };
+                let published = match staged {
+                    Ok(staged) => publish_job(&state, &run, &result, staged).await,
+                    Err(error) => Err(StoreError::Storage(error)),
+                };
+                match published {
+                    Ok(true) => {
+                        retained = !spec.save_to_folder;
+                        let entry = HistoryEntry::now(&info.title, &spec.source_url, &result.filename, result.bytes, &info.provider);
+                        if let Err(error) = state.history.record(entry).await {
+                            eprintln!("Pawket saved the download but could not update history: {error}");
+                        }
+                        prune_files(&state).await;
+                    }
+                    Ok(false) => {}, // cancellation or shutdown won publication
+                    Err(error) => fail_job(&state, &run, "storage_error", &format!("Could not finish saving this file: {error:?}. Check the folder before retrying.")),
+                }
+            }
+            Some(Err(error)) => fail_job(&state, &run, error.code(), &error.to_string()),
+            None => {}
+        }
+        if !retained {
+            let _ = fs::remove_dir_all(directory).await;
+        }
+        // Drop acknowledges cancellation only after the async transfer has
+        // stopped and its private download directory has been cleaned up.
+        drop(run);
+    });
+}
+
+type StagedFile = Option<(tempfile::NamedTempFile, PathBuf)>;
+
+async fn prepare_job(
+    state: &AppState,
+    run: &JobRun,
+    spec: &JobSpec,
+    inspected: Option<(MediaInfo, MediaFormat)>,
+    directory: &FilePath,
+) -> Result<(DownloadResult, MediaInfo, tokio::sync::OwnedSemaphorePermit), PawketError> {
+    let permit = state
+        .slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| PawketError::Storage("Pawket is stopping.".into()))?;
+    if !state.jobs.start(run).map_err(|error| {
+        PawketError::Storage(format!("Could not record the running download: {error:?}"))
+    })? {
+        return Err(PawketError::Storage("This download was stopped.".into()));
+    }
+    let (info, format) = match inspected {
+        Some(inspected) => inspected,
+        None => {
+            spec.selection
+                .resolve(&state.engine, &spec.source_url)
+                .await?
+        }
+    };
+    let result = state
+        .engine
+        .download_format_tracked(&info, &format, directory, &run.progress)
+        .await?;
+    Ok((result, info, permit))
+}
+
+async fn stage_local_copy(
+    state: &AppState,
+    run: &JobRun,
+    result: &DownloadResult,
+) -> std::io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    let folder = state.folder.destination()?;
+    let source = PathBuf::from(&result.path);
+    let cancelled = run.cancelled.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut input = std::fs::File::open(source)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&folder)?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Download cancelled.",
+                ));
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            temporary.write_all(&buffer[..count])?;
+        }
+        temporary.as_file().sync_all()?;
+        Ok::<_, std::io::Error>((temporary, folder))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+async fn publish_job(
+    state: &AppState,
+    run: &JobRun,
+    result: &DownloadResult,
+    staged: StagedFile,
+) -> Result<bool, StoreError> {
+    if let Some((temporary, folder)) = staged {
+        let name = available_filename(&folder, &result.filename)?;
+        let path = folder.join(&name);
+        state
+            .jobs
+            .publish(run, &name, Some(path.clone()), None, result.bytes, || {
+                temporary
+                    .persist_noclobber(path)
+                    .map(|_| ())
+                    .map_err(|error| error.error)
+            })
+    } else {
+        let ticket = Uuid::new_v4().simple().to_string();
+        let url = format!("/v1/files/{}?ticket={ticket}", run.id);
+        let saved = SavedFile {
+            path: PathBuf::from(&result.path),
+            filename: result.filename.clone(),
+            bytes: result.bytes,
+            ticket,
+            created: Instant::now(),
+        };
+        let mut files = state.files.lock().await;
+        state
+            .jobs
+            .publish(run, &result.filename, None, Some(url), result.bytes, || {
+                files.insert(run.id.clone(), saved);
+                Ok(())
+            })
+    }
+}
+
+fn available_filename(folder: &FilePath, filename: &str) -> std::io::Result<String> {
+    let name = FilePath::new(filename);
+    if name.file_name() != Some(std::ffi::OsStr::new(filename)) || filename.is_empty() {
+        return Err(std::io::Error::other("Invalid media filename"));
+    }
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = name
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    for index in 1..1000 {
+        let candidate = if index == 1 {
+            filename.into()
+        } else {
+            format!("{stem} ({index}){extension}")
+        };
+        if !folder.join(&candidate).try_exists()? {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::other("Too many files with this name"))
+}
+
+fn fail_job(state: &AppState, run: &JobRun, code: &str, message: &str) {
+    if let Err(error) = state.jobs.fail(run, code, message) {
+        eprintln!("Pawket could not record a failed download: {error:?}");
+    }
+}
+
+fn job_error(error: StoreError) -> Response {
+    match error {
+        StoreError::Missing => api_error(
+            StatusCode::NOT_FOUND,
+            "job_not_found",
+            "Pawket no longer has that download. Start it again.",
+        ),
+        StoreError::Busy => api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "busy",
+            "Twelve downloads are already queued or running. Let some finish first.",
+        ),
+        StoreError::Inactive => api_error(
+            StatusCode::CONFLICT,
+            "job_not_actionable",
+            "That download changed state. Refresh the downloads list.",
+        ),
+        StoreError::Stopping => api_error(
+            StatusCode::CONFLICT,
+            "job_stopping",
+            "Pawket is still stopping this download. Try again in a moment.",
+        ),
+        StoreError::Storage(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            format!("Could not save download state: {error}"),
+        ),
+    }
+}
+
+async fn cancel_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.jobs.cancel(&id) {
+        Ok(stopped) => {
+            wait_for_signal(stopped).await;
+            Json(json!({"id":id,"jobs":state.jobs.list()})).into_response()
+        }
+        Err(error) => job_error(error),
+    }
+}
+
+async fn retry_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.jobs.retry(&id) {
+        Ok((run, spec)) => {
+            spawn_job(state.clone(), run, spec, None);
+            Json(json!({"id":id,"jobs":state.jobs.list()})).into_response()
+        }
+        Err(error) => job_error(error),
+    }
 }
 
 async fn list_jobs(State(state): State<AppState>) -> Response {
+    prune_files(&state).await;
     Json(json!({ "jobs": state.jobs.list() })).into_response()
 }
 
 async fn job_delivered(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.jobs.claim_delivery(&id) {
-        Some(claimed) => Json(json!({ "claimed": claimed })).into_response(),
-        None => api_error(
-            StatusCode::NOT_FOUND,
-            "job_not_found",
-            "Pawket lost track of that download. Please start it again.",
-        ),
+        Ok(claimed) => Json(json!({ "claimed": claimed })).into_response(),
+        Err(error) => job_error(error),
     }
 }
 
 async fn clear_jobs(State(state): State<AppState>) -> Response {
-    state.jobs.clear_finished();
-    Json(json!({ "jobs": state.jobs.list() })).into_response()
+    match state.jobs.clear_finished() {
+        Ok(()) => Json(json!({ "jobs": state.jobs.list() })).into_response(),
+        Err(error) => job_error(StoreError::Storage(error)),
+    }
 }
 
 async fn history(State(state): State<AppState>) -> Response {
@@ -838,13 +1083,16 @@ async fn clear_history(State(state): State<AppState>) -> Response {
 async fn prune_files(state: &AppState) {
     let removed = {
         let mut files = state.files.lock().await;
-        let mut removed: Vec<String> = files
+        let expired: Vec<String> = files
             .iter()
             .filter(|(_, saved)| saved.created.elapsed() >= FILE_TTL)
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &removed {
-            files.remove(id);
+        let mut removed = Vec::new();
+        for id in expired {
+            if let Some(saved) = files.remove(&id) {
+                removed.push((id, saved.path));
+            }
         }
         while files.len() > MAX_FILES {
             let Some(oldest) = files
@@ -854,15 +1102,29 @@ async fn prune_files(state: &AppState) {
             else {
                 break;
             };
-            files.remove(&oldest);
-            removed.push(oldest);
+            if let Some(saved) = files.remove(&oldest) {
+                removed.push((oldest, saved.path));
+            }
         }
         removed
     };
+    if !removed.is_empty() {
+        let ids: Vec<_> = removed.iter().map(|(id, _)| id.clone()).collect();
+        if let Err(error) = state.jobs.expire_prepared(&ids) {
+            eprintln!("Pawket could not record expired prepared downloads: {error}");
+        }
+    }
     // Do not hold the metadata mutex during filesystem operations. A transfer
     // already opened by a browser can finish even after its ticket expires.
-    for id in removed {
-        let _ = fs::remove_dir_all(state.session.path().join(id)).await;
+    for (_, file) in removed {
+        // A retry may have started already. Remove only the expired attempt's
+        // directory, never the parent shared by all attempts of a job.
+        if let Some(directory) = file
+            .parent()
+            .filter(|path| path.starts_with(state.session.path()) && *path != state.session.path())
+        {
+            let _ = fs::remove_dir_all(directory).await;
+        }
     }
 }
 
@@ -1015,6 +1277,24 @@ mod tests {
             }],
             ..MediaInfo::default()
         }
+    }
+
+    fn queued_fixture(state: &AppState, id: &str) -> JobRun {
+        let info = media("https://example.com/watch", "https://example.com/a.mp4");
+        state
+            .jobs
+            .enqueue(
+                id,
+                "Clip",
+                Some("720p"),
+                "web",
+                JobSpec {
+                    source_url: info.source_url.clone(),
+                    selection: Selection::capture(None, &info, &info.formats[0]),
+                    save_to_folder: false,
+                },
+            )
+            .unwrap()
     }
 
     #[test]
@@ -1404,10 +1684,8 @@ mod tests {
             .unwrap();
         assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
 
-        state
-            .jobs
-            .add("job1", "Clip", "https://example.com/a", Some("720p"), "web");
-        state.jobs.start("job1");
+        let run = queued_fixture(&state, "job1");
+        state.jobs.start(&run).unwrap();
         let listed = router
             .clone()
             .oneshot(request(
@@ -1428,7 +1706,15 @@ mod tests {
 
         state
             .jobs
-            .finish("job1", "clip.mp4", "/v1/files/job1?ticket=t");
+            .publish(
+                &run,
+                "clip.mp4",
+                None,
+                Some("/v1/files/job1?ticket=t".into()),
+                123,
+                || Ok(()),
+            )
+            .unwrap();
         let delivered = router
             .clone()
             .oneshot(request(
@@ -1476,5 +1762,374 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error_code(response).await, "invalid_url");
         assert!(state.jobs.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_and_retry_require_pairing_and_cancel_queued_work() {
+        let (_directory, state, router) = fixture().await;
+        let permits = state.slots.clone().acquire_many_owned(3).await.unwrap();
+        let run = queued_fixture(&state, "queue");
+        let info = media("https://example.com/watch", "https://example.com/a.mp4");
+        let spec = JobSpec {
+            source_url: info.source_url.clone(),
+            selection: Selection::capture(None, &info, &info.formats[0]),
+            save_to_folder: false,
+        };
+        spawn_job(
+            state.clone(),
+            run,
+            spec,
+            Some((info.clone(), info.formats[0].clone())),
+        );
+        for action in ["cancel", "retry"] {
+            let response = router
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    &format!("/v1/jobs/queue/{action}"),
+                    None,
+                    None,
+                    "",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            router.clone().oneshot(request(
+                Method::POST,
+                "/v1/jobs/queue/cancel",
+                None,
+                Some(&state.token),
+                "",
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["jobs"][0]["status"], "cancelled");
+        assert_eq!(body["jobs"][0]["retryable"], true);
+        assert_eq!(body["jobs"][0]["cancellable"], false);
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs/queue/retry",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.jobs.list()[0].status, crate::jobs::JobStatus::Queued);
+        let cancelled = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs/queue/cancel",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        assert!(state.files.lock().await.is_empty());
+        assert!(!state.session.path().join("queue").exists());
+        drop(permits);
+        let missing = router
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs/missing/retry",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cancelled_job_cannot_publish_a_prepared_file_or_local_copy() {
+        let (_directory, state, _router) = fixture().await;
+        let destination = tempfile::tempdir().unwrap();
+        let run = queued_fixture(&state, "prepared");
+        let stopped = state.jobs.cancel(&run.id).unwrap();
+        let source = state.session.path().join("source.mp4");
+        fs::write(&source, b"media").await.unwrap();
+        let result = DownloadResult {
+            filename: "clip.mp4".into(),
+            path: source.to_string_lossy().into(),
+            bytes: 5,
+            source_url: "https://example.com/watch".into(),
+        };
+        let temporary = tempfile::NamedTempFile::new_in(destination.path()).unwrap();
+        std::fs::copy(&source, temporary.path()).unwrap();
+        assert!(!publish_job(
+            &state,
+            &run,
+            &result,
+            Some((temporary, destination.path().into()))
+        )
+        .await
+        .unwrap());
+        assert!(!destination.path().join("clip.mp4").exists());
+        assert!(!publish_job(&state, &run, &result, None).await.unwrap());
+        assert!(state.files.lock().await.is_empty());
+        drop(run);
+        wait_for_signal(stopped).await;
+    }
+
+    #[tokio::test]
+    async fn publishing_a_local_copy_preserves_existing_files_and_records_the_actual_name() {
+        let (_directory, state, _router) = fixture().await;
+        let destination = tempfile::tempdir().unwrap();
+        let run = queued_fixture(&state, "collision");
+        fs::write(destination.path().join("clip.mp4"), b"original")
+            .await
+            .unwrap();
+        let temporary = tempfile::NamedTempFile::new_in(destination.path()).unwrap();
+        fs::write(temporary.path(), b"new media").await.unwrap();
+        let result = DownloadResult {
+            filename: "clip.mp4".into(),
+            path: temporary.path().to_string_lossy().into(),
+            bytes: 9,
+            source_url: "https://example.com/watch".into(),
+        };
+        assert!(publish_job(
+            &state,
+            &run,
+            &result,
+            Some((temporary, destination.path().into()))
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            fs::read(destination.path().join("clip.mp4")).await.unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read(destination.path().join("clip (2).mp4"))
+                .await
+                .unwrap(),
+            b"new media"
+        );
+        let job = &state.jobs.list()[0];
+        assert_eq!(job.filename.as_deref(), Some("clip (2).mp4"));
+        assert_eq!(job.status, crate::jobs::JobStatus::Done);
+        assert!(job.delivered && job.url.is_none());
+    }
+
+    #[tokio::test]
+    async fn restarted_api_exposes_interrupted_jobs_without_old_tickets() {
+        let (directory, state, router) = fixture().await;
+        let run = queued_fixture(&state, "restored");
+        state.jobs.start(&run).unwrap();
+        drop((run, router, state));
+        let state = AppState::new(Engine::new().unwrap(), PORT, directory.path())
+            .await
+            .unwrap();
+        let router = build_router(state.clone(), None);
+        let response = router
+            .oneshot(request(
+                Method::GET,
+                "/v1/jobs",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["jobs"][0]["status"], "interrupted");
+        assert_eq!(body["jobs"][0]["retryable"], true);
+        assert!(body["jobs"][0].get("url").is_none());
+    }
+
+    #[tokio::test]
+    async fn expiring_an_old_attempt_cannot_remove_a_retry_directory() {
+        let (_directory, state, _router) = fixture().await;
+        let first = queued_fixture(&state, "same");
+        let old_directory = state.session.path().join("same/1");
+        fs::create_dir_all(&old_directory).await.unwrap();
+        let old_file = old_directory.join("old.mp4");
+        fs::write(&old_file, b"old").await.unwrap();
+        state.files.lock().await.insert(
+            "same".into(),
+            SavedFile {
+                path: old_file,
+                filename: "old.mp4".into(),
+                bytes: 3,
+                ticket: "old-ticket".into(),
+                created: Instant::now() - FILE_TTL,
+            },
+        );
+        state
+            .jobs
+            .publish(
+                &first,
+                "old.mp4",
+                None,
+                Some("old-ticket".into()),
+                3,
+                || Ok(()),
+            )
+            .unwrap();
+        drop(first);
+        state.jobs.expire_prepared(&["same".into()]).unwrap();
+        let (retry, _) = state.jobs.retry("same").unwrap();
+        let new_directory = state.session.path().join("same/2");
+        fs::create_dir_all(&new_directory).await.unwrap();
+        fs::write(new_directory.join("new.part"), b"keep")
+            .await
+            .unwrap();
+        prune_files(&state).await;
+        assert!(!old_directory.exists());
+        assert_eq!(
+            fs::read(new_directory.join("new.part")).await.unwrap(),
+            b"keep"
+        );
+        assert_eq!(state.jobs.list()[0].status, crate::jobs::JobStatus::Queued);
+        drop(retry);
+    }
+
+    #[tokio::test]
+    async fn inspection_slots_bound_one_shot_work_but_existing_plans_still_queue() {
+        let (_directory, state, router) = fixture().await;
+        let permits = state.slots.clone().acquire_many_owned(3).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs",
+                None,
+                Some(&state.token),
+                r#"{"url":"https://8.8.8.8/file.mp4"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(state.jobs.list().is_empty());
+        let source = "https://example.com/watch?source=saved#fragment-not-saved";
+        let info =
+            remember_inspection(&state, source, media(source, "https://8.8.8.8/file.mp4")).await;
+        let payload = json!({"url":source,"format_id":info.formats[0].id}).to_string();
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs",
+                None,
+                Some(&state.token),
+                &payload,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let job = &state.jobs.list()[0];
+        assert_eq!(job.source_url, "https://example.com/watch?source=saved");
+        let cancelled = router
+            .oneshot(request(
+                Method::POST,
+                &format!("/v1/jobs/{}/cancel", job.id),
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        drop(permits);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_running_backend_kills_its_process_group_without_network() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("fake-yt-dlp");
+        let started = directory.path().join("started");
+        let late = directory.path().join("late");
+        std::fs::write(&script, format!("#!/bin/sh\ncase \"$*\" in *--version*) printf '2026.12.01\\n'; exit 0;; esac\nprintf running > '{}'\n(sleep 30; printf late > '{}') &\nwait\n", started.display(), late.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = Engine::new()
+            .unwrap()
+            .with_ytdlp(script.clone())
+            .await
+            .unwrap();
+        let state = AppState::new(engine, PORT, directory.path()).await.unwrap();
+        let router = build_router(state.clone(), None);
+        let info = MediaInfo {
+            source_url: "https://8.8.8.8/watch".into(),
+            title: "Fixture".into(),
+            provider: "ytdlp".into(),
+            // A public literal avoids even a DNS lookup; the fake backend
+            // never opens an HTTP connection.
+            formats: vec![MediaFormat {
+                id: "ytdlp-best".into(),
+                url: "https://8.8.8.8/watch".into(),
+                extension: "mp4".into(),
+                ..MediaFormat::default()
+            }],
+            ..MediaInfo::default()
+        };
+        let spec = JobSpec {
+            source_url: info.source_url.clone(),
+            selection: Selection::capture(None, &info, &info.formats[0]),
+            save_to_folder: false,
+        };
+        let run = state
+            .jobs
+            .enqueue("process", "Fixture", None, "web", spec.clone())
+            .unwrap();
+        spawn_job(
+            state.clone(),
+            run,
+            spec,
+            Some((info.clone(), info.formats[0].clone())),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            router.oneshot(request(
+                Method::POST,
+                "/v1/jobs/process/cancel",
+                None,
+                Some(&state.token),
+                "",
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            state.jobs.list()[0].status,
+            crate::jobs::JobStatus::Cancelled
+        );
+        assert!(state.files.lock().await.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let survivors = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-f", script.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            survivors.stdout.is_empty(),
+            "backend process survived cancellation"
+        );
+        assert!(!late.exists());
     }
 }
