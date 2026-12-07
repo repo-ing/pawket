@@ -1,26 +1,36 @@
 //! One yt-dlp process with bounded output and early-exit cleanup.
 //!
 //! On Unix, a dedicated process group includes descendants such as FFmpeg.
-//! On Windows, kill_on_drop stops yt-dlp itself; descendant termination is
-//! not guaranteed.
+//! On Windows, a Job Object contains the process before its first thread is
+//! resumed. Dropping the run requests termination of the contained tree.
 
 use crate::{PawketError, Result};
+#[cfg(windows)]
+use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
 use std::{process::ExitStatus, time::Duration};
+#[cfg(not(windows))]
+use tokio::process::Child;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::{Child, ChildStderr, ChildStdout, Command},
+    process::{ChildStderr, ChildStdout, Command},
     time::timeout,
 };
 
 const READ_CHUNK: usize = 8 * 1024;
 
 pub(crate) struct Run {
+    #[cfg(not(windows))]
     child: Child,
+    // Keep the wrapper, not its inner Child: it owns the kill-on-close job.
+    #[cfg(windows)]
+    child: Box<dyn ChildWrapper>,
     /// Group to stop on drop; cleared once the process has been reaped.
+    #[cfg(not(windows))]
     group: Option<u32>,
 }
 
 impl Run {
+    #[cfg(not(windows))]
     pub(crate) fn spawn(mut command: Command) -> Result<Self> {
         #[cfg(unix)]
         command.process_group(0);
@@ -32,11 +42,22 @@ impl Run {
         Ok(Self { child, group })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn spawn(command: Command) -> Result<Self> {
+        let child = windows_command(command)
+            .spawn()
+            .map_err(|_| PawketError::BackendUnavailable)?;
+        Ok(Self { child })
+    }
+
     pub(crate) fn is_running(&mut self) -> bool {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.group = None;
+                #[cfg(not(windows))]
+                {
+                    self.group = None;
+                }
                 false
             }
             Err(_) => false,
@@ -44,39 +65,84 @@ impl Run {
     }
 
     pub(crate) fn stdin(&mut self) -> Result<tokio::process::ChildStdin> {
-        self.child
-            .stdin
-            .take()
-            .ok_or(PawketError::BackendUnavailable)
+        #[cfg(not(windows))]
+        let stream = &mut self.child.stdin;
+        #[cfg(windows)]
+        let stream = self.child.stdin();
+        stream.take().ok_or(PawketError::BackendUnavailable)
     }
 
     pub(crate) fn stdout(&mut self) -> Result<ChildStdout> {
-        self.child
-            .stdout
-            .take()
-            .ok_or(PawketError::BackendUnavailable)
+        #[cfg(not(windows))]
+        let stream = &mut self.child.stdout;
+        #[cfg(windows)]
+        let stream = self.child.stdout();
+        stream.take().ok_or(PawketError::BackendUnavailable)
     }
 
     pub(crate) fn stderr(&mut self) -> Result<ChildStderr> {
-        self.child
-            .stderr
-            .take()
-            .ok_or(PawketError::BackendUnavailable)
+        #[cfg(not(windows))]
+        let stream = &mut self.child.stderr;
+        #[cfg(windows)]
+        let stream = self.child.stderr();
+        stream.take().ok_or(PawketError::BackendUnavailable)
     }
 
     /// Wait for a process whose output has closed. A process that lingers
-    /// past `limit` is stopped (with its Unix process group) when `self` is dropped.
+    /// past `limit` is stopped with its process group or job when `self` is dropped.
     pub(crate) async fn finish(mut self, limit: Duration) -> Result<ExitStatus> {
         let status = timeout(limit, self.child.wait())
             .await
             .map_err(|_| PawketError::Network("yt-dlp didn’t exit".into()))?
             .map_err(|_| PawketError::BackendUnavailable)?;
         // Reaped: the group ID may be reused from now on, so never signal it.
-        self.group = None;
+        #[cfg(not(windows))]
+        {
+            self.group = None;
+        }
         Ok(status)
     }
 }
 
+#[cfg(windows)]
+fn windows_command(command: Command) -> CommandWrap {
+    let mut command = CommandWrap::from(command);
+    // JobObject adds CREATE_SUSPENDED, assigns the child to the job, then
+    // resumes it. KillOnDrop enables JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as
+    // well as Tokio's child cleanup if job setup fails. Never launch without
+    // containment as a fallback, or unwrap/clone the job out of Run.
+    command.wrap(KillOnDrop).wrap(JobObject);
+    command
+}
+
+#[cfg(windows)]
+impl Drop for Run {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Termination is asynchronous on Windows. Give the whole job a short
+        // chance to exit and release files before its caller removes staging.
+        // try_wait checks every job member, even after the leader has exited.
+        // Never block a Tokio worker indefinitely: on deadline/API error the
+        // wrapper still closes the kill-on-close job, but exit is not confirmed.
+        let _ = self.child.start_kill();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {}
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+}
+
+#[cfg(not(windows))]
 impl Drop for Run {
     fn drop(&mut self) {
         if let Some(group) = self.group.take() {
@@ -99,10 +165,14 @@ fn stop_group(group: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn stop_group(_group: u32) {
     // kill_on_drop stops yt-dlp itself; child processes are left to exit.
 }
+
+#[cfg(all(test, windows))]
+#[path = "process/windows_tests.rs"]
+mod windows_tests;
 
 /// Read a stream to its end, keeping at most `limit` bytes. The flag is true
 /// when bytes were dropped. Draining keeps the writer from blocking or

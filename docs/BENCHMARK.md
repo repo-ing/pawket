@@ -38,7 +38,9 @@ Both tools saved 18 of 20 links across YouTube, Instagram, Vimeo and direct file
 
 ## Run a reproducible comparison
 
-[`scripts/benchmark/run.py`](../scripts/benchmark/run.py) is a Python 3.10+ standard-library runner. It launches its own isolated Pawket service, then runs both tools sequentially for every case, with seeded random ordering of cases and of the two tools within each pair. It records all warmups, failures and interrupted attempts. It never silently retries a failed measurement or overwrites an existing output directory.
+[`scripts/benchmark/run.py`](../scripts/benchmark/run.py) is a Python 3.10+ standard-library runner. Live comparisons currently support **Linux and macOS**: standalone CLI cleanup relies on POSIX process groups. Live runs on Windows are refused before starting tools; dry-run planning and offline accounting remain portable. Pawket's native Windows process-containment tests run separately in CI.
+
+The runner launches its own isolated Pawket service, then runs both tools sequentially for every case, with seeded random ordering of cases and of the two tools within each pair. It records all warmups, failures and interrupted attempts. It never silently retries a failed measurement or overwrites an existing output directory.
 
 Install/build Pawket, yt-dlp, FFmpeg and ffprobe first. Use the same yt-dlp and FFmpeg executable paths for both sides; the runner passes them explicitly and records their versions and SHA-256 hashes. The FFmpeg build must support Pawket's `fd` protocol and required encoders. Use public single-video links; this runner is not a playlist or authenticated-content comparison.
 
@@ -99,7 +101,7 @@ The output directory contains:
 
 ffprobe must find an MP3 audio stream at 128 kbps with a finite positive duration. When a CSV duration is provided, the output must agree within the greater of 0.5 seconds or 0.1%. `--full-decode` additionally checks that FFmpeg decodes the entire saved output without errors. These are validity checks, not perceptual-quality tests.
 
-Only pairs where both tools succeed and output durations agree enter paired speedup metrics. An error, truncated output, timeout, cancelled job or interrupted job is retained and counted. If a timed-out Pawket job cannot be confirmed cancelled, the runner stops and shuts down its isolated service instead of contaminating the next measurement with an unknown in-flight download. Exit status is nonzero if any attempt fails or the benchmark stops early; inspect the raw results rather than discarding that run.
+Only pairs where both tools succeed and output durations agree enter paired speedup metrics. An error, truncated output, timeout, cancelled job or interrupted job is retained and counted. **Any Pawket timeout or lost submission/polling acknowledgement stops the benchmark** after a best-effort cancellation request when the job ID is known, followed by shutdown of its isolated service. A terminal job row or HTTP 200 cancellation response is not proof that every descendant exited, so the runner takes no further timings after that uncertainty. Failure, incomplete-pair and unstarted-pair counts remain in the report. Exit status is nonzero if any attempt fails or the benchmark stops early; inspect the raw results rather than discarding that run.
 
 Run the offline accounting, scheduling, input-validation and terminal-job tests with:
 

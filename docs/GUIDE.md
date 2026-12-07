@@ -53,13 +53,15 @@ The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public em
 
 ### Cancel, retry and restart
 
-Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** once the previous attempt has stopped. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find media** to choose again.
+Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** when another attempt is available. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find media** to choose again.
+
+Cancellation can take a moment while Pawket stops processing and removes partial files. If it cannot finish that cleanup, the unfinished job shows **Interrupted** with an explanation. Read the row's message rather than assuming the Cancel click completed successfully. A file already saved to your Pawket folder stays complete.
 
 Pawket remembers recent jobs in its local state folder. Restarting with that same folder brings unfinished jobs back as **Interrupted**. Nothing starts downloading automatically: choose **Retry** for the files you still want. Reload the local Pawket page after a restart; the Chrome extension needs the new pairing code from **Connection**.
 
 Completed saves in your Pawket folder stay complete while those files remain in place. A file only prepared for browser download belongs to the old session and may need Retry after a restart or expiry. Check your browser's Downloads first if you might already have saved it. If Pawket stopped while copying a file to your folder, its row also asks you to check that folder before retrying because a copy may already exist.
 
-On Linux and macOS, cancellation stops yt-dlp's process group, including FFmpeg children. On Windows, Pawket terminates the main yt-dlp process; termination of its child processes is not guaranteed.
+On Linux and macOS, cancellation stops yt-dlp's process group, including FFmpeg children. On Windows, yt-dlp processes used to find or save media must be contained in a Windows Job Object before they run. If containment cannot be set up, Pawket refuses that launch. Cancellation requests termination of the contained tree and waits briefly for it to stop; if Windows still holds a partial file open, the job can report a cleanup problem instead of a clean cancellation.
 
 ## Releases
 

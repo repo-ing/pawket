@@ -41,6 +41,7 @@ const FILE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAN_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILES: usize = 20;
 const MAX_PLANS: usize = 64;
+const CLEANUP_RETRY_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct AppState {
@@ -813,9 +814,10 @@ fn spawn_job(
             .join(&run.id)
             .join(run.attempt.to_string());
         // The select drops the entire download future on cancellation. The
-        // engine's guards stop direct subprocesses (and yt-dlp's full process
-        // group on Unix) and discard partials; Windows descendants can outlive
-        // the main yt-dlp process. No cancelled attempt may publish a file.
+        // engine's guards terminate subprocesses and contained descendants.
+        // Windows termination is asynchronous, so staging deletion below also
+        // tolerates a short delay before process/file handles are released.
+        // No cancelled attempt may publish a file.
         let outcome = tokio::select! {
             biased;
             _ = wait_for_signal(run.cancellation()) => None,
@@ -854,12 +856,48 @@ fn spawn_job(
             None => {}
         }
         if !retained {
-            let _ = fs::remove_dir_all(directory).await;
+            cleanup_attempt(&state, &run, &directory, CLEANUP_RETRY_LIMIT).await;
         }
-        // Drop acknowledges cancellation only after the async transfer has
-        // stopped and its private download directory has been cleaned up.
+        // Drop acknowledges that the async work and bounded cleanup have
+        // finished. Persistent cleanup failures are explicit in the job view.
         drop(run);
     });
+}
+
+async fn cleanup_attempt(
+    state: &AppState,
+    run: &JobRun,
+    directory: &FilePath,
+    retry_limit: Duration,
+) {
+    if let Err(error) = remove_attempt_directory(directory, retry_limit).await {
+        eprintln!("Pawket could not remove temporary download files: {error}");
+        if let Err(error) = state.jobs.cleanup_failed(run, &error.to_string()) {
+            eprintln!("Pawket could not save the cleanup failure: {error:?}");
+        }
+    }
+}
+
+async fn remove_attempt_directory(
+    directory: &FilePath,
+    retry_limit: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + retry_limit;
+    loop {
+        match fs::remove_dir_all(directory).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                // A terminating Windows descendant or a short-lived file
+                // scanner can hold a file open after the download future ends.
+                tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+            }
+        }
+    }
 }
 
 type StagedFile = Option<(tempfile::NamedTempFile, PathBuf)>;
@@ -1887,7 +1925,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publishing_a_local_copy_preserves_existing_files_and_records_the_actual_name() {
+    async fn cancel_response_reports_a_persistent_cleanup_failure() {
+        let (_directory, state, router) = fixture().await;
+        let run = queued_fixture(&state, "cleanup");
+        let path = state.session.path().join("not-a-directory");
+        fs::write(&path, b"cannot recursively remove a regular file")
+            .await
+            .unwrap();
+        let worker_state = state.clone();
+        let worker_path = path.clone();
+        let worker = tokio::spawn(async move {
+            wait_for_signal(run.cancellation()).await;
+            cleanup_attempt(&worker_state, &run, &worker_path, Duration::ZERO).await;
+            drop(run);
+        });
+        let response = router
+            .oneshot(request(
+                Method::POST,
+                "/v1/jobs/cleanup/cancel",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["jobs"][0]["status"], "interrupted");
+        assert_eq!(body["jobs"][0]["error"]["code"], "cleanup_failed");
+        assert_eq!(body["jobs"][0]["retryable"], true);
+        assert!(path.exists(), "the failure fixture must remain in place");
+        worker.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn staging_cleanup_retries_until_windows_releases_a_file_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let attempt = directory.path().join("attempt");
+        fs::create_dir(&attempt).await.unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(attempt.join("locked.part"))
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(file);
+        });
+        remove_attempt_directory(&attempt, CLEANUP_RETRY_LIMIT)
+            .await
+            .unwrap();
+        assert!(!attempt.exists());
+        release.await.unwrap();
+        // An attempt cancelled before it created any files is already clean.
+        remove_attempt_directory(&attempt, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn publishing_a_local_copy_preserves_existing_files_despite_staging_cleanup_failure() {
         let (_directory, state, _router) = fixture().await;
         let destination = tempfile::tempdir().unwrap();
         let run = queued_fixture(&state, "collision");
@@ -1920,10 +2022,16 @@ mod tests {
                 .unwrap(),
             b"new media"
         );
+        let cleanup_path = state.session.path().join("not-a-directory");
+        fs::write(&cleanup_path, b"cleanup failure fixture")
+            .await
+            .unwrap();
+        cleanup_attempt(&state, &run, &cleanup_path, Duration::ZERO).await;
         let job = &state.jobs.list()[0];
         assert_eq!(job.filename.as_deref(), Some("clip (2).mp4"));
         assert_eq!(job.status, crate::jobs::JobStatus::Done);
         assert!(job.delivered && job.url.is_none());
+        assert!(!job.retryable && job.error.is_none());
     }
 
     #[tokio::test]

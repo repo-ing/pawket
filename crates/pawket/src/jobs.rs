@@ -383,6 +383,38 @@ impl JobStore {
         outcome
     }
 
+    /// Cleanup can fail after cancellation or another terminal error. Report
+    /// that failure without changing a published file's successful outcome,
+    /// and never let an older attempt change the state of a newer retry.
+    pub fn cleanup_failed(&self, run: &JobRun, message: &str) -> Result<bool, StoreError> {
+        let mut state = self.lock();
+        let Some(index) = state.records.iter().position(|job| {
+            job.id == run.id && job.attempt == run.attempt && job.status.retryable()
+        }) else {
+            return Ok(false);
+        };
+        let mut records = state.records.clone();
+        let prior = records[index]
+            .error
+            .as_ref()
+            .filter(|error| error.code != "cancelled" && error.code != "cleanup_failed")
+            .map(|error| format!(" Previous error: {}", error.message))
+            .unwrap_or_default();
+        interrupt(
+            &mut records[index],
+            "cleanup_failed",
+            &error_message(&format!(
+                "This download stopped, but Pawket could not remove its temporary files. Retry can start a fresh download. Cleanup error: {message}.{prior}"
+            )),
+        );
+        let persisted = self.persist(&records);
+        // The cleanup failure already happened. Even if the journal is also
+        // unavailable, do not tell the current client that cleanup succeeded.
+        state.records = records;
+        persisted?;
+        Ok(true)
+    }
+
     fn change_active(
         &self,
         run: &JobRun,
@@ -928,6 +960,62 @@ mod tests {
             .unwrap());
         assert_eq!(store.list()[0].status, JobStatus::Queued);
         drop((run, next));
+    }
+
+    #[test]
+    fn cleanup_failure_is_fenced_and_preserves_the_current_failure_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path()).unwrap();
+        let old = add(&store, "cleanup");
+        store.cancel(&old.id).unwrap();
+        // Retain the old token solely to exercise a stale cleanup callback.
+        old.stopped.send_replace(true);
+        let (current, _) = store.retry(&old.id).unwrap();
+        store
+            .fail(&current, "source_unavailable", "The source was removed.")
+            .unwrap();
+        assert!(!store.cleanup_failed(&old, "old failure").unwrap());
+        assert_eq!(
+            store.list()[0].error.as_ref().unwrap().code,
+            "source_unavailable"
+        );
+        assert!(store
+            .cleanup_failed(&current, "file is still open")
+            .unwrap());
+        let job = &store.list()[0];
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert!(!job.retryable, "cleanup is not acknowledged yet");
+        assert!(job
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("The source was removed."));
+        drop((old, current, store));
+        let restored = JobStore::load(dir.path()).unwrap();
+        let job = &restored.list()[0];
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert_eq!(job.error.as_ref().unwrap().code, "cleanup_failed");
+        assert!(job.retryable);
+    }
+
+    #[test]
+    fn cleanup_failure_remains_visible_when_its_journal_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path()).unwrap();
+        let run = add(&store, "cleanup");
+        store.cancel(&run.id).unwrap();
+        let path = dir.path().join("jobs.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(matches!(
+            store.cleanup_failed(&run, "access denied"),
+            Err(StoreError::Storage(_))
+        ));
+        let job = &store.list()[0];
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert_eq!(job.error.as_ref().unwrap().code, "cleanup_failed");
+        assert!(!job.retryable);
     }
 
     #[test]

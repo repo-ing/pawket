@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare an open Pawket app's quick MP3 workflow with a fresh yt-dlp CLI.
 
-Python 3.10+, standard library only. This is a workflow comparison with explicitly
-different extraction/encoding presets, not an equal-quality encoder benchmark.
+Python 3.10+, standard library only; live measurements on Linux and macOS.
+This compares workflows with explicitly different extraction/encoding presets,
+not equal-quality encoders. Dry-run and accounting helpers are portable.
 """
 
 import argparse
@@ -264,17 +265,12 @@ class Pawket:
         raise TimeoutError("Pawket startup exceeded --startup-timeout")
 
     def cancel(self, job_id):
+        # Best effort only: HTTP 200 or a terminal row does not prove that all
+        # descendants exited. The caller stops the benchmark after uncertainty.
         try:
             self.api(f"/v1/jobs/{job_id}/cancel", {}, timeout=5)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                jobs = self.api("/v1/jobs", timeout=5)["jobs"]
-                if any(job["id"] == job_id and job["status"] in TERMINAL for job in jobs):
-                    return True
-                time.sleep(self.args.poll_interval)
         except Exception:
             pass
-        return False
 
     def close(self):
         if self.process:
@@ -322,8 +318,11 @@ def measure_pawket(app, row, directory):
         # Never start the comparison while an unobserved Pawket download is still running.
         row.setdefault("elapsed_seconds", time.monotonic() - started)
         rejected = job_id is None and isinstance(error, ApiError)
-        if not terminal and not rejected and (job_id is None or not app.cancel(job_id)):
+        uncertain = not terminal and not rejected
+        if uncertain or isinstance(error, TimeoutError):
             row["stop_benchmark"] = True
+        if uncertain and job_id is not None:
+            app.cancel(job_id)
         raise
 
 
@@ -408,6 +407,10 @@ def main(argv=None):
     if args.dry_run:
         print(json.dumps({"presets": PRESETS, "schedule": plan}, indent=2))
         return 0
+    if sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Live comparisons currently support Linux and macOS only; "
+                         "standalone CLI cleanup relies on POSIX process groups. "
+                         "--dry-run and offline accounting remain available.")
     versions = {}
     for name in ("pawket", "yt_dlp", "ffmpeg", "ffprobe"):
         path, versions[name] = identify(getattr(args, name), "-version" if name.startswith("ff") else "--version")

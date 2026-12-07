@@ -88,6 +88,15 @@ class InputTests(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertFalse(json.loads(stdout.getvalue())["presets"]["equivalent_source_or_audio_quality"])
 
+    def test_windows_live_run_is_rejected_before_starting_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "must-not-exist"
+            with patch.object(benchmark.sys, "platform", "win32"), patch.object(benchmark, "identify") as identify:
+                with self.assertRaisesRegex(ValueError, "Linux and macOS"):
+                    benchmark.main(["--output", str(target)])
+            identify.assert_not_called()
+            self.assertFalse(target.exists())
+
 
 class JobTests(unittest.TestCase):
     def test_rejected_submission_is_counted_without_aborting_other_cases(self):
@@ -116,6 +125,48 @@ class JobTests(unittest.TestCase):
             benchmark.measure_pawket(app, row, Path("unused"))
         self.assertTrue(row["stop_benchmark"])
         self.assertGreaterEqual(row["elapsed_seconds"], 0)
+
+    def test_timeout_stops_even_after_an_acknowledged_cancellation(self):
+        args = SimpleNamespace(timeout=1e-9, poll_interval=0.01)
+        cancelled = []
+        def cancel(job_id):
+            cancelled.append(job_id)
+            return True  # A terminal row/HTTP 200 cannot prove the machine is idle.
+        app = SimpleNamespace(args=args, cancel=cancel,
+                              api=lambda *a, **k: {"id": "job", "jobs": [{"id": "job", "status": "running"}]})
+        specification = dict(result("a", "pawket", 0), run_id=1, url="https://example.org/a")
+        with tempfile.TemporaryDirectory() as directory:
+            row = benchmark.attempt(args, app, specification, Path(directory))
+        self.assertEqual(cancelled, ["job"])
+        self.assertEqual(row["status"], "timeout")
+        self.assertTrue(row["stop_benchmark"])
+        summary = benchmark.summarize([row], 2)
+        self.assertEqual(summary["tools"]["pawket"]["outcomes"], {"timeout": 1})
+        self.assertEqual(summary["observed_pair_outcomes"], {"incomplete": 1})
+        self.assertEqual(summary["unstarted_pairs"], 1)
+
+    def test_lost_poll_acknowledgement_cancels_and_stops(self):
+        args = SimpleNamespace(timeout=1, poll_interval=0.001)
+        cancelled = []
+        def api(path, *unused, **kwargs):
+            if unused:  # Submission was acknowledged; the next poll was not.
+                return {"id": "job", "jobs": [{"id": "job", "status": "running"}]}
+            raise OSError("connection lost")
+        app = SimpleNamespace(args=args, api=api, cancel=lambda job_id: cancelled.append(job_id) or True)
+        row = {"url": "https://example.org/a"}
+        with self.assertRaises(OSError):
+            benchmark.measure_pawket(app, row, Path("unused"))
+        self.assertEqual(cancelled, ["job"])
+        self.assertTrue(row["stop_benchmark"])
+
+    def test_lost_submission_acknowledgement_stops_without_guessing_job_id(self):
+        def no_ack(*args, **kwargs):
+            raise TimeoutError("submission acknowledgement lost")
+        app = SimpleNamespace(args=SimpleNamespace(timeout=1), api=no_ack)
+        row = {"url": "https://example.org/a"}
+        with self.assertRaises(TimeoutError):
+            benchmark.measure_pawket(app, row, Path("unused"))
+        self.assertTrue(row["stop_benchmark"])
 
     def test_probe_rejects_wrong_codec_and_duration(self):
         args = SimpleNamespace(ffprobe="ffprobe", timeout=1, full_decode=False)
