@@ -118,7 +118,7 @@ struct Job {
     #[serde(default)]
     cancellable: bool,
     #[serde(default)]
-    retryable: bool,
+    retryable: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -134,6 +134,12 @@ struct Claim {
 impl Job {
     fn is_active(&self) -> bool {
         self.status == "queued" || self.status == "running"
+    }
+
+    fn needs_polling(&self) -> bool {
+        self.is_active()
+            || (self.retryable == Some(false)
+                && matches!(self.status.as_str(), "failed" | "cancelled" | "interrupted"))
     }
 }
 
@@ -983,7 +989,10 @@ async fn refresh_jobs(state: &Shared) -> bool {
     if collected {
         load_history(state.clone()).await;
     }
-    mine.iter().any(Job::is_active)
+    // A terminal row can still be cleaning up its previous attempt. Keep
+    // watching until Retry becomes available, including in a reopened popup.
+    // None identifies an older engine that does not expose action flags.
+    mine.iter().any(Job::needs_polling)
 }
 
 /// Hand a finished file to the browser, once. The engine lets only the
@@ -1058,7 +1067,7 @@ fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Res
         actions.set_class_name("job-actions");
         let action = if job.cancellable && job.is_active() {
             Some(("cancel", "Cancel"))
-        } else if job.retryable && !job.is_active() && job.status != "done" {
+        } else if job.retryable == Some(true) && !job.is_active() && job.status != "done" {
             Some(("retry", "Retry"))
         } else {
             None

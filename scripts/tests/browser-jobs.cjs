@@ -144,6 +144,17 @@ async function main() {
       await page.waitForSelector('.job[data-status="failed"]');
       assert.equal(await page.locator('#jobs-list button').count(), 0);
 
+      // A reopened popup can see cancellation before its cleanup finishes.
+      // Keep polling until the engine makes Retry available, even with no
+      // queued/running rows and no action request owned by this window.
+      jobs = [job('stopping1', 'cancelled', surface, { retryable: false })];
+      await page.reload();
+      await page.waitForSelector('.job[data-status="cancelled"]');
+      assert.equal(await page.locator('#jobs-list button').count(), 0);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      jobs[0].retryable = true;
+      await page.waitForSelector('button[data-job-id="stopping1"][data-job-action="retry"]', { timeout: 5_000 });
+
       if (surface === 'web') {
         jobs = [job('reconnect1', 'running', surface)];
         await page.reload();
