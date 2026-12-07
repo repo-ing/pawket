@@ -1015,6 +1015,7 @@ async fn collect_file(connection: &Connection, surface: Surface, job: &Job) -> b
 fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Result<(), JsValue> {
     let document = document()?;
     let list = element("jobs-list")?;
+    let scroll_top = list.scroll_top();
     let focused = document.active_element().and_then(|element| {
         Some((
             element.get_attribute("data-job-id")?,
@@ -1098,6 +1099,9 @@ fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Res
     if let Some(button) = restore_focus {
         let _ = button.focus();
     }
+    // Redrawing or restoring focus must not pull users away from lower rows
+    // while they are choosing a queued download to cancel or retry.
+    list.set_scroll_top(scroll_top);
     Ok(())
 }
 

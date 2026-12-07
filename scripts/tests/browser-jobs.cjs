@@ -105,6 +105,19 @@ async function main() {
       }
       assert.ok(polls > before + 1, 'active queue continues polling');
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-job-id')), 'running1', 'polling preserves keyboard focus');
+      const list = page.locator('#jobs-list');
+      const scrollTop = await list.evaluate(element => {
+        element.scrollTop = element.scrollHeight;
+        return element.scrollTop;
+      });
+      assert.ok(scrollTop > 0, 'long queues can scroll');
+      const scrollPoll = polls;
+      const scrollDeadline = Date.now() + 5_000;
+      while (polls <= scrollPoll + 1 && Date.now() < scrollDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(polls > scrollPoll + 1, 'long queues continue polling');
+      assert.equal(await list.evaluate(element => element.scrollTop), scrollTop, 'polling preserves queue scroll position');
       await cancel.evaluate(button => { button.click(); button.click(); });
       await page.waitForSelector('button[data-job-id="running1"][data-job-action="retry"]');
       assert.equal(actions.filter(([id, action]) => id === 'running1' && action === 'cancel').length, 1, 'duplicate cancellation is suppressed');
@@ -140,7 +153,7 @@ async function main() {
       }
       assert.deepEqual(errors, [], `${surface}: no browser exceptions`);
       await context.close();
-      console.log(`${surface}: cancel, retry, restart display, authentication, focus, 10-row list and legacy API checks passed`);
+      console.log(`${surface}: cancel, retry, restart display, authentication, focus, scroll, 10-row list and legacy API checks passed`);
     }
   } finally {
     if (browser) await browser.close();
