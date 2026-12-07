@@ -18,7 +18,7 @@ const DEFAULT_ENGINE: &str = "http://127.0.0.1:3987";
 const MIN_ITEMS_FOR_SAVE_ALL: usize = 2;
 const MAX_HISTORY_SHOWN: usize = 8;
 const JOB_POLL_MS: i32 = 600;
-const MAX_JOBS_SHOWN: usize = 6;
+const MAX_JOBS_SHOWN: usize = 30;
 
 type Shared = Rc<RefCell<State>>;
 
@@ -55,6 +55,10 @@ struct State {
     history_listeners: Vec<Closure<dyn FnMut(Event)>>,
     /// True while the job list is being refreshed on a timer.
     is_polling: bool,
+    /// Ignore an old poll when a newer user action has changed the queue.
+    jobs_revision: u64,
+    /// Prevent repeated clicks while an action is being acknowledged.
+    job_actions: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,6 +115,10 @@ struct Job {
     #[serde(default)]
     error: Option<JobFailure>,
     delivered: bool,
+    #[serde(default)]
+    cancellable: bool,
+    #[serde(default)]
+    retryable: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -126,6 +134,12 @@ struct Claim {
 impl Job {
     fn is_active(&self) -> bool {
         self.status == "queued" || self.status == "running"
+    }
+
+    fn needs_polling(&self) -> bool {
+        self.is_active()
+            || (self.retryable == Some(false)
+                && matches!(self.status.as_str(), "failed" | "cancelled" | "interrupted"))
     }
 }
 
@@ -198,6 +212,8 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         format_listeners: Vec::new(),
         history_listeners: Vec::new(),
         is_polling: false,
+        jobs_revision: 0,
+        job_actions: Vec::new(),
     }));
 
     input("api-base")?.set_value(&state.borrow().connection.base);
@@ -331,15 +347,59 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
             }
         })?;
     }
+    if element("jobs-list").is_ok() {
+        // One delegated listener survives the periodic redraws and serves
+        // both the website and the Chrome popup.
+        bind("jobs-list", "click", {
+            let state = state.clone();
+            move |event| {
+                let Some(target) = event
+                    .target()
+                    .and_then(|value| value.dyn_into::<Element>().ok())
+                else {
+                    return;
+                };
+                let Ok(Some(button)) = target.closest("button[data-job-action]") else {
+                    return;
+                };
+                let Some(id) = button.get_attribute("data-job-id") else {
+                    return;
+                };
+                let Some(action) = button.get_attribute("data-job-action") else {
+                    return;
+                };
+                if !matches!(action.as_str(), "cancel" | "retry")
+                    || id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                {
+                    return;
+                }
+                event.prevent_default();
+                let state = state.clone();
+                spawn_local(async move { change_job(state, id, action).await });
+            }
+        })?;
+    }
     if element("clear-jobs").is_ok() {
         bind("clear-jobs", "click", {
             let state = state.clone();
             move |_| {
                 let state = state.clone();
                 spawn_local(async move {
-                    let connection = state.borrow().connection.clone();
+                    let connection = {
+                        let mut current = state.borrow_mut();
+                        current.jobs_revision += 1;
+                        current.connection.clone()
+                    };
                     let body = serde_json::json!({});
-                    let _ = request_json(&connection, "/v1/jobs/clear", Some(body), 8_000).await;
+                    if let Err(error) =
+                        request_json(&connection, "/v1/jobs/clear", Some(body), 8_000).await
+                    {
+                        show_error(&state, error);
+                    }
+                    state.borrow_mut().jobs_revision += 1;
                     refresh_jobs(&state).await;
                 });
             }
@@ -404,6 +464,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 let mut state = state.borrow_mut();
                 state.connection = connection;
                 state.connection_revision = state.connection_revision.wrapping_add(1);
+                state.jobs_revision = state.jobs_revision.wrapping_add(1);
             }
             clear_result(&state);
             show_connection(&state, false);
@@ -571,6 +632,7 @@ async fn save_file(state: Shared) {
 /// Ask the engine to download each format in the background, then follow
 /// their progress. The engine keeps going if this window closes.
 async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
+    state.borrow_mut().jobs_revision += 1;
     let surface = state.borrow().surface;
     let (connection, revision) = begin_request(&state);
     busy(true, "Inspect");
@@ -595,6 +657,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
     if !finish_request(&state, revision) {
         return;
     }
+    state.borrow_mut().jobs_revision += 1;
     match failure {
         Some(error) if started == 0 => show_error(&state, error),
         Some(error) => status(
@@ -784,6 +847,73 @@ async fn save_all(state: Shared) {
     start_jobs(state, source, format_ids).await;
 }
 
+/// Cancel or retry the engine job, not merely the browser's progress display.
+async fn change_job(state: Shared, id: String, action: String) {
+    let (connection, revision) = {
+        let mut current = state.borrow_mut();
+        if current.job_actions.contains(&id) {
+            return;
+        }
+        current.job_actions.push(id.clone());
+        current.jobs_revision += 1;
+        (current.connection.clone(), current.connection_revision)
+    };
+    if let Ok(list) = element("jobs-list") {
+        if let Ok(buttons) = list.query_selector_all("button[data-job-action]") {
+            for index in 0..buttons.length() {
+                if let Some(button) = buttons
+                    .item(index)
+                    .and_then(|node| node.dyn_into::<HtmlButtonElement>().ok())
+                {
+                    if button.get_attribute("data-job-id").as_deref() == Some(id.as_str()) {
+                        button.set_disabled(true);
+                        button.set_text_content(Some(if action == "cancel" {
+                            "Stopping…"
+                        } else {
+                            "Retrying…"
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let path = format!("/v1/jobs/{id}/{action}");
+    let result = request_json(&connection, &path, Some(serde_json::json!({})), 15_000).await;
+    {
+        let mut current = state.borrow_mut();
+        current.job_actions.retain(|pending| pending != &id);
+        current.jobs_revision += 1;
+        if current.connection_revision != revision {
+            return;
+        }
+    }
+    match result {
+        Ok(value) => {
+            let status_code = value
+                .get("jobs")
+                .and_then(|jobs| jobs.as_array())
+                .and_then(|jobs| {
+                    jobs.iter().find(|job| {
+                        job.get("id").and_then(|value| value.as_str()) == Some(id.as_str())
+                    })
+                })
+                .and_then(|job| job.get("status"))
+                .and_then(|value| value.as_str());
+            if action == "cancel" && status_code == Some("cancelled") {
+                status("Download cancelled.", "idle");
+            } else if action == "retry" {
+                status(
+                    "Retrying from the beginning. Checking the selected format again.",
+                    "busy",
+                );
+            }
+        }
+        Err(error) => show_error(&state, error),
+    }
+    refresh_jobs(&state).await;
+    watch_jobs(state);
+}
+
 /// Refresh the job list on a timer until nothing is downloading. Safe to
 /// call repeatedly: only one watcher runs at a time.
 fn watch_jobs(state: Shared) {
@@ -797,7 +927,7 @@ fn watch_jobs(state: Shared) {
     spawn_local(async move {
         loop {
             let has_active = refresh_jobs(&state).await;
-            if !has_active {
+            if !has_active && state.borrow().job_actions.is_empty() {
                 break;
             }
             sleep_ms(JOB_POLL_MS).await;
@@ -809,18 +939,34 @@ fn watch_jobs(state: Shared) {
 /// Fetch this surface's jobs, draw them, and collect any finished file.
 /// Returns true while something is still queued or downloading.
 async fn refresh_jobs(state: &Shared) -> bool {
-    let (connection, surface) = {
+    let (connection, surface, revision) = {
         let state = state.borrow();
-        (state.connection.clone(), state.surface)
+        (state.connection.clone(), state.surface, state.jobs_revision)
     };
-    let Some(jobs) = request_json(&connection, "/v1/jobs", None, 8_000)
-        .await
-        .ok()
-        .and_then(|value| serde_json::from_value::<JobList>(value).ok())
-        .map(|list| list.jobs)
-    else {
-        // The engine is unreachable; stop watching rather than spin.
-        return false;
+    let response = request_json(&connection, "/v1/jobs", None, 8_000).await;
+    if state.borrow().jobs_revision != revision {
+        return true;
+    }
+    let jobs = match response {
+        Ok(value) => match serde_json::from_value::<JobList>(value) {
+            Ok(list) => list.jobs,
+            Err(_) => {
+                status(
+                    "Couldn’t read the download queue. Reload this page to reconnect.",
+                    "error",
+                );
+                return false;
+            }
+        },
+        Err(mut error) => {
+            if surface == Surface::Web && error.pairing {
+                error.message =
+                    "Pawket restarted. Reload this page to reconnect and see your saved queue."
+                        .into();
+            }
+            show_error(state, error);
+            return false;
+        }
     };
     let mine: Vec<Job> = jobs
         .into_iter()
@@ -833,13 +979,20 @@ async fn refresh_jobs(state: &Shared) -> bool {
     {
         collected |= collect_file(&connection, surface, job).await;
     }
-    if render_jobs(&connection, &mine).is_err() {
+    if state.borrow().jobs_revision != revision {
+        return true;
+    }
+    let pending = state.borrow().job_actions.clone();
+    if render_jobs(&connection, &mine, &pending).is_err() {
         hidden("jobs", true);
     }
     if collected {
         load_history(state.clone()).await;
     }
-    mine.iter().any(Job::is_active)
+    // A terminal row can still be cleaning up its previous attempt. Keep
+    // watching until Retry becomes available, including in a reopened popup.
+    // None identifies an older engine that does not expose action flags.
+    mine.iter().any(Job::needs_polling)
 }
 
 /// Hand a finished file to the browser, once. The engine lets only the
@@ -868,9 +1021,17 @@ async fn collect_file(connection: &Connection, surface: Surface, job: &Job) -> b
     }
 }
 
-fn render_jobs(connection: &Connection, jobs: &[Job]) -> Result<(), JsValue> {
+fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Result<(), JsValue> {
     let document = document()?;
     let list = element("jobs-list")?;
+    let scroll_top = list.scroll_top();
+    let focused = document.active_element().and_then(|element| {
+        Some((
+            element.get_attribute("data-job-id")?,
+            element.get_attribute("data-job-action")?,
+        ))
+    });
+    let mut restore_focus: Option<HtmlButtonElement> = None;
     list.set_text_content(None);
     for job in jobs.iter().take(MAX_JOBS_SHOWN) {
         let row = document.create_element("li")?;
@@ -886,15 +1047,50 @@ fn render_jobs(connection: &Connection, jobs: &[Job]) -> Result<(), JsValue> {
         if job.is_active() {
             let bar = document.create_element("progress")?;
             // Without a value the bar shows as "working, size unknown".
-            if let Some(total) = job.bytes_total.filter(|_| job.status == "running") {
+            if let Some(total) = job
+                .bytes_total
+                .filter(|total| *total > 0 && job.status == "running")
+            {
                 bar.set_attribute("max", &total.to_string())?;
                 bar.set_attribute("value", &job.bytes_done.min(total).to_string())?;
             }
+            bar.set_attribute(
+                "aria-label",
+                &format!("Download progress for {}", job.title),
+            )?;
             row.append_child(&bar)?;
         }
         let detail = document.create_element("span")?;
         detail.set_text_content(Some(&job_detail(job)));
         row.append_child(&detail)?;
+        let actions = document.create_element("div")?;
+        actions.set_class_name("job-actions");
+        let action = if job.cancellable && job.is_active() {
+            Some(("cancel", "Cancel"))
+        } else if job.retryable == Some(true) && !job.is_active() && job.status != "done" {
+            Some(("retry", "Retry"))
+        } else {
+            None
+        };
+        if let Some((action, label)) = action {
+            let button: HtmlButtonElement = document.create_element("button")?.dyn_into()?;
+            button.set_type("button");
+            button.set_class_name("job-action");
+            button.set_attribute("data-job-id", &job.id)?;
+            button.set_attribute("data-job-action", action)?;
+            button.set_attribute("aria-label", &format!("{label} download: {}", job.title))?;
+            let waiting = pending.contains(&job.id);
+            button.set_disabled(waiting);
+            button.set_text_content(Some(if waiting { "Please wait…" } else { label }));
+            actions.append_child(&button)?;
+            if focused
+                .as_ref()
+                .is_some_and(|(id, previous)| id == &job.id && previous == action)
+                && !waiting
+            {
+                restore_focus = Some(button);
+            }
+        }
         if let (Some(url), Some(filename)) = (job.url.as_deref(), job.filename.as_deref()) {
             if let Ok(href) = file_url(url, &connection.base) {
                 let again: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
@@ -902,12 +1098,19 @@ fn render_jobs(connection: &Connection, jobs: &[Job]) -> Result<(), JsValue> {
                 again.set_download(filename);
                 again.set_text_content(Some("Download again"));
                 again.set_attribute("rel", "noopener noreferrer")?;
-                row.append_child(&again)?;
+                actions.append_child(&again)?;
             }
         }
+        row.append_child(&actions)?;
         list.append_child(&row)?;
     }
     hidden("jobs", jobs.is_empty());
+    if let Some(button) = restore_focus {
+        let _ = button.focus();
+    }
+    // Redrawing or restoring focus must not pull users away from lower rows
+    // while they are choosing a queued download to cancel or retry.
+    list.set_scroll_top(scroll_top);
     Ok(())
 }
 
@@ -931,6 +1134,12 @@ fn job_detail(job: &Job) -> String {
             job.filename.as_deref().unwrap_or("File")
         ),
         "done" => format!("Saved · {}", human_bytes(job.bytes_done)),
+        "cancelled" => "Cancelled".to_owned(),
+        "interrupted" => job
+            .error
+            .as_ref()
+            .map(|error| error.message.clone())
+            .unwrap_or_else(|| "Interrupted when Pawket stopped. Retry to download again.".into()),
         _ => job
             .error
             .as_ref()
