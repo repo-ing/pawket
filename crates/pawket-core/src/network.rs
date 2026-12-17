@@ -2,8 +2,10 @@ use crate::{PawketError, Result};
 use futures_util::StreamExt;
 use reqwest::header::LOCATION;
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use url::{Host, Url};
 
@@ -149,78 +151,200 @@ pub async fn fetch(url: Url) -> Result<(Url, reqwest::Response)> {
 
 /// Apply a provider's provenance rules before every request, including redirects.
 pub async fn fetch_scoped(url: Url, allowed: fn(&Url) -> bool) -> Result<(Url, reqwest::Response)> {
-    fetch_with(url, allowed, TIMEOUTS).await
+    let fetched = Connections::shared().fetch(url, allowed).await?;
+    Ok((fetched.url, fetched.response))
 }
 
-pub(crate) async fn fetch_with(
-    mut url: Url,
-    allowed: fn(&Url) -> bool,
+/// How long a host's checked addresses, and the connections open to them,
+/// are reused before the host is looked up and checked again.
+const REUSE_FOR: Duration = Duration::from_secs(120);
+
+/// A response and where it finally came from.
+pub(crate) struct Fetched {
+    pub url: Url,
+    pub response: reqwest::Response,
+}
+
+/// One HTTP client per host, so a look-up and the download after it share
+/// connections and TLS sessions. Each client resolves only its own host,
+/// and only to the addresses that were checked for it.
+pub(crate) struct Connections {
     timeouts: Timeouts,
-) -> Result<(Url, reqwest::Response)> {
-    // Never silently bypass an operator-configured outbound proxy. The
-    // direct transport below is safe only when direct egress is permitted.
-    if [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ]
-    .iter()
-    .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
-    {
-        return Err(PawketError::ProxyUnsupported);
-    }
-    for redirects in 0..=MAX_REDIRECTS {
-        url = validate_url(url.as_str())?;
-        if !allowed(&url) {
-            return Err(PawketError::BlockedAddress);
+    reuse_for: Duration,
+    hosts: Mutex<HashMap<(String, u16), Pinned>>,
+}
+
+impl Connections {
+    pub(crate) fn new(timeouts: Timeouts, reuse_for: Duration) -> Self {
+        Self {
+            timeouts,
+            reuse_for,
+            hosts: Mutex::new(HashMap::new()),
         }
-        let addresses = addresses(&url).await?;
-        let host = url.host_str().ok_or(PawketError::InvalidUrl)?;
-        // A fresh resolver override pins the checked destination for each hop.
-        // Proxy use is intentionally unsupported: a proxy can resolve a
-        // hostname independently, invalidating this application's DNS pin.
-        // Deploy behind an ingress proxy; outbound requests are direct HTTPS.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .resolve_to_addrs(host, &addresses)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.idle)
-            .user_agent(concat!(
-                "Pawket/",
-                env!("CARGO_PKG_VERSION"),
-                " (Rust media client)"
-            ))
-            .build()?;
-        let response = client.get(url.clone()).send().await?;
-        if response.status().is_redirection() {
-            if redirects == MAX_REDIRECTS {
-                return Err(PawketError::RedirectLimit);
+    }
+
+    pub(crate) fn shared() -> &'static Self {
+        static SHARED: LazyLock<Connections> =
+            LazyLock::new(|| Connections::new(TIMEOUTS, REUSE_FOR));
+        &SHARED
+    }
+
+    /// The client for `url`'s host. Within `reuse_for` of the host's check
+    /// it is the same client; after that the host is resolved, every address
+    /// checked, and a new client pinned to them.
+    pub(crate) async fn pinned(&self, url: &Url) -> Result<Pinned> {
+        let host = url
+            .host_str()
+            .ok_or(PawketError::InvalidUrl)?
+            .to_ascii_lowercase();
+        let key = (host.clone(), url.port_or_known_default().unwrap_or(443));
+        if let Some(pinned) = self.hosts().get(&key).filter(|pinned| self.fresh(pinned)) {
+            return Ok(pinned.clone());
+        }
+        let pinned = Pinned::new(&host, addresses(url).await?.into(), self.timeouts)?;
+        let mut hosts = self.hosts();
+        hosts.retain(|_, entry| self.fresh(entry));
+        hosts.insert(key, pinned.clone());
+        Ok(pinned)
+    }
+
+    fn fresh(&self, pinned: &Pinned) -> bool {
+        pinned.checked.elapsed() < self.reuse_for
+    }
+
+    fn hosts(&self) -> std::sync::MutexGuard<'_, HashMap<(String, u16), Pinned>> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// GET `url`, checking it and every redirect hop against the address
+    /// rules and `allowed` before any connection is made.
+    pub(crate) async fn fetch(&self, mut url: Url, allowed: fn(&Url) -> bool) -> Result<Fetched> {
+        // Never silently bypass an operator-configured outbound proxy. The
+        // direct transport below is safe only when direct egress is permitted.
+        if [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+        {
+            return Err(PawketError::ProxyUnsupported);
+        }
+        for redirects in 0..=MAX_REDIRECTS {
+            url = validate_url(url.as_str())?;
+            if !allowed(&url) {
+                return Err(PawketError::BlockedAddress);
             }
-            let location = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or(PawketError::InvalidUrl)?;
-            url = validate_url(
-                url.join(location)
-                    .map_err(|_| PawketError::InvalidUrl)?
-                    .as_str(),
-            )?;
-            continue;
+            let pinned = self.pinned(&url).await?;
+            let response = pinned.client.get(url.clone()).send().await?;
+            if response.status().is_redirection() {
+                if redirects == MAX_REDIRECTS {
+                    return Err(PawketError::RedirectLimit);
+                }
+                url = redirect_target(&url, &response)?;
+                continue;
+            }
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(PawketError::RateLimited);
+            }
+            if !response.status().is_success() {
+                return Err(PawketError::Http(response.status().as_u16()));
+            }
+            return Ok(Fetched { url, response });
         }
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(PawketError::RateLimited);
-        }
-        if !response.status().is_success() {
-            return Err(PawketError::Http(response.status().as_u16()));
-        }
-        return Ok((url, response));
+        Err(PawketError::RedirectLimit)
     }
-    Err(PawketError::RedirectLimit)
+}
+
+/// Where a redirect points, checked like any link the user gives.
+pub(crate) fn redirect_target(from: &Url, response: &reqwest::Response) -> Result<Url> {
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(PawketError::InvalidUrl)?;
+    validate_url(
+        from.join(location)
+            .map_err(|_| PawketError::InvalidUrl)?
+            .as_str(),
+    )
+}
+
+/// An HTTP client for one host that can reach only the addresses checked
+/// for it. Proxies are never used: a proxy would resolve the name itself
+/// and undo the pin. Redirects are not followed; `Connections::fetch`
+/// checks each hop.
+#[derive(Clone)]
+pub(crate) struct Pinned {
+    client: reqwest::Client,
+    checked: Instant,
+}
+
+impl Pinned {
+    pub(crate) fn new(
+        host: &str,
+        addresses: Arc<[SocketAddr]>,
+        timeouts: Timeouts,
+    ) -> Result<Self> {
+        let host: Arc<str> = host.to_ascii_lowercase().into();
+        Ok(Self {
+            client: pinned_client(&host, &addresses, timeouts).build()?,
+            checked: Instant::now(),
+        })
+    }
+}
+
+fn pinned_client(
+    host: &Arc<str>,
+    addresses: &Arc<[SocketAddr]>,
+    timeouts: Timeouts,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(PinnedResolver {
+            host: host.clone(),
+            addresses: addresses.clone(),
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .user_agent(concat!(
+            "Pawket/",
+            env!("CARGO_PKG_VERSION"),
+            " (Rust media client)"
+        ))
+}
+
+/// Answers for one name only, with the addresses checked for it; any other
+/// name fails rather than reaching the system resolver.
+struct PinnedResolver {
+    host: Arc<str>,
+    addresses: Arc<[SocketAddr]>,
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let answer: std::result::Result<
+            reqwest::dns::Addrs,
+            Box<dyn std::error::Error + Send + Sync>,
+        > = if name
+            .as_str()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&self.host)
+        {
+            let addresses = self.addresses.clone();
+            Ok(Box::new((0..addresses.len()).map(move |at| addresses[at])))
+        } else {
+            Err("this connection is pinned to another host".into())
+        };
+        Box::pin(std::future::ready(answer))
+    }
 }
 
 /// Read a whole response body, failing once it exceeds `limit` bytes.
@@ -257,6 +381,100 @@ mod tests {
         idle: Duration::from_millis(300),
     };
 
+    fn quick() -> Connections {
+        Connections::new(QUICK, REUSE_FOR)
+    }
+
+    async fn body(fetched: Fetched) -> Vec<u8> {
+        read_limited(fetched.response, 1 << 24).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_look_up_and_the_download_after_it_share_one_connection() {
+        let data = pattern(100_000);
+        let served = data.clone();
+        let server =
+            TestServer::start(move |request| Reply::file(request, &served, "\"v1\"")).await;
+        let connections = quick();
+        for _ in 0..2 {
+            let fetched = connections
+                .fetch(server.url("/clip.mp4"), |_| true)
+                .await
+                .unwrap();
+            assert_eq!(body(fetched).await, data);
+        }
+        assert_eq!(server.connections(), 1);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reuse_ends_and_the_host_is_checked_again() {
+        let server = TestServer::start(|_| Reply::ok(b"media".to_vec())).await;
+        let connections = Connections::new(QUICK, Duration::ZERO);
+        for _ in 0..2 {
+            let fetched = connections
+                .fetch(server.url("/a.mp4"), |_| true)
+                .await
+                .unwrap();
+            assert_eq!(body(fetched).await, b"media");
+        }
+        assert_eq!(server.connections(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_client_resolves_only_its_own_host_to_the_checked_addresses() {
+        let server = TestServer::start(|_| Reply::ok(b"media".to_vec())).await;
+        let checked: Arc<[SocketAddr]> =
+            vec![SocketAddr::from(([127, 0, 0, 1], server.port))].into();
+        let pinned = Pinned::new("media.example", checked, QUICK).unwrap();
+        let mine = format!("http://media.example:{}/a.mp4", server.port);
+        let response = pinned.client.get(&mine).send().await.unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"media");
+        for other in ["other.example", "localhost", "media.example.evil.test"] {
+            let theirs = format!("http://{other}:{}/a.mp4", server.port);
+            assert!(
+                pinned.client.get(&theirs).send().await.is_err(),
+                "reached {other}"
+            );
+        }
+        assert_eq!(server.connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_redirect_hop_is_still_checked() {
+        let forbidden = TestServer::forbidden().await;
+        let plain = format!("http://127.0.0.1:{}/secret", forbidden.port);
+        let secure = format!("https://127.0.0.1:{}/secret", forbidden.port);
+        let next = TestServer::start(|_| Reply::ok(b"media".to_vec())).await;
+        let onward = next.url("/clip.mp4").to_string();
+        let server = TestServer::start(move |request| match request.path.as_str() {
+            "/plain" => Reply::redirect(&plain),
+            "/secure" => Reply::redirect(&secure),
+            "/metadata" => Reply::redirect("https://169.254.169.254/latest"),
+            _ => Reply::redirect(&onward),
+        })
+        .await;
+        let connections = quick();
+        let fetched = connections
+            .fetch(server.url("/public"), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(fetched.url, next.url("/clip.mp4"));
+        assert_eq!(body(fetched).await, b"media");
+        for path in ["/plain", "/secure", "/metadata"] {
+            let error = connections
+                .fetch(server.url(path), |_| true)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, PawketError::BlockedAddress | PawketError::InvalidUrl),
+                "{path}: {error:?}"
+            );
+        }
+        assert_eq!(forbidden.connections(), 0);
+    }
+
     #[tokio::test]
     async fn a_slow_but_steady_body_is_not_cut_off() {
         let body = pattern(40 * 1024);
@@ -268,9 +486,11 @@ mod tests {
         })
         .await;
         let started = Instant::now();
-        let (_, response) = fetch_with(server.url("/slow.mp4"), |_| true, QUICK)
+        let response = quick()
+            .fetch(server.url("/slow.mp4"), |_| true)
             .await
-            .unwrap();
+            .unwrap()
+            .response;
         assert_eq!(read_limited(response, 1 << 20).await.unwrap(), body);
         assert!(started.elapsed() > QUICK.idle * 3);
     }
@@ -283,9 +503,11 @@ mod tests {
         })
         .await;
         let started = Instant::now();
-        let (_, response) = fetch_with(server.url("/stall.mp4"), |_| true, QUICK)
+        let response = quick()
+            .fetch(server.url("/stall.mp4"), |_| true)
             .await
-            .unwrap();
+            .unwrap()
+            .response;
         let error = read_limited(response, 1 << 20).await.unwrap_err();
         assert!(matches!(error, PawketError::Network(_)), "{error:?}");
         assert!(
@@ -303,9 +525,11 @@ mod tests {
         })
         .await;
         let started = Instant::now();
-        let error = fetch_with(server.url("/quiet.mp4"), |_| true, QUICK)
+        let error = quick()
+            .fetch(server.url("/quiet.mp4"), |_| true)
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert!(matches!(error, PawketError::Network(_)), "{error:?}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
