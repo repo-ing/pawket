@@ -38,7 +38,7 @@ class PackageManagerTests(unittest.TestCase):
     def test_the_formula_pins_each_platform(self):
         sums = fake_sums()
         text = package_managers.formula("v1.2.3", sums)
-        self.assertIn('version "1.2.3"', text)
+        self.assertNotIn("version \"", text)  # Homebrew reads it from the URLs
         for name in NAMES[:4]:
             url = f"https://github.com/repo-ing/pawket/releases/download/v1.2.3/{name}"
             self.assertRegex(text, rf'url "{re.escape(url)}"\n\s+sha256 "{sums[name]}"')

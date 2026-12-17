@@ -51,14 +51,15 @@ def download_url(tag: str, name: str) -> str:
 
 
 def formula(tag: str, sums: dict[str, str]) -> str:
-    """The Homebrew formula. Platforms the release has no ZIP for are left out."""
-    version = TAG.fullmatch(tag)[1]
+    """The Homebrew formula. Platforms the release has no ZIP for are left out.
+
+    No `version` line: Homebrew reads it from the download URLs.
+    """
     lines = [
         "# Written by scripts/release/package_managers.py for each release.",
         "class Pawket < Formula",
         f'  desc "{DESCRIPTION}"',
         f'  homepage "https://github.com/{REPOSITORY}"',
-        f'  version "{version}"',
         '  license "MIT"',
         "",
         '  depends_on "ffmpeg"',

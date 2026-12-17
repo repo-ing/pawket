@@ -2,7 +2,6 @@
 class Pawket < Formula
   desc "Save video and audio from a link as MP4, MP3 and more, on your own computer"
   homepage "https://github.com/repo-ing/pawket"
-  version "0.3.6"
   license "MIT"
 
   depends_on "ffmpeg"
