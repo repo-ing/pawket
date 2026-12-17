@@ -214,6 +214,17 @@ def stop_server(server: subprocess.Popen[bytes]) -> None:
     stop_group(server)
 
 
+def program_size(path: Path) -> tuple[int, str]:
+    """Bytes a yt-dlp needs on disk, and what kind it is. A folder build
+    (yt-dlp_macos.zip, yt-dlp_linux.zip) runs from its `_internal` folder,
+    so the whole folder counts, not just the launcher beside it."""
+    if (path.parent / "_internal").is_dir():
+        return folder_bytes(path.parent), "standalone folder build"
+    if path.read_bytes()[:2] == b"#!":
+        return path.stat().st_size, "script run by Python"
+    return path.stat().st_size, "standalone program"
+
+
 def tool_details(tools: Tools) -> dict[str, Any]:
     def version(command: list[str], prefix: str = "") -> str:
         done = subprocess.run(command, capture_output=True, text=True, timeout=60)
@@ -221,13 +232,12 @@ def tool_details(tools: Tools) -> dict[str, Any]:
         return line.removeprefix(prefix)
 
     ytdlp = Path(shutil.which(tools.ytdlp) or tools.ytdlp).resolve()
-    script = ytdlp.read_bytes()[:2] == b"#!"
+    ytdlp_bytes, kind = program_size(ytdlp)
     return {
         "pawket": {"version": version([tools.pawket, "--version"], "pawket "),
                    "binary_bytes": os.path.getsize(tools.pawket)},
         "yt-dlp": {"version": version([str(ytdlp), "--version"]),
-                   "binary_bytes": ytdlp.stat().st_size,
-                   "kind": "script run by Python" if script else "standalone program"},
+                   "binary_bytes": ytdlp_bytes, "kind": kind},
         "host": {"system": platform.system(), "machine": platform.machine(),
                  "release": platform.release()},
     }
