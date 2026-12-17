@@ -319,3 +319,30 @@ fn formats_carry_their_media_item_number() {
         .collect();
     assert_eq!(labels, ["Photo 1", "Video 2 · 4×4", "Video 2 · 2×2"]);
 }
+
+#[test]
+fn the_first_media_image_is_the_thumbnail_and_other_hosts_are_ignored() {
+    let info = post(
+        r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+            {"type":"photo","media_url_https":"https://pbs.twimg.com/media/b.png"},
+            {"type":"photo","media_url_https":"https://pbs.twimg.com/media/c.png"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        info.thumbnail_url.as_deref(),
+        Some("https://pbs.twimg.com/media/b.png")
+    );
+    let elsewhere = post(
+        r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+            {"type":"photo","media_url_https":"https://evil.example/media/b.png"},
+            {"type":"photo","media_url_https":"https://pbs.twimg.com/media/c.png"}]}"#,
+    );
+    // An image from another host is never used, as a photo or a thumbnail.
+    assert_ne!(
+        elsewhere
+            .ok()
+            .and_then(|info| info.thumbnail_url)
+            .as_deref(),
+        Some("https://evil.example/media/b.png")
+    );
+}

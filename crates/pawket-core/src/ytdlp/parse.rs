@@ -23,6 +23,8 @@ pub(crate) struct Info {
     #[serde(default)]
     webpage_url: Option<String>,
     #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
     is_live: Option<bool>,
     #[serde(default)]
     live_status: Option<String>,
@@ -220,6 +222,11 @@ pub(crate) fn to_media_info(
         formats,
         provider: PROVIDER.into(),
         unsupported,
+        thumbnail_url: info
+            .thumbnail
+            .as_deref()
+            .and_then(|url| network::validate_url(url).ok())
+            .map(String::from),
     })
 }
 
@@ -389,6 +396,23 @@ mod tests {
 
     fn source() -> Url {
         Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap()
+    }
+
+    #[test]
+    fn keeps_a_public_thumbnail_and_drops_a_private_one() {
+        let with = |thumbnail: &str| {
+            let json = format!(
+                r#"{{"title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360,"thumbnail":"{thumbnail}"}}"#
+            );
+            to_media_info(&source(), info(&json), MERGE)
+                .unwrap()
+                .thumbnail_url
+        };
+        assert_eq!(
+            with("https://i.ytimg.com/vi/a/hq.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/a/hq.jpg")
+        );
+        assert_eq!(with("https://10.0.0.1/a.jpg"), None);
     }
 
     const VIDEO: &str = r#"{

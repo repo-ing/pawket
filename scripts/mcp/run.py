@@ -35,7 +35,8 @@ DIRECT_AUDIO = "https://www.w3schools.com/html/horse.mp3"
 NO_MEDIA = "https://www.iana.org/help/example-domains"
 # Redirects to upload.wikimedia.org, which isn't commons.wikimedia.org.
 REDIRECT = "https://commons.wikimedia.org/wiki/Special:FilePath/Example.ogg"
-TOOLS = ["pawket_capabilities", "pawket_download", "pawket_download_batch", "pawket_inspect"]
+TOOLS = ["pawket_capabilities", "pawket_clip", "pawket_download", "pawket_download_batch",
+         "pawket_frame", "pawket_inspect", "pawket_thumbnail"]
 CALL_TIMEOUT = 180.0
 
 
@@ -210,10 +211,13 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
                     "used": {"saves": 0, "bytes": 0}, "can_measure_files": True}
         return [f"{key} is {limits.get(key)!r}" for key, value in expected.items() if limits.get(key) != value]
 
+    saved: dict[str, dict[str, Any]] = {}
+
     def want(url: str, wanted: str) -> list[str]:
         is_error, content = session.call("pawket_download", {"url": url, "want": wanted})
         if is_error:
             return [f"save failed: {content}"]
+        saved[url] = content
         return artifact_problems(content, wanted, ffprobe)
 
     def batch() -> list[str]:
@@ -239,13 +243,47 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
         saves = report.get("limits", {}).get("used", {}).get("saves")
         return [] if saves == 5 else [f"used saves is {saves}, expected 5"]
 
-    checks.check("Four tools are listed", tools)
+    checks.check("Seven tools are listed", tools)
     checks.check("Capabilities report the default limits", capabilities)
     checks.check("want=video on an X post saves a measured video with sound", lambda: want(VIDEO, "video"))
     checks.check("want=image on an X post saves the photo", lambda: want(PHOTO, "image"))
     checks.check("want=audio on a direct MP3 saves measured audio", lambda: want(DIRECT_AUDIO, "audio"))
     checks.check("A batch saves in order and reports the bad link", batch)
     checks.check("Capabilities count the session's saves", used)
+    edit_checks(checks, session, ffprobe, saved)
+
+
+def edit_checks(checks: Checks, session: McpSession, ffprobe: str, saved: dict[str, dict[str, Any]]) -> None:
+    def made(tool: str, arguments: dict[str, Any], kind: str, length_ms: int | None = None) -> list[str]:
+        is_error, content = session.call(tool, arguments)
+        if is_error:
+            return [f"{tool} failed: {content}"]
+        problems = artifact_problems(content, kind, ffprobe)
+        duration = probe(ffprobe, content["path"])["duration_ms"]
+        if length_ms is not None and (duration is None or abs(duration - length_ms) > 150):
+            problems.append(f"the clip is {duration} ms long, expected {length_ms}")
+        if "file" in arguments and (content.get("derived_from") or {}).get("file") != arguments["file"]:
+            problems.append(f"derived_from is {content.get('derived_from')}")
+        return problems
+
+    def from_saved(url: str) -> str:
+        if url not in saved:
+            raise RuntimeError("the save this check needs failed earlier")
+        return saved[url]["filename"]
+
+    checks.check("A thumbnail of an X video is a measured picture", lambda: made(
+        "pawket_thumbnail", {"url": VIDEO}, "image"))
+    checks.check("A frame of a saved video is a JPEG of the same size", lambda: made(
+        "pawket_frame", {"file": from_saved(VIDEO), "at_ms": 3000}, "image"))
+    checks.check("A clip of a saved video is a 2-second video with sound", lambda: made(
+        "pawket_clip", {"file": from_saved(VIDEO), "start_ms": 1000, "end_ms": 3000}, "video", 2000))
+    # The MP3 is 1.55 s long.
+    checks.check("A clip of a saved MP3 is a 1-second MP3", lambda: made(
+        "pawket_clip", {"file": from_saved(DIRECT_AUDIO), "start_ms": 200, "end_ms": 1200}, "audio", 1000))
+    checks.check("A frame past the end is refused", lambda: expect_error(
+        session, "pawket_frame", {"file": from_saved(VIDEO), "at_ms": 3_600_000}, "invalid_request"))
+    checks.check("A file outside the output folder is refused", lambda: expect_error(
+        session, "pawket_clip", {"file": "../../etc/passwd", "start_ms": 0, "end_ms": 1000}, "file_not_found"))
 
 
 def limited_checks(checks: Checks, session: McpSession) -> None:

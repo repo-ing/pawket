@@ -23,7 +23,8 @@ pub struct Policy {
     /// Files this session may save.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_saves: Option<u32>,
-    /// Megabytes this session may download in all, failed saves included.
+    /// Megabytes this session may download or create in all, failed
+    /// downloads included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_session_mb: Option<u64>,
     pub max_batch: usize,
@@ -217,7 +218,7 @@ fn mb_refusal(policy: &Policy, limit: u64, committed: u64) -> Refusal {
     Refusal::new(
         "budget_exhausted",
         format!(
-            "This session may download {} MB in all and has {} MB left.",
+            "This session may download or create {} MB in all and has {} MB left.",
             policy.max_session_mb.unwrap_or(0),
             limit.saturating_sub(committed) / BYTES_PER_MB
         ),

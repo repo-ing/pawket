@@ -33,6 +33,22 @@ pub(crate) async fn require_media(path: &Path) -> Result<()> {
     }
 }
 
+/// The file extension of a JPEG, PNG, GIF or WebP image, from its first bytes.
+pub(crate) fn image_extension(head: &[u8]) -> Option<&'static str> {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    if at(0, &[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if at(0, b"\x89PNG") {
+        Some("png")
+    } else if at(0, b"GIF8") {
+        Some("gif")
+    } else if at(0, b"RIFF") && at(8, b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
 /// Whether `head`, the start of a file, matches a known media container.
 pub(crate) fn looks_like_media(head: &[u8]) -> bool {
     let start = &head[..head.len().min(HEAD_BYTES)];
@@ -120,6 +136,19 @@ mod tests {
         }
         // A single 0x47 is not a transport stream; the next packet must agree.
         assert!(!looks_like_media(&padded(b"GET / HTTP/1.1")));
+    }
+
+    #[test]
+    fn names_image_types_and_nothing_else() {
+        assert_eq!(image_extension(b"\xff\xd8\xff\xe0rest"), Some("jpg"));
+        assert_eq!(image_extension(b"\x89PNG\r\n"), Some("png"));
+        assert_eq!(image_extension(b"GIF89a"), Some("gif"));
+        assert_eq!(
+            image_extension(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            Some("webp")
+        );
+        assert_eq!(image_extension(b"RIFF\x00\x00\x00\x00WAVEfmt "), None);
+        assert_eq!(image_extension(b"<html>"), None);
     }
 
     #[tokio::test]

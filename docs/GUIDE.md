@@ -190,6 +190,9 @@ Build the native executable, then add this configuration to your MCP client with
 | `pawket_inspect` | Resolve a URL (including an X post) into its available downloadable formats |
 | `pawket_download` | Save one link: a `format_id` from inspect, or `want` = `video`, `audio` or `image` to skip inspecting |
 | `pawket_download_batch` | Save several links in one call, three at a time; each gets its own result or error |
+| `pawket_thumbnail` | Save the picture a site shows for a link, without the video |
+| `pawket_frame` | Save the picture at one moment of a saved video, as a JPEG |
+| `pawket_clip` | Cut part of a saved video or sound file into a new file |
 
 Example agent request: "Save the audio from these five links." Tools return structured results and errors with a stable `code`. The agent cannot choose an arbitrary filesystem destination in a tool call; the MCP operator sets that directory at startup.
 
@@ -213,6 +216,21 @@ Each saved file comes back as an artifact. An agent can use it without opening t
 
 A batch returns `saved`, `failed` and `results`. Results are in the order given, and each has `url`, `ok`, and either an `artifact` or an `error`. A file stated as video that turns out to have no picture is reported as `audio`.
 
+### Thumbnails, frames and clips
+
+`pawket_frame` and `pawket_clip` work on files already in the output folder. Name the file by the `filename` an artifact gave. A path, a hidden file, or a link that leads outside the folder is refused with `file_not_found`.
+
+- **Clips:** `pawket_clip {"file": "talk.mp4", "start_ms": 60000, "end_ms": 75000}` makes a new file. The cut is exact, because the clip is re-encoded rather than cut at the nearest keyframe.
+  - Video becomes H.264/AAC MP4.
+  - MP3, FLAC and WAV stay in their own format; other sound becomes AAC M4A.
+  - An end past the file's end means the end.
+- **Frames:** `pawket_frame {"file": "talk.mp4", "at_ms": 5000}` saves a JPEG. A time past the end is refused.
+- **Thumbnails:** `pawket_thumbnail {"url": "…"}` saves the picture the site itself shows: a YouTube still, an X post's image or video still, or a page's preview picture. It downloads no video. A link with no such picture gets `no_thumbnail`; save the video and use `pawket_frame` instead.
+- **What you get back:** each tool returns an artifact. A clip or frame has `derived_from` (the source file and the times) instead of `source`.
+- **Requirements:** frames and clips need FFmpeg. As with conversions, FFmpeg only gets opened files, never paths or links.
+- **Limits:** each new file counts as a save against `--max-saves` and by its size against `--max-session-mb`, and `--read-only` refuses all three tools.
+- **File names:** names that mean something special on Windows, such as `CON`, or that contain `:`, are refused on every system.
+
 ### Limits for the agent
 
 Whoever starts `pawket mcp` can limit what the agent may do. The agent can read the limits through `pawket_capabilities` but can't change them.
@@ -222,10 +240,10 @@ Whoever starts `pawket mcp` can limit what the agent may do. The agent can read 
 | `--allow-site youtube.com` | Only links on these sites and their subdomains; repeat for more | `site_not_allowed` |
 | `--read-only` | Inspect only; every save is refused | `read_only` |
 | `--max-saves 20` | Files this session may save. A save that keeps no file doesn't count. | `budget_exhausted` |
-| `--max-session-mb 500` | Megabytes this session may download, including downloads that failed | `budget_exhausted` |
+| `--max-session-mb 500` | Megabytes this session may download or create (clips, frames), including downloads that failed | `budget_exhausted` |
 | `--max-batch 5` | Links per batch: 10 by default, 50 at most | `batch_too_large` |
 
-- **Allowed sites:** the link, and the page it ends up on after any redirect, must be on an allowed site. The media files themselves can come from the site's own file servers on other domains, such as YouTube's `googlevideo.com`, since nearly every site serves media that way. List a site's main domain: `wikimedia.org` covers both `commons.wikimedia.org` and the `upload.wikimedia.org` its file links redirect to. `youtu.be` is a different site from `youtube.com`. Unicode names work. A value that isn't a plain domain name, such as `*.` or `https://x.com`, stops `pawket mcp` from starting, so a typo can never allow every site.
+- **Allowed sites:** the link, and the page it ends up on after any redirect, must be on an allowed site. The media files and thumbnails themselves can come from the site's own file servers on other domains, such as YouTube's `googlevideo.com`, since nearly every site serves media that way. List a site's main domain: `wikimedia.org` covers both `commons.wikimedia.org` and the `upload.wikimedia.org` its file links redirect to. `youtu.be` is a different site from `youtube.com`. Unicode names work. A value that isn't a plain domain name, such as `*.` or `https://x.com`, stops `pawket mcp` from starting, so a typo can never allow every site.
 - **Refusals:** read-only, an allowed-site miss on the link itself, and a used-up budget are refused before Pawket makes any network request.
 - **Megabytes:** before a save starts, the size the site states is set aside, so saves running at the same time can't together pass the limit. A file whose size the site doesn't state can take the session past the limit, and the next save is then refused.
 - **Running at once:** up to three tool calls, and each batch saves three of its links at a time.

@@ -128,6 +128,7 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
         .map(|element| element.text().collect::<String>())
         .unwrap_or_else(|| title_from_url(base));
     let mut candidates: Vec<(String, String, Option<MediaKind>, SourceHints)> = Vec::new();
+    let mut thumbnail = None;
     for element in html.select(&meta_selector) {
         let property = element
             .value()
@@ -137,6 +138,9 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
         let content = element.value().attr("content").unwrap_or("");
         if property == "og:title" && !content.trim().is_empty() {
             title = content.into();
+        }
+        if thumbnail.is_none() && matches!(property, "og:image" | "og:image:secure_url") {
+            thumbnail = public_link(base, content);
         }
         let kind = match property {
             "og:video" | "og:video:url" | "og:video:secure_url" => Some(MediaKind::Video),
@@ -220,6 +224,12 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
     if formats.is_empty() {
         return Err(PawketError::Unsupported);
     }
+    if thumbnail.is_none() {
+        let poster_selector = Selector::parse("video[poster]").expect("constant selector");
+        thumbnail = html
+            .select(&poster_selector)
+            .find_map(|video| public_link(base, video.value().attr("poster").unwrap_or("")));
+    }
     title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         title = "media".into();
@@ -231,7 +241,20 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
         formats,
         provider: "html_media".into(),
         unsupported: Vec::new(),
+        thumbnail_url: thumbnail,
     })
+}
+
+/// A page's link, made absolute, if it is a public HTTPS address.
+fn public_link(base: &Url, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = base.join(raw).ok()?;
+    crate::network::validate_url(url.as_str())
+        .ok()
+        .map(String::from)
 }
 
 #[cfg(test)]
@@ -252,6 +275,46 @@ mod tests {
         assert_eq!(info.formats[2].kind, MediaKind::Audio);
         assert_eq!(info.formats[0].id, "source-1");
         assert_eq!(info.provider, "html_media");
+    }
+
+    #[test]
+    fn finds_the_page_picture_and_refuses_private_ones() {
+        let base = Url::parse("https://example.com/watch/1").unwrap();
+        let video = r#"<video src="/a.mp4"></video>"#;
+        let page = |head: &str, body: &str| {
+            parse_html(
+                &base,
+                &format!("<head>{head}</head><body>{video}{body}</body>"),
+            )
+            .unwrap()
+            .thumbnail_url
+        };
+        assert_eq!(
+            page(r#"<meta property="og:image" content="/still.jpg">"#, ""),
+            Some("https://example.com/still.jpg".into())
+        );
+        assert_eq!(
+            page(
+                "",
+                r#"<video poster="https://cdn.example.com/p.png" src="/b.mp4"></video>"#
+            ),
+            Some("https://cdn.example.com/p.png".into())
+        );
+        assert_eq!(
+            page(
+                r#"<meta property="og:image" content="https://127.0.0.1/a.jpg">"#,
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            page(
+                r#"<meta property="og:image" content="http://example.com/a.jpg">"#,
+                ""
+            ),
+            None
+        );
+        assert_eq!(page("", ""), None);
     }
 
     #[test]

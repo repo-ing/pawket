@@ -34,6 +34,33 @@ struct BatchInput {
     items: Vec<SaveRequest>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ThumbnailInput {
+    /// A public link to a video, post or page.
+    url: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ClipInput {
+    /// The filename of a saved video or sound file, as an artifact gave it.
+    file: String,
+    /// Where the clip starts, in milliseconds from the start of the file.
+    start_ms: u64,
+    /// Where the clip ends, in milliseconds. Past the end means the end.
+    end_ms: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FrameInput {
+    /// The filename of a saved video, as an artifact gave it.
+    file: String,
+    /// The moment to take, in milliseconds from the start.
+    at_ms: u64,
+}
+
 #[derive(Clone)]
 struct PawketMcp {
     agent: Agent,
@@ -113,6 +140,67 @@ impl PawketMcp {
             return busy();
         };
         result(self.agent.save_batch(&input.items).await)
+    }
+
+    #[tool(
+        name = "pawket_thumbnail",
+        description = "Save the picture a site shows for a link (a video's thumbnail, a post's image, a page's preview picture) to the output directory, without saving the video. Returns an artifact with kind=image, width and height. Fails with no_thumbnail when the link has none; then save the video and use pawket_frame.",
+        annotations(
+            title = "Save a thumbnail",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn pawket_thumbnail(
+        &self,
+        Parameters(input): Parameters<ThumbnailInput>,
+    ) -> CallToolResult {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return busy();
+        };
+        result(self.agent.thumbnail(&input.url).await)
+    }
+
+    #[tool(
+        name = "pawket_clip",
+        description = "Cut start_ms..end_ms of a file already saved in the output directory into a new file there. `file` is a filename from an artifact. Video becomes H.264/AAC MP4; sound stays MP3, FLAC or WAV, or becomes AAC M4A. The cut is exact (re-encoded). Returns an artifact with derived_from. Needs FFmpeg.",
+        annotations(
+            title = "Clip a saved file",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pawket_clip(&self, Parameters(input): Parameters<ClipInput>) -> CallToolResult {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return busy();
+        };
+        result(
+            self.agent
+                .clip(&input.file, input.start_ms, input.end_ms)
+                .await,
+        )
+    }
+
+    #[tool(
+        name = "pawket_frame",
+        description = "Save the picture at at_ms of a video already saved in the output directory as a new JPEG there. `file` is a filename from an artifact. Returns an artifact with kind=image and derived_from. Needs FFmpeg.",
+        annotations(
+            title = "Take a frame",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pawket_frame(&self, Parameters(input): Parameters<FrameInput>) -> CallToolResult {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return busy();
+        };
+        result(self.agent.frame(&input.file, input.at_ms).await)
     }
 
     #[tool(
@@ -229,9 +317,12 @@ mod tests {
             names,
             [
                 "pawket_capabilities",
+                "pawket_clip",
                 "pawket_download",
                 "pawket_download_batch",
-                "pawket_inspect"
+                "pawket_frame",
+                "pawket_inspect",
+                "pawket_thumbnail"
             ]
         );
         for name in ["pawket_download", "pawket_download_batch"] {

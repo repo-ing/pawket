@@ -256,7 +256,14 @@ pub(crate) fn parse_post(source: &Url, post_id: &str, post: Post) -> Result<Medi
         .filter(|name| is_valid_screen_name(name));
     let mut formats = Vec::new();
     let mut unsupported = Vec::new();
+    let mut thumbnail = None;
     for (number, media) in decode_media(&post) {
+        if thumbnail.is_none() {
+            // A photo's own image, or the still X shows before a video plays.
+            thumbnail = media
+                .as_ref()
+                .and_then(|media| media_url(media.media_url_https.as_deref()));
+        }
         let (mut found, mut skipped) = match media {
             Some(media) => media_formats(number, &media),
             None => (Vec::new(), vec![unreadable(number)]),
@@ -286,6 +293,7 @@ pub(crate) fn parse_post(source: &Url, post_id: &str, post: Post) -> Result<Medi
         formats: numbered(formats),
         provider: "x".into(),
         unsupported,
+        thumbnail_url: thumbnail.map(String::from),
     })
 }
 
