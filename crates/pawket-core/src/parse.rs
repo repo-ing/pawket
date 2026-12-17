@@ -246,36 +246,54 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
     })
 }
 
+/// The most caption tracks read from one page.
+const MAX_PAGE_TRACKS: usize = 40;
+
 /// Caption files a page links with `<track kind="captions|subtitles">`.
 fn page_captions(base: &Url, html: &Html) -> Vec<crate::CaptionTrack> {
     let selector =
         Selector::parse("video track[src], audio track[src]").expect("constant selector");
-    html.select(&selector)
+    let tracks = html
+        .select(&selector)
         .filter(|track| {
             let kind = track.value().attr("kind").unwrap_or("subtitles");
             kind.eq_ignore_ascii_case("subtitles") || kind.eq_ignore_ascii_case("captions")
         })
         .filter_map(|track| {
             let url = public_link(base, track.value().attr("src")?)?;
+            // A track without a usable language is still captions.
             let lang = track
                 .value()
                 .attr("srclang")
+                .map(str::trim)
+                .filter(|lang| crate::captions::is_plain_language(lang))
                 .unwrap_or("und")
-                .trim()
                 .to_string();
             let label = track
                 .value()
                 .attr("label")
                 .map(str::trim)
                 .filter(|l| !l.is_empty());
-            crate::captions::is_plain_language(&lang).then(|| crate::CaptionTrack {
-                lang,
-                label: label.map(|l| l.chars().take(MAX_LABEL_CHARS).collect()),
-                automatic: false,
-                url: Some(url),
-            })
+            let is_default = track.value().attr("default").is_some();
+            Some((
+                is_default,
+                crate::CaptionTrack {
+                    lang,
+                    label: label.map(|l| l.chars().take(MAX_LABEL_CHARS).collect()),
+                    automatic: false,
+                    url: Some(url),
+                },
+            ))
         })
-        .take(40)
+        .take(MAX_PAGE_TRACKS)
+        .collect::<Vec<_>>();
+    // The track the page marks `default` is the one it shows first.
+    let (first, rest): (Vec<_>, Vec<_>) =
+        tracks.into_iter().partition(|(is_default, _)| *is_default);
+    first
+        .into_iter()
+        .chain(rest)
+        .map(|(_, track)| track)
         .collect()
 }
 
@@ -359,7 +377,8 @@ mod tests {
             <track src="fr.vtt" srclang="fr">
             <track kind="chapters" src="/chapters.vtt" srclang="en">
             <track kind="subtitles" src="https://10.0.0.1/de.vtt" srclang="de">
-            <track kind="subtitles" src="/x.vtt" srclang="bad lang"></video>"#;
+            <track kind="subtitles" src="/x.vtt" srclang="bad lang">
+            <track kind="subtitles" src="/main.vtt" srclang="es" default></video>"#;
         let tracks = parse_html(&base, page).unwrap().captions;
         let found: Vec<_> = tracks
             .iter()
@@ -368,11 +387,13 @@ mod tests {
         assert_eq!(
             found,
             [
+                ("es", "https://example.com/main.vtt"),
                 ("en", "https://example.com/en.vtt"),
-                ("fr", "https://example.com/fr.vtt")
+                ("fr", "https://example.com/fr.vtt"),
+                ("und", "https://example.com/x.vtt"),
             ]
         );
-        assert_eq!(tracks[0].label.as_deref(), Some("English"));
+        assert_eq!(tracks[1].label.as_deref(), Some("English"));
     }
 
     #[test]

@@ -262,7 +262,7 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str, has_ytdlp: bo
 
 def transcript_checks(checks: Checks, session: McpSession) -> None:
     def english() -> list[str]:
-        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "lang": "en"})
+        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "lang": "en", "timed": True})
         if is_error:
             return [f"transcript failed: {content}"]
         problems = []
@@ -270,11 +270,24 @@ def transcript_checks(checks: Checks, session: McpSession) -> None:
             problems.append(f"unexpected text: {content.get('text', '')[:120]!r}")
         if len(content.get("segments", [])) < 4 or content.get("automatic") is not False:
             problems.append(f"{len(content.get('segments', []))} segments, automatic={content.get('automatic')}")
-        if not {"en", "de"} <= set(content.get("available", [])):
+        if not {"en", "de"} <= {track.get("lang") for track in content.get("available", [])}:
             problems.append(f"available is {content.get('available')}")
         first = (content.get("segments") or [{}])[0]
         if first.get("start_ms") != 1200:
             problems.append(f"first segment starts at {first.get('start_ms')}, expected 1200")
+        return problems
+
+    def later_page() -> list[str]:
+        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "from_ms": 7000, "timed": True})
+        if is_error:
+            return [f"transcript failed: {content}"]
+        starts = [segment["start_ms"] for segment in content.get("segments", [])]
+        problems = [] if starts and min(starts) >= 7000 else [f"segments start at {starts[:3]}"]
+        if "elephants" in content.get("text", ""):
+            problems.append("text from before 7000 ms came back")
+        plain, _ = session.call("pawket_transcript", {"url": CAPTIONED})[1], None
+        if "segments" in plain:
+            problems.append("segments came back without timed")
         return problems
 
     def missing_language() -> list[str]:
@@ -285,6 +298,7 @@ def transcript_checks(checks: Checks, session: McpSession) -> None:
         return []
 
     checks.check("A YouTube transcript has the uploaded English captions", english)
+    checks.check("A transcript can start later and leaves out timings unless asked", later_page)
     checks.check("A missing language lists the available ones", missing_language)
     checks.check("A file without captions says so", lambda: expect_error(
         session, "pawket_transcript", {"url": DIRECT_AUDIO}, "no_captions"))

@@ -4,6 +4,7 @@
 //! connection yt-dlp makes goes through a loopback proxy that applies the
 //! same public-HTTPS rules as native downloads (see `proxy`). Files are committed through Pawket’s no-overwrite storage.
 
+mod captions;
 mod cookies;
 mod offer;
 mod parse;
@@ -17,6 +18,7 @@ pub use cookies::CookieSource;
 pub(crate) use offer::{single, Abilities, Track};
 pub(crate) use parse::{MAX_ENTRIES, PROVIDER};
 
+use crate::captions::MAX_CAPTION_BYTES;
 use crate::{
     convert, network, storage, DownloadResult, MediaFormat, MediaInfo, PawketError, Progress,
     Result,
@@ -258,9 +260,6 @@ pub(crate) async fn inspect(
     parse::to_media_info(&url, info, abilities).map(|media| (media, generic))
 }
 
-/// Caption files are text; anything bigger is not captions.
-const MAX_CAPTION_BYTES: u64 = 8 * 1024 * 1024;
-
 /// Fetch one caption track as WebVTT or SRT text, without the video. Like
 /// every yt-dlp run, all connections go through the guard proxy.
 pub(crate) async fn caption_text(
@@ -280,7 +279,14 @@ pub(crate) async fn caption_text(
     let proxy = GuardProxy::start().await?;
     let mut command = backend.command(&proxy);
     command
-        .arg("--skip-download")
+        // Captions don't need a downloadable format, and only the one
+        // video counts even if the site answers with a playlist.
+        .args([
+            "--skip-download",
+            "--ignore-no-formats-error",
+            "--playlist-end",
+            "1",
+        ])
         .arg(if automatic {
             "--write-auto-subs"
         } else {
@@ -309,23 +315,26 @@ pub(crate) async fn caption_text(
     if !status.success() {
         return Err(backend.error_from(&errors));
     }
-    read_caption_file(work.path()).await
+    read_caption_file(work.path(), lang).await
 }
 
-/// The caption file yt-dlp wrote into `work`.
-async fn read_caption_file(work: &Path) -> Result<String> {
-    let mut entries = tokio::fs::read_dir(work).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".vtt") || name.ends_with(".srt")) {
+/// The caption file yt-dlp wrote into `work`: `captions.<lang>.vtt`, or
+/// `.srt` when the site has no WebVTT.
+async fn read_caption_file(work: &Path, lang: &str) -> Result<String> {
+    for ext in ["vtt", "srt"] {
+        let path = work.join(format!("captions.{lang}.{ext}"));
+        let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if !metadata.is_file() {
             continue;
         }
-        if entry.metadata().await?.len() > MAX_CAPTION_BYTES {
+        if metadata.len() > MAX_CAPTION_BYTES {
             return Err(PawketError::TooLarge {
                 limit: MAX_CAPTION_BYTES,
             });
         }
-        let bytes = tokio::fs::read(entry.path()).await?;
+        let bytes = tokio::fs::read(&path).await?;
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     Err(PawketError::SourceUnavailable(

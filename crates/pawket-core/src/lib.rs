@@ -15,15 +15,17 @@ mod routed;
 mod routing;
 mod sniff;
 mod storage;
+mod subtitle;
 mod x;
 mod youtube;
 mod ytdlp;
 
-pub use captions::{CaptionTrack, Segment, Transcript};
+pub use captions::{choose_caption, CaptionTrack, Segment, Transcript};
 pub use choice::{AudioFormat, Choice};
 pub use edit::{is_audio_extension, AudioOutput, ClipOutput};
 pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
+pub use subtitle::{MAX_SEGMENTS, MAX_TRANSCRIPT_BYTES};
 pub use ytdlp::CookieSource;
 
 use futures_util::StreamExt;
