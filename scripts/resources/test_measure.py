@@ -54,6 +54,10 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(measure.clock_seconds("2-00:00:00"), 172_800.0)
         with self.assertRaises(ValueError):
             measure.clock_seconds("1:2:3:4")
+        with self.assertRaises(ValueError):
+            measure.clock_seconds("")
+        with self.assertRaises(ValueError):
+            measure.parse_ps_sample("")
 
 
 class IdleTests(unittest.TestCase):
@@ -80,7 +84,12 @@ PID    POWER
 """
         self.assertEqual(measure.parse_top_power(report, 4242), 0.4)
         self.assertIsNone(measure.parse_top_power(report, 99))
-        self.assertIsNone(measure.parse_top_power("PID POWER\n4242 n/a\n", 4242))
+
+    def test_a_missing_second_sample_is_not_read_as_zero(self):
+        # The first sample always reads 0.0; an exited process has no second.
+        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\n\nPID POWER\n", 5))
+        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\n", 5))
+        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\nPID POWER\n5 n/a\n", 5))
 
 
 class SummaryTests(unittest.TestCase):
@@ -105,8 +114,36 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(measure.seconds(0.004), "4 ms")
         self.assertEqual(measure.seconds(0), "under 10 ms")
         self.assertEqual(measure.seconds(2.5), "2.50 s")
-        self.assertEqual(measure.megabytes(15 * 1024 * 1024), "15.0 MB")
-        self.assertEqual(measure.megabytes(None), "–")
+        self.assertEqual(measure.mebibytes(15 * 1024 * 1024), "15.0 MiB")
+        self.assertEqual(measure.mebibytes(None), "–")
+        self.assertEqual(measure.kibibytes(2048), "2 KiB")
+        self.assertEqual(measure.file_size(8_000), "8 KiB")
+        self.assertEqual(measure.file_size(3 * 1024 * 1024), "3.0 MiB")
+        self.assertEqual(measure.same_size(1000, 1005), "same size")
+        self.assertEqual(measure.same_size(1000, 2000), "different files")
+        self.assertEqual(measure.same_size(None, 2000), "–")
+
+
+class JobTests(unittest.TestCase):
+    def test_a_run_counts_only_if_it_exits_cleanly_and_produces_something(self):
+        self.assertEqual(measure.job_status(0, 120), "ok")
+        self.assertEqual(measure.job_status(0, 0), "produced nothing")
+        self.assertEqual(measure.job_status(2, 120), "failed (2)")
+
+    def test_summary_leaves_failures_out_of_the_medians(self):
+        usage = measure.Usage(1.0, 0.5, 0.1, 100)
+        slow = measure.Usage(9.0, 9.0, 9.0, 900)
+        summary = measure.summarise([
+            measure.JobResult("ok", usage, 10),
+            measure.JobResult("ok", usage, 30),
+            measure.JobResult("failed (1)", slow, 0),
+            measure.JobResult("timed out"),
+        ])
+        self.assertEqual((summary["runs"], summary["succeeded"]), (4, 2))
+        self.assertEqual(summary["failures"], ["failed (1)", "timed out"])
+        self.assertEqual(summary["median"]["wall_s"], 1.0)
+        self.assertEqual(summary["output_bytes"], 20)
+        self.assertNotIn("median", measure.summarise([measure.JobResult("timed out")]))
 
 
 if __name__ == "__main__":

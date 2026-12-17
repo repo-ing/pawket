@@ -1,40 +1,80 @@
 #!/usr/bin/env python3
-"""Measure what Pawket costs to run, next to yt-dlp doing the same job.
+"""Measure what Pawket costs to run, next to yt-dlp doing the same jobs.
 
-Figures: binary size, startup time, the time, CPU (the steadiest stand-in
-for energy) and peak memory to look up and to save a link, and the memory,
-CPU and energy impact of a server left idle. results.json also keeps the
-instructions macOS counts, for the measured program alone. Runs are interleaved and the
-median is reported. Writes results.json and resources.md to --output.
+Each tool looks up and saves three kinds of link and starts once; Pawket
+also runs without yt-dlp on the links it handles itself. Figures: program
+size, time, CPU (the steadiest stand-in for energy), peak memory, and what
+each job produced; then an idle server's memory, CPU and, on macOS, energy
+impact. One warm-up round is discarded; the order alternates each round.
+Writes results.json after every round, and resources.md at the end.
 
     python3 scripts/resources/run.py --pawket target/release/pawket \\
-        --yt-dlp "$(command -v yt-dlp)" --output /tmp/pawket-resources
+        --yt-dlp "$(command -v yt-dlp)" --network "home broadband" --output /tmp/pawket-resources
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
+import datetime
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure  # noqa: E402
+import report  # noqa: E402
 
 LINKS = {
     "direct-mp3": "https://www.w3schools.com/html/horse.mp3",
     "x-video": "https://x.com/elonmusk/status/1585341984679469056",
     "youtube": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
 }
+STARTUP: tuple[str, str | None] = ("startup", None)
+JOBS: list[tuple[str, str | None]] = [STARTUP, *(
+    (kind, name) for name in LINKS for kind in ("look-up", "save"))]
+# Links Pawket handles itself, measured again with no yt-dlp configured.
+ALONE = {"direct-mp3"}
 RUN_TIMEOUT_S = 300
+READY_TIMEOUT_S = 60
 IDLE_SETTLE_S = 5
-READY = re.compile(r"Pawket is ready at (http://127\.0\.0\.1:\d+)")
+READY = re.compile(r"Pawket is ready at http://127\.0\.0\.1:\d+")
+Summaries = dict[str, dict[str, dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class Tools:
+    pawket: str
+    ytdlp: str
+    ffmpeg: str
+
+    def pawket_base(self, with_ytdlp: bool = True) -> list[str]:
+        base = [self.pawket, "--no-detect", "--no-yt-dlp-update", "--ffmpeg", self.ffmpeg]
+        return [*base, "--yt-dlp", self.ytdlp] if with_ytdlp else base
+
+    def command(self, tool: str, kind: str, name: str | None, folder: Path) -> list[str]:
+        if kind == "startup" or name is None:
+            return [self.ytdlp if tool == "yt-dlp" else self.pawket, "--version"]
+        link = LINKS[name]
+        if tool == "yt-dlp":
+            base = [self.ytdlp, "--ignore-config", "--no-warnings", "--no-playlist",
+                    "--ffmpeg-location", self.ffmpeg]
+            if kind == "look-up":
+                return [*base, "-J", link]
+            return [*base, "-o", str(folder / "%(title).80B.%(ext)s"), link]
+        base = self.pawket_base(with_ytdlp=tool == "pawket")
+        if kind == "look-up":
+            return [*base, "inspect", link]
+        return [*base, "get", link, "-o", str(folder)]
 
 
 def time_command() -> list[str]:
@@ -45,137 +85,124 @@ def time_command() -> list[str]:
     raise SystemExit("Needs /usr/bin/time (on Debian/Ubuntu: apt install time).")
 
 
-def timed(command: list[str], workdir: Path) -> tuple[measure.Usage, int]:
-    """Run once under /usr/bin/time; the report is the end of stderr."""
-    result = subprocess.run([*time_command(), *command], cwd=workdir, capture_output=True,
-                            text=True, timeout=RUN_TIMEOUT_S, stdin=subprocess.DEVNULL)
-    return measure.parse_time(result.stderr), result.returncode
+def timed(command: list[str], workdir: Path) -> tuple[measure.Usage, int, int]:
+    """Run once under /usr/bin/time, in a process group of its own so that
+    nothing it started outlives it. Returns usage, exit code and the bytes
+    it printed."""
+    process = subprocess.Popen([*time_command(), *command], cwd=workdir, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        printed, report_text = process.communicate(timeout=RUN_TIMEOUT_S)
+    finally:
+        stop_group(process)
+    usage = measure.parse_time(report_text.decode(errors="replace"))
+    return usage, process.returncode, len(printed)
 
 
-class Tools:
-    def __init__(self, args: argparse.Namespace):
-        self.pawket = str(Path(args.pawket).resolve())
-        self.ytdlp = args.yt_dlp
-        self.ffmpeg = args.ffmpeg
+def stop_group(process: subprocess.Popen[bytes]) -> None:
+    """Kill whatever is left in the run's process group, then reap it."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if process.returncode is None:
+        process.communicate()
 
-    def pawket_base(self) -> list[str]:
-        return [self.pawket, "--no-detect", "--no-yt-dlp-update", "--yt-dlp", self.ytdlp,
-                "--ffmpeg", self.ffmpeg]
 
-    def ytdlp_base(self) -> list[str]:
-        return [self.ytdlp, "--ignore-config", "--no-warnings", "--no-playlist",
-                "--ffmpeg-location", self.ffmpeg]
-
-    def startup(self, tool: str) -> list[str]:
-        return [self.pawket, "--version"] if tool == "pawket" else [self.ytdlp, "--version"]
-
-    def look_up(self, tool: str, link: str) -> list[str]:
-        if tool == "pawket":
-            return [*self.pawket_base(), "inspect", link]
-        return [*self.ytdlp_base(), "-J", link]
-
-    def save(self, tool: str, link: str, folder: Path) -> list[str]:
-        if tool == "pawket":
-            return [*self.pawket_base(), "get", link, "-o", str(folder)]
-        return [*self.ytdlp_base(), "-o", str(folder / "%(title).80B.%(ext)s"), link]
+def run_job(tools: Tools, tool: str, kind: str, name: str | None, work: Path) -> measure.JobResult:
+    folder = Path(tempfile.mkdtemp(prefix=f"{tool}-", dir=work))
+    try:
+        usage, code, printed = timed(tools.command(tool, kind, name, folder), folder)
+        produced = folder_bytes(folder) if kind == "save" else printed
+        return measure.JobResult(measure.job_status(code, produced), usage, produced)
+    except subprocess.TimeoutExpired:
+        return measure.JobResult("timed out")
+    except (ValueError, OSError) as error:
+        return measure.JobResult(f"not measured ({error})")
+    finally:
+        # Disk is often tight: keep only the figures.
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def folder_bytes(folder: Path) -> int:
     return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
 
 
-def measure_runs(tools: Tools, runs: int, work: Path) -> dict:
-    """Every job, `runs` times, alternating which tool goes first."""
-    jobs = [("startup", None)] + [(kind, name) for name in LINKS for kind in ("look-up", "save")]
-    samples: dict[str, dict[str, list]] = {}
-    for round_number in range(runs):
-        order = ["pawket", "yt-dlp"] if round_number % 2 == 0 else ["yt-dlp", "pawket"]
-        for kind, name in jobs:
-            key = kind if name is None else f"{kind}:{name}"
-            for tool in order:
-                entry = samples.setdefault(key, {}).setdefault(tool, [])
-                entry.append(run_job(tools, tool, kind, name, work))
-                print(f"{key} {tool} round {round_number + 1}: {entry[-1]['status']}", flush=True)
-    return {key: {tool: summarise(results) for tool, results in by_tool.items()}
-            for key, by_tool in samples.items()}
+def tools_for(name: str | None) -> list[str]:
+    return ["pawket", "yt-dlp"] + (["pawket-alone"] if name in ALONE else [])
 
 
-def job_command(tools: Tools, tool: str, kind: str, name: str | None, folder: Path) -> list[str]:
-    if kind == "startup" or name is None:
-        return tools.startup(tool)
-    if kind == "look-up":
-        return tools.look_up(tool, LINKS[name])
-    return tools.save(tool, LINKS[name], folder)
+def job_key(kind: str, name: str | None) -> str:
+    return kind if name is None else f"{kind}:{name}"
 
 
-def run_job(tools: Tools, tool: str, kind: str, name: str | None, work: Path) -> dict:
-    folder = Path(tempfile.mkdtemp(prefix=f"{tool}-", dir=work))
-    try:
-        command = job_command(tools, tool, kind, name, folder)
-        usage, code = timed(command, folder)
-        saved = folder_bytes(folder) if kind == "save" else None
-        ok = code == 0 and (kind != "save" or bool(saved))
-        return {"status": "ok" if ok else f"failed ({code})", "usage": usage, "bytes": saved}
-    except subprocess.TimeoutExpired:
-        return {"status": "timed out", "usage": None, "bytes": None}
-    finally:
-        # Disk is often tight: keep only the figures.
-        shutil.rmtree(folder, ignore_errors=True)
+def measure_runs(tools: Tools, runs: int, work: Path,
+                 checkpoint: Callable[[Summaries], None]) -> Summaries:
+    """Every job, `runs` times after a warm-up round, with the order of the
+    tools reversed every other round."""
+    collected: dict[str, dict[str, list[measure.JobResult]]] = {}
+    for round_number in range(runs + 1):
+        for kind, name in JOBS:
+            order = tools_for(name)
+            for tool in order if round_number % 2 else order[::-1]:
+                result = run_job(tools, tool, kind, name, work)
+                label = "warm-up" if round_number == 0 else f"round {round_number}"
+                print(f"{job_key(kind, name)} {tool} {label}: {result.status}", flush=True)
+                if round_number:
+                    collected.setdefault(job_key(kind, name), {}).setdefault(tool, []).append(result)
+        if round_number:
+            checkpoint(summarise_all(collected))
+    return summarise_all(collected)
 
 
-def summarise(results: list[dict]) -> dict:
-    good = [result for result in results if result["status"] == "ok"]
-    summary = {"runs": len(results), "succeeded": len(good),
-               "failures": sorted({r["status"] for r in results if r["status"] != "ok"})}
-    if good:
-        summary["median"] = measure.median_usage([r["usage"] for r in good]).to_json()
-        sizes = [r["bytes"] for r in good if r["bytes"]]
-        if sizes:
-            summary["bytes"] = max(sizes)
-    return summary
+def summarise_all(collected: dict[str, dict[str, list[measure.JobResult]]]) -> Summaries:
+    return {job: {tool: measure.summarise(results) for tool, results in by_tool.items()}
+            for job, by_tool in collected.items()}
 
 
-def idle_server(tools: Tools, seconds: float, work: Path) -> dict:
-    """Start `pawket serve`, wait until ready, then watch it do nothing."""
+def idle_server(tools: Tools, seconds: int, work: Path) -> dict[str, Any]:
+    """Start `pawket serve` as the desktop app does, wait until it is
+    ready, then watch it do nothing."""
     output = Path(tempfile.mkdtemp(prefix="idle-", dir=work))
+    log = work / "serve.log"
     started = time.monotonic()
-    server = subprocess.Popen([*tools.pawket_base(), "serve", "--port", "0", "--output", str(output)],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with log.open("wb") as sink:
+        server = subprocess.Popen([*tools.pawket_base(), "serve", "--port", "0", "--output", str(output)],
+                                  stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                                  start_new_session=True)
     try:
-        ready_s = wait_until_ready(server, started)
+        ready_s = wait_until_ready(server, log, started)
         time.sleep(IDLE_SETTLE_S)
         first = ps_sample(server.pid)
+        watch_started = time.monotonic()
         energy = watch_energy(server.pid, seconds)
         last = ps_sample(server.pid)
-        idle = measure.idle_from_samples(first, last, seconds, energy)
+        idle = measure.idle_from_samples(first, last, time.monotonic() - watch_started, energy)
         return {"ready_s": round(ready_s, 3), **idle.to_json()}
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        return {"error": str(error)}
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        stop_server(server)
         shutil.rmtree(output, ignore_errors=True)
 
 
-def watch_energy(pid: int, seconds: float) -> float | None:
-    """Wait `seconds`; on macOS, read the energy impact over that time, the
-    figure Activity Monitor shows. Elsewhere there's no such figure."""
-    if platform.system() != "Darwin":
-        time.sleep(seconds)
-        return None
-    report = subprocess.run(["top", "-l", "2", "-s", str(max(int(seconds), 1)), "-pid", str(pid),
-                             "-stats", "pid,power"], capture_output=True, text=True,
-                            timeout=seconds + 60).stdout
-    return measure.parse_top_power(report, pid)
-
-
-def wait_until_ready(server: subprocess.Popen, started: float) -> float:
-    assert server.stdout is not None
-    for line in server.stdout:
-        if READY.search(line):
+def wait_until_ready(server: subprocess.Popen[bytes], log: Path, started: float) -> float:
+    while time.monotonic() - started < READY_TIMEOUT_S:
+        if READY.search(log.read_text(errors="replace")):
             return time.monotonic() - started
-    raise RuntimeError("pawket serve stopped before it was ready")
+        if server.poll() is not None:
+            raise RuntimeError("pawket serve stopped before it was ready")
+        time.sleep(0.01)
+    raise RuntimeError(f"pawket serve wasn't ready within {READY_TIMEOUT_S} s")
+
+
+def stop_server(server: subprocess.Popen[bytes]) -> None:
+    server.terminate()
+    try:
+        server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    stop_group(server)
 
 
 def ps_sample(pid: int) -> str:
@@ -183,92 +210,84 @@ def ps_sample(pid: int) -> str:
                           text=True, check=True).stdout.strip()
 
 
-def tool_details(tools: Tools) -> dict:
-    def version(command: list[str]) -> str:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
-        return (result.stdout or result.stderr).strip().splitlines()[0]
+def watch_energy(pid: int, seconds: int) -> float | None:
+    """Wait `seconds`; on macOS, read the energy impact over that time, the
+    figure Activity Monitor shows. Elsewhere there's no such figure."""
+    if platform.system() != "Darwin":
+        time.sleep(seconds)
+        return None
+    try:
+        done = subprocess.run(["top", "-l", "2", "-s", str(seconds), "-pid", str(pid),
+                               "-stats", "pid,power"], capture_output=True, text=True,
+                              errors="replace", timeout=seconds + 60)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return measure.parse_top_power(done.stdout, pid) if done.returncode == 0 else None
 
+
+def tool_details(tools: Tools) -> dict[str, Any]:
+    def version(command: list[str], prefix: str = "") -> str:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        line = (done.stdout or done.stderr).strip().splitlines()[0]
+        return line.removeprefix(prefix)
+
+    ytdlp = Path(shutil.which(tools.ytdlp) or tools.ytdlp).resolve()
+    script = ytdlp.read_bytes()[:2] == b"#!"
     return {
-        "pawket": {"version": version([tools.pawket, "--version"]),
+        "pawket": {"version": version([tools.pawket, "--version"], "pawket "),
                    "binary_bytes": os.path.getsize(tools.pawket)},
-        "yt-dlp": {"version": version([tools.ytdlp, "--version"]),
-                   "binary_bytes": os.path.getsize(shutil.which(tools.ytdlp) or tools.ytdlp)},
+        "yt-dlp": {"version": version([str(ytdlp), "--version"]),
+                   "binary_bytes": ytdlp.stat().st_size,
+                   "kind": "script run by Python" if script else "standalone program"},
         "host": {"system": platform.system(), "machine": platform.machine(),
                  "release": platform.release()},
     }
 
 
-def table(results: dict) -> str:
-    """A Markdown table of the medians, Pawket next to yt-dlp."""
-    details = results["tools"]
-    lines = [
-        f"Pawket {details['pawket']['version']} and yt-dlp {details['yt-dlp']['version']} "
-        f"on {details['host']['system']} {details['host']['machine']}, {results['network']}. "
-        f"Median of {results['runs']} interleaved runs. Peak memory is the largest single "
-        "process in the job, which can be yt-dlp or FFmpeg working for Pawket.",
-        "",
-        "| Job | Measure | Pawket | yt-dlp | Pawket uses |",
-        "| --- | --- | --- | --- | --- |",
-        f"| Binary | Size | {measure.megabytes(details['pawket']['binary_bytes'])} | "
-        f"{measure.megabytes(details['yt-dlp']['binary_bytes'])} | "
-        f"{measure.ratio(details['pawket']['binary_bytes'], details['yt-dlp']['binary_bytes'])} |",
-    ]
-    for job, by_tool in results["jobs"].items():
-        ours = by_tool.get("pawket", {}).get("median")
-        theirs = by_tool.get("yt-dlp", {}).get("median")
-        for label, field, show in [("Time", "wall_s", measure.seconds),
-                                   ("CPU", "cpu_s", measure.seconds),
-                                   ("Peak memory", "peak_rss_bytes", measure.megabytes)]:
-            a = ours.get(field) if ours else None
-            b = theirs.get(field) if theirs else None
-            lines.append(f"| {job} | {label} | {show(a) if a is not None else '–'} | "
-                         f"{show(b) if b is not None else '–'} | {measure.ratio(a, b)} |")
-    idle = results.get("idle")
-    if idle:
-        energy = idle.get("energy_impact")
-        energy_text = "" if energy is None else f", energy impact {energy:.1f}"
-        lines += ["", f"Idle server: ready in {measure.seconds(idle['ready_s'])}, "
-                      f"{measure.megabytes(idle['rss_bytes'])} resident, "
-                      f"{idle['cpu_percent']:.2f}% CPU over {idle['seconds']:.0f} s{energy_text}. "
-                      "yt-dlp has no server to compare."]
-    failures = [f"{job} {tool}: {', '.join(summary['failures'])}"
-                for job, by_tool in results["jobs"].items()
-                for tool, summary in by_tool.items() if summary["failures"]]
-    if failures:
-        lines += ["", "Failures (not in the medians): " + "; ".join(failures) + "."]
-    return "\n".join(lines) + "\n"
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pawket", required=True)
-    parser.add_argument("--yt-dlp", required=True, dest="yt_dlp")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pawket")
+    parser.add_argument("--yt-dlp", dest="yt_dlp")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--idle-seconds", type=float, default=30)
+    parser.add_argument("--runs", type=int, default=4,
+                        help="Runs per job, after a warm-up round. Even, so each tool goes first equally.")
+    parser.add_argument("--idle-seconds", type=int, default=30)
     parser.add_argument("--network", default="unnamed network")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report-only", action="store_true",
                         help="Rewrite resources.md from the results.json in --output.")
     args = parser.parse_args()
+    if not args.report_only:
+        if not (args.pawket and args.yt_dlp and args.ffmpeg):
+            parser.error("--pawket, --yt-dlp and --ffmpeg (or FFmpeg on PATH) are needed")
+        if args.runs < 2 or args.runs % 2:
+            parser.error("--runs must be an even number, 2 or more")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    results_file = args.output / "results.json"
     if args.report_only:
-        results = json.loads((args.output / "results.json").read_text())
-        (args.output / "resources.md").write_text(table(results))
-        print(table(results))
+        print(report.table(json.loads(results_file.read_text())))
         return
-    if not args.ffmpeg:
-        raise SystemExit("Needs FFmpeg: pass --ffmpeg.")
-    tools = Tools(args)
+    tools = Tools(str(Path(args.pawket).resolve()), args.yt_dlp, args.ffmpeg)
     args.output.mkdir(parents=True, exist_ok=True)
+    base = {"measured": datetime.date.today().isoformat(), "network": args.network,
+            "runs": args.runs, "tools": tool_details(tools)}
+
+    def write(results: dict[str, Any]) -> None:
+        results_file.write_text(json.dumps(results, indent=2) + "\n")
+
     with tempfile.TemporaryDirectory(prefix="pawket-resources-") as scratch:
         work = Path(scratch)
-        results = {"network": args.network, "runs": args.runs, "tools": tool_details(tools),
-                   "jobs": measure_runs(tools, args.runs, work),
-                   "idle": idle_server(tools, args.idle_seconds, work)}
-    (args.output / "results.json").write_text(json.dumps(results, indent=2, default=str) + "\n")
-    report = table(results)
-    (args.output / "resources.md").write_text(report)
-    print(report)
+        jobs = measure_runs(tools, args.runs, work, lambda partial: write({**base, "jobs": partial}))
+        results = {**base, "jobs": jobs, "idle": idle_server(tools, args.idle_seconds, work)}
+    write(results)
+    text = report.table(results)
+    (args.output / "resources.md").write_text(text)
+    print(text)
 
 
 if __name__ == "__main__":
