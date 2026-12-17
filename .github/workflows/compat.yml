@@ -1,0 +1,61 @@
+name: Provider compatibility
+
+# Saves real public links with the yt-dlp release current today, because
+# that is what Pawket's updater installs, and checks every saved file. Fails
+# when Pawket gets a link wrong; a site refusing this data-centre address is
+# reported as Blocked and does not fail the run. See docs/RELIABILITY.md.
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: Live provider matrix
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Build Pawket
+        run: cargo +stable build --release --locked -p pawket
+      - name: Media tools
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg
+          tools="$RUNNER_TEMP/media-tools"
+          mkdir -p "$tools"
+          # yt-dlp: today's release, checked against that release's own checksums.
+          base=https://github.com/yt-dlp/yt-dlp/releases/latest/download
+          curl --fail --location --retry 3 --max-time 120 "$base/yt-dlp_linux" --output "$tools/yt-dlp_linux"
+          curl --fail --location --retry 3 --max-time 60 "$base/SHA2-256SUMS" --output "$tools/SHA2-256SUMS"
+          (cd "$tools" && grep ' yt-dlp_linux$' SHA2-256SUMS | sha256sum --check --status)
+          mv "$tools/yt-dlp_linux" "$tools/yt-dlp" && chmod +x "$tools/yt-dlp"
+          # Deno: yt-dlp needs a JavaScript runtime for YouTube.
+          curl --fail --location --retry 3 --max-time 120 \
+            https://github.com/denoland/deno/releases/download/v2.9.7/deno-x86_64-unknown-linux-gnu.zip \
+            --output "$RUNNER_TEMP/deno.zip"
+          printf '%s  %s\n' c6527f24f4b16031d3ae4fa9f658d5f11534c8d84ce7dc8502420280919c3490 "$RUNNER_TEMP/deno.zip" | sha256sum --check --status
+          unzip -q "$RUNNER_TEMP/deno.zip" -d "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Run the matrix
+        run: >
+          python3 scripts/compat/run.py --yt-dlp yt-dlp --output "$RUNNER_TEMP/compat"
+          --network "GitHub runner (data centre)"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-compatibility
+          path: |
+            ${{ runner.temp }}/compat/results.json
+            ${{ runner.temp }}/compat/matrix.md
+          retention-days: 90
+          if-no-files-found: ignore

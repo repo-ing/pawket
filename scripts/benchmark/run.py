@@ -10,8 +10,6 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
-import hashlib
-from html.parser import HTMLParser
 import json
 import math
 import os
@@ -20,17 +18,16 @@ import platform
 import random
 import re
 import shutil
-import signal
 import statistics
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
+from pawket_app import TERMINAL, ApiError, PawketApp, identify, start_process, stop_process  # noqa: E402
 
 
-TERMINAL = {"done", "failed", "cancelled", "interrupted"}
 PRESETS = {
     "pawket": "POST /v1/jobs, format_id=quick-mp3; persistent app/yt-dlp worker; "
               "public YouTube audio fast path with fallbacks; 128 kbps MP3; "
@@ -167,32 +164,6 @@ def save_reports(directory, rows, expected_pairs):
         writer.writerows(rows)
 
 
-def stop_process(process, graceful=False):
-    if process.poll() is not None:
-        return
-    if graceful and os.name != "nt":
-        process.send_signal(signal.SIGINT)
-        try:
-            process.wait(timeout=5)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait(timeout=5)
-
-
-def start_process(command, **kwargs):
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                            start_new_session=os.name != "nt", **kwargs)
-
-
 def execute(command, timeout, log_path):
     with log_path.open("wb") as log:
         process = start_process(command, stdout=log, stderr=subprocess.STDOUT)
@@ -202,81 +173,13 @@ def execute(command, timeout, log_path):
             stop_process(process)
 
 
-class PairingCode(HTMLParser):
-    token = None
+class Pawket(PawketApp):
+    """The app as the benchmark configures it: only the given media tools."""
 
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "meta" and attrs.get("name") == "pawket-token":
-            self.token = attrs.get("content")
-
-
-class ApiError(RuntimeError):
-    """An explicit rejection, distinct from an unacknowledged submission."""
-
-
-class Pawket:
     def __init__(self, args, directory):
-        self.args, self.directory = args, directory
-        self.base, self.token, self.process = None, None, None
-        self.opener = build_opener(ProxyHandler({}))  # Loopback must never traverse a proxy.
-        self.log = None
-
-    def request(self, path, data=None, timeout=10):
-        request = Request(self.base + path, headers={"X-Pawket-Token": self.token or ""})
-        if data is not None:
-            request.data = json.dumps(data).encode()
-            request.add_header("Content-Type", "application/json")
-        with self.opener.open(request, timeout=timeout) as response:
-            return response.read()
-
-    def api(self, path, data=None, timeout=10):
-        try:
-            return json.loads(self.request(path, data, timeout))
-        except HTTPError as error:
-            body = error.read(4096).decode(errors="replace")
-            raise ApiError(f"HTTP {error.code}: {body}") from None
-
-    def start(self):
-        log_path = self.directory / "pawket.log"
-        self.log = log_path.open("wb")
-        env = {key: value for key, value in os.environ.items() if not key.startswith("PAWKET_")}
-        command = [self.args.pawket, "--no-detect", "--ffmpeg", self.args.ffmpeg,
-                   "--yt-dlp", self.args.yt_dlp, "serve", "--port", "0", "--output",
-                   str(self.directory / "state")]
-        started = time.monotonic()
-        self.process = start_process(command, stdout=self.log, stderr=subprocess.STDOUT, env=env)
-        while time.monotonic() - started < self.args.startup_timeout:
-            if self.process.poll() is not None:
-                raise RuntimeError("Pawket exited during startup; see pawket.log")
-            match = re.search(r"Pawket is ready at (http://127\.0\.0\.1:\d+)",
-                              log_path.read_text(encoding="utf-8", errors="replace"))
-            if match:
-                self.base = match[1]
-                if self.api("/health")["status"] != "ok":
-                    raise RuntimeError("Pawket health check failed")
-                parser = PairingCode()
-                parser.feed(self.request("/").decode())
-                if not parser.token:
-                    raise RuntimeError("Pawket did not provide a pairing code")
-                self.token = parser.token
-                return time.monotonic() - started
-            time.sleep(0.05)
-        raise TimeoutError("Pawket startup exceeded --startup-timeout")
-
-    def cancel(self, job_id):
-        # Best effort only: HTTP 200 or a terminal row does not prove that all
-        # descendants exited. The caller stops the benchmark after uncertainty.
-        try:
-            self.api(f"/v1/jobs/{job_id}/cancel", {}, timeout=5)
-        except Exception:
-            pass
-
-    def close(self):
-        if self.process:
-            stop_process(self.process, graceful=True)
-        if self.log:
-            self.log.close()
+        super().__init__(args.pawket, ["--no-detect", "--ffmpeg", args.ffmpeg, "--yt-dlp", args.yt_dlp],
+                         directory, args.startup_timeout)
+        self.args = args
 
 
 def measure_pawket(app, row, directory):
@@ -384,20 +287,6 @@ def attempt(args, app, specification, output):
         row.update(status="failed", error=str(error)[:1000])
     row.setdefault("elapsed_seconds", time.monotonic() - started)
     return row
-
-
-def identify(executable, version_flag):
-    resolved = shutil.which(executable)
-    if not resolved:
-        raise ValueError(f"Executable not found: {executable}")
-    path = Path(resolved).absolute()
-    version = subprocess.check_output([str(path), version_flag], stderr=subprocess.STDOUT,
-                                      timeout=15).decode(errors="replace").splitlines()[0]
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return str(path), {"path": str(path), "version": version, "sha256": digest.hexdigest()}
 
 
 def main(argv=None):
