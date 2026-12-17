@@ -7,6 +7,7 @@ mod mcp;
 mod policy;
 mod server;
 mod tools;
+mod transcript;
 mod ytdlp_update;
 
 use clap::{Parser, Subcommand};

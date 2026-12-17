@@ -3,6 +3,7 @@
 //! Supports public HTTPS media, HTML media and public X posts. The default
 //! saves source bytes, with explicit conversions if a local encoder is enabled.
 
+mod captions;
 mod choice;
 mod convert;
 mod edit;
@@ -18,6 +19,7 @@ mod x;
 mod youtube;
 mod ytdlp;
 
+pub use captions::{CaptionTrack, Segment, Transcript};
 pub use choice::{AudioFormat, Choice};
 pub use edit::{is_audio_extension, AudioOutput, ClipOutput};
 pub use facts::FileFacts;
@@ -119,6 +121,9 @@ pub struct MediaInfo {
     /// The picture the site shows for this media, when it offers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    /// Caption tracks the site publishes, for pawket_transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<CaptionTrack>,
 }
 
 /// Shared byte counters for one transfer. Cheap to read from another task.
@@ -402,6 +407,7 @@ impl Engine {
                 formats: vec![format.clone()],
                 unsupported: vec![],
                 thumbnail_url: None,
+                captions: Vec::new(),
             };
             return Ok((info, format));
         }
@@ -481,6 +487,7 @@ impl Engine {
                 provider: "direct_https".into(),
                 unsupported: Vec::new(),
                 thumbnail_url: None,
+                captions: Vec::new(),
             });
         }
         if mime != "text/html" && mime != "application/xhtml+xml" {
