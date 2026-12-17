@@ -8,12 +8,14 @@ mod policy;
 mod server;
 mod tools;
 mod transcript;
+mod ytdlp_checks;
 mod ytdlp_update;
 
 use clap::{Parser, Subcommand};
 use pawket_core::{CookieSource, Engine};
 use std::{net::IpAddr, path::PathBuf, sync::Arc};
 use url::Url;
+use ytdlp_checks::{Checks, Fingerprint};
 use ytdlp_update::Updater;
 
 #[derive(Parser)]
@@ -167,26 +169,51 @@ async fn main() -> anyhow::Result<()> {
             })
         })
         .flatten();
+    // Pawket's own folder remembers yt-dlp checks, unless --no-detect asks
+    // it to use only what it's given and no folder is named.
+    let checks = cli
+        .ytdlp_dir
+        .clone()
+        .or_else(|| (!cli.no_detect).then(ytdlp_update::default_dir).flatten())
+        .map(Checks::new);
+    let one_shot = cli.command.is_one_shot();
+    let check_use = CheckUse {
+        store: checks.as_ref(),
+        reuse: one_shot,
+    };
     let found = detect("yt-dlp");
     let updated = updater.as_ref().and_then(Updater::installed);
     // Only keep yt-dlp current where the computer has one to begin with.
     let updater = updater.filter(|_| found.is_some() || updated.is_some());
-    let engine = match cli.ytdlp.clone() {
-        Some(executable) => engine.with_ytdlp(executable).await?,
-        None => {
-            let (engine, broken) = choose_ytdlp(engine, found, updated, &mut setup).await;
-            if let (Some(version), Some(updater)) = (broken, &updater) {
-                let _ = updater.discard(&version);
-            }
-            engine
-        }
+    let sources = YtdlpSources {
+        explicit: cli.ytdlp.clone(),
+        found,
+        updated,
     };
+    let engine =
+        engine_with_ytdlp(engine, sources, check_use, updater.as_ref(), &mut setup).await?;
     let engine = match (cli.cookies_from_browser, cli.cookies) {
         (Some(browser), _) => engine.with_cookies(CookieSource::browser(&browser)?)?,
         (None, Some(file)) => engine.with_cookies(CookieSource::file(file).await?)?,
         (None, None) => engine,
     };
-    match cli.command {
+    let outcome = run(cli.command, engine.clone(), setup, updater).await;
+    if outcome.is_err() && one_shot {
+        // The failure may be yt-dlp's: ask it again next time.
+        if let (Some(checks), Some(path)) = (&checks, engine.ytdlp_executable()) {
+            checks.forget(&path);
+        }
+    }
+    outcome
+}
+
+async fn run(
+    command: Command,
+    engine: Engine,
+    setup: Vec<String>,
+    updater: Option<Updater>,
+) -> anyhow::Result<()> {
+    match command {
         Command::Inspect { url } => println!(
             "{}",
             serde_json::to_string_pretty(&engine.inspect(&url).await?)?
@@ -243,6 +270,99 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+impl Command {
+    /// Commands that do one thing and exit, where starting yt-dlp just to
+    /// ask its version is a large share of the time. The server and the
+    /// agent tool check at start, then recover from failures by updating.
+    fn is_one_shot(&self) -> bool {
+        matches!(
+            self,
+            Command::Inspect { .. } | Command::Get { .. } | Command::Capabilities
+        )
+    }
+}
+
+/// Where yt-dlp checks are remembered, and whether this run may reuse one.
+#[derive(Clone, Copy)]
+struct CheckUse<'a> {
+    store: Option<&'a Checks>,
+    reuse: bool,
+}
+
+/// The yt-dlp copies on offer: one named on the command line, or the one
+/// found on PATH and the one the updater installed.
+struct YtdlpSources {
+    explicit: Option<PathBuf>,
+    found: Option<PathBuf>,
+    updated: Option<(PathBuf, String)>,
+}
+
+/// An explicit --yt-dlp must work and is never replaced; otherwise the
+/// newer of the found and updated copies that runs is used.
+async fn engine_with_ytdlp(
+    engine: Engine,
+    sources: YtdlpSources,
+    check_use: CheckUse<'_>,
+    updater: Option<&Updater>,
+    setup: &mut Vec<String>,
+) -> pawket_core::Result<Engine> {
+    if let Some(executable) = sources.explicit {
+        return use_ytdlp(engine, executable, check_use).await;
+    }
+    let (engine, broken) =
+        choose_ytdlp(engine, sources.found, sources.updated, check_use, setup).await;
+    if let (Some(version), Some(updater)) = (broken, updater) {
+        let _ = updater.discard(&version);
+    }
+    Ok(engine)
+}
+
+/// Set up yt-dlp. A one-off command reuses an earlier check of the same,
+/// unchanged file; otherwise yt-dlp is asked its version, and the answer is
+/// remembered for next time. A failed check forgets any earlier one.
+async fn use_ytdlp(
+    engine: Engine,
+    executable: PathBuf,
+    check_use: CheckUse<'_>,
+) -> pawket_core::Result<Engine> {
+    // Identify the file before asking it, so a file replaced meanwhile is
+    // never paired with the old answer, and run the file identified.
+    let file = check_use.store.and_then(|_| Fingerprint::of(&executable));
+    let target = file
+        .as_ref()
+        .map_or_else(|| executable.clone(), |file| file.path().to_path_buf());
+    let known = check_use
+        .store
+        .filter(|_| check_use.reuse)
+        .zip(file.as_ref())
+        .and_then(|(store, file)| store.known(file));
+    if let Some(version) = known {
+        if let Ok(engine) = engine
+            .clone()
+            .with_ytdlp_known(target.clone(), version)
+            .await
+        {
+            return Ok(engine);
+        }
+    }
+    match engine.with_ytdlp(target.clone()).await {
+        Ok(engine) => {
+            if let (Some(store), Some(file), Some(version)) =
+                (check_use.store, file, engine.ytdlp_version())
+            {
+                store.remember(file, &version);
+            }
+            Ok(engine)
+        }
+        Err(error) => {
+            if let Some(store) = check_use.store {
+                store.forget(&target);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Use the newer of the yt-dlp found on PATH (often the one that shipped
 /// with Pawket) and the copy the updater installed. Either one that fails
 /// to run is skipped in favour of the other. Also returns the version of
@@ -251,13 +371,14 @@ async fn choose_ytdlp(
     engine: Engine,
     found: Option<PathBuf>,
     updated: Option<(PathBuf, String)>,
+    check_use: CheckUse<'_>,
     setup: &mut Vec<String>,
 ) -> (Engine, Option<String>) {
     let try_path = |path: Option<PathBuf>| {
         let engine = engine.clone();
         async move {
             match path {
-                Some(path) => Some(engine.with_ytdlp(path).await),
+                Some(path) => Some(use_ytdlp(engine, path, check_use).await),
                 None => None,
             }
         }

@@ -308,6 +308,15 @@ impl Engine {
         Ok(self)
     }
 
+    /// Use a local yt-dlp whose version an earlier check found, without
+    /// running it again. The caller vouches that the file is unchanged since
+    /// that check; if it no longer runs, the first run reports the error.
+    pub async fn with_ytdlp_known(mut self, executable: PathBuf, version: String) -> Result<Self> {
+        let backend = ytdlp::known_executable(executable, version).await?;
+        self.ytdlp = self.ytdlp.detached(Some(backend));
+        Ok(self)
+    }
+
     /// Switch every clone of this engine to another yt-dlp executable, for
     /// example a newer copy the updater installed. Runs already started
     /// keep the old one; logins carry over. On error nothing changes.
