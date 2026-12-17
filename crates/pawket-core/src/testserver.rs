@@ -2,13 +2,10 @@
 //!
 //! Each test says how every request is answered, including the ways real
 //! servers misbehave: slow or stalled bodies, wrong lengths, refused ranges
-//! and redirects. The server counts connections, requests and body bytes so
+//! and redirects. The server counts connections and logs requests so
 //! a test can tell what Pawket actually did on the wire.
 
-// Some helpers serve only the transfer tests that follow in later changes.
-#![allow(dead_code)]
-
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -110,7 +107,6 @@ type Handler = dyn Fn(&Request) -> Reply + Send + Sync;
 pub(crate) struct TestServer {
     pub port: u16,
     connections: Arc<AtomicUsize>,
-    body_bytes: Arc<AtomicU64>,
     requests: Arc<Mutex<Vec<Request>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -136,20 +132,17 @@ impl TestServer {
     fn serve(listener: TcpListener, handler: Arc<Handler>) -> Self {
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
-        let body_bytes = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let shared = (connections.clone(), body_bytes.clone(), requests.clone());
+        let shared = (connections.clone(), requests.clone());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 shared.0.fetch_add(1, Ordering::SeqCst);
-                let (handler, bytes, log) = (handler.clone(), shared.1.clone(), shared.2.clone());
-                tokio::spawn(connection(stream, handler, bytes, log));
+                tokio::spawn(connection(stream, handler.clone(), shared.1.clone()));
             }
         });
         Self {
             port,
             connections,
-            body_bytes,
             requests,
             task,
         }
@@ -161,10 +154,6 @@ impl TestServer {
 
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
-    }
-
-    pub fn body_bytes(&self) -> u64 {
-        self.body_bytes.load(Ordering::SeqCst)
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -186,12 +175,7 @@ impl Drop for TestServer {
     }
 }
 
-async fn connection(
-    mut stream: TcpStream,
-    handler: Arc<Handler>,
-    bytes: Arc<AtomicU64>,
-    log: Arc<Mutex<Vec<Request>>>,
-) {
+async fn connection(mut stream: TcpStream, handler: Arc<Handler>, log: Arc<Mutex<Vec<Request>>>) {
     let mut buffer = Vec::new();
     loop {
         let Some(request) = read_request(&mut stream, &mut buffer).await else {
@@ -202,7 +186,7 @@ async fn connection(
         let keep_alive = !request
             .header("connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        if !write_reply(&mut stream, &reply, &bytes).await || !keep_alive {
+        if !write_reply(&mut stream, &reply).await || !keep_alive {
             return;
         }
     }
@@ -230,7 +214,7 @@ async fn read_request(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<Re
 }
 
 /// Whether the connection can carry another request.
-async fn write_reply(stream: &mut TcpStream, reply: &Reply, bytes: &AtomicU64) -> bool {
+async fn write_reply(stream: &mut TcpStream, reply: &Reply) -> bool {
     if let Some(quiet) = reply.silence {
         tokio::time::sleep(quiet).await;
         return false;
@@ -268,7 +252,6 @@ async fn write_reply(stream: &mut TcpStream, reply: &Reply, bytes: &AtomicU64) -
         if stream.write_all(&reply.body[sent..end]).await.is_err() {
             return false;
         }
-        bytes.fetch_add((end - sent) as u64, Ordering::SeqCst);
         sent = end;
         if !pause.is_zero() {
             tokio::time::sleep(pause).await;
