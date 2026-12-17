@@ -9,6 +9,9 @@ edition = "2021"
 license = "MIT"
 
 [profile.release]
-lto = "thin"
+# Whole-program optimization in one unit: a third smaller than thin LTO
+# (scripts/resources measures it). Symbols stay for readable backtraces.
+lto = "fat"
+codegen-units = 1
 strip = "debuginfo"
 

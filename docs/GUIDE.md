@@ -346,6 +346,10 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 - Outbound proxy transport is intentionally unsupported until it can preserve destination validation. Do not remove a required proxy to work around this limit.
 - Rust/WASM is subject to browser platform rules. Chrome still requires a JSON manifest, HTML, and JavaScript entry-point/binding glue.
 
+## Resource use
+
+Pawket's size, memory, CPU, startup time and idle energy, measured next to yt-dlp with `scripts/resources/run.py`, are in [docs/RESOURCES.md](RESOURCES.md).
+
 ## Verification
 
 Run:
