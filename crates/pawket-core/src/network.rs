@@ -159,10 +159,11 @@ pub async fn fetch_scoped(url: Url, allowed: fn(&Url) -> bool) -> Result<(Url, r
 /// are reused before the host is looked up and checked again.
 const REUSE_FOR: Duration = Duration::from_secs(120);
 
-/// A response and where it finally came from.
+/// A response, where it finally came from, and the client pinned to that host.
 pub(crate) struct Fetched {
     pub url: Url,
     pub response: reqwest::Response,
+    pub pinned: Pinned,
 }
 
 /// One HTTP client per host, so a look-up and the download after it share
@@ -256,7 +257,11 @@ impl Connections {
             if !response.status().is_success() {
                 return Err(PawketError::Http(response.status().as_u16()));
             }
-            return Ok(Fetched { url, response });
+            return Ok(Fetched {
+                url,
+                response,
+                pinned,
+            });
         }
         Err(PawketError::RedirectLimit)
     }
@@ -283,6 +288,9 @@ pub(crate) fn redirect_target(from: &Url, response: &reqwest::Response) -> Resul
 #[derive(Clone)]
 pub(crate) struct Pinned {
     client: reqwest::Client,
+    host: Arc<str>,
+    addresses: Arc<[SocketAddr]>,
+    timeouts: Timeouts,
     checked: Instant,
 }
 
@@ -295,8 +303,21 @@ impl Pinned {
         let host: Arc<str> = host.to_ascii_lowercase().into();
         Ok(Self {
             client: pinned_client(&host, &addresses, timeouts).build()?,
+            host,
+            addresses,
+            timeouts,
             checked: Instant::now(),
         })
+    }
+
+    /// A client for the parts of one download, pinned to the same checked
+    /// addresses. It speaks HTTP/1.1 only, so each part gets its own
+    /// connection: parts multiplexed over one HTTP/2 connection would share
+    /// that connection's speed, which is the limit parts exist to get past.
+    pub(crate) fn parts_client(&self) -> Result<reqwest::Client> {
+        Ok(pinned_client(&self.host, &self.addresses, self.timeouts)
+            .http1_only()
+            .build()?)
     }
 }
 
