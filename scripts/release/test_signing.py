@@ -162,6 +162,25 @@ class MacCommandTests(unittest.TestCase):
             self.assertEqual(signed, [str(helper), str(app)])
             self.assertEqual(runner.commands[-1][:4], ["codesign", "--verify", "--deep", "--strict"])
 
+    def test_the_share_extension_is_sandboxed_even_in_ad_hoc_builds(self):
+        # macOS only loads a sandboxed extension, signed or not.
+        for identity, hardened in ((mac_sign.AD_HOC, False), (IDENTITY, True)):
+            command = mac_sign.codesign_command(identity, Path("PlugIns/PawketShare.appex"), hardened)
+            entitlements = Path(command[command.index("--entitlements") + 1])
+            self.assertIn("com.apple.security.app-sandbox", entitlements.read_text())
+
+    def test_signs_the_share_extension_after_its_code_and_before_the_app(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / "Pawket.app"
+            extension = app / "Contents/PlugIns/PawketShare.appex"
+            binary = extension / "Contents/MacOS/PawketShare"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 28)
+            runner = Recorder()
+            mac_sign.sign_app(app, None, runner)
+            signed = [command[-1] for command in runner.commands if command[1] == "--force"]
+            self.assertEqual(signed, [str(binary), str(extension), str(app)])
+
     def test_notarize_returns_the_submission_id_when_accepted(self):
         runner = Recorder([json.dumps({"id": "abc", "status": "Accepted"})])
         self.assertEqual(mac_sign.notarize(Path("Pawket.zip"), mac_sign.from_env(MAC_ENV), runner), "abc")

@@ -563,11 +563,13 @@ impl Engine {
             let (info, format) = self.mp3_selection(input).await?;
             return self.download_format(&info, &format, directory).await;
         }
-        if let Some((info, format)) = selection
-            .map(|id| self.ytdlp_selection(input, id))
-            .transpose()?
-            .flatten()
-        {
+        // Some saves need nothing a look-up would tell, so yt-dlp finds the
+        // link's streams as it saves instead of reading the link twice.
+        let shortcut = match selection {
+            None => self.quick_video(input)?,
+            Some(id) => self.ytdlp_selection(input, id)?,
+        };
+        if let Some((info, format)) = shortcut {
             return self.download_format(&info, &format, directory).await;
         }
         let info = self.inspect(input).await?;
@@ -579,10 +581,40 @@ impl Engine {
         self.download_format(&info, format, directory).await
     }
 
+    /// With no format chosen, a YouTube video needn't be looked up first:
+    /// yt-dlp finds it and its best format in one run, as the look-up's first
+    /// offer would. Saves the look-up's time, about 0.7 s.
+    fn quick_video(&self, input: &str) -> Result<Option<(MediaInfo, MediaFormat)>> {
+        let source = network::validate_url(input)?;
+        if self.ytdlp.get().is_none() || youtube::video_id(&source).is_none() {
+            return Ok(None);
+        }
+        let format = MediaFormat {
+            id: ytdlp::QUICK_VIDEO.into(),
+            url: source.to_string(),
+            kind: MediaKind::Video,
+            label: Some("Best video".into()),
+            extension: "mp4".into(),
+            mime_type: "video/mp4".into(),
+            ..Default::default()
+        };
+        let info = MediaInfo {
+            source_url: source.to_string(),
+            title: "YouTube video".into(),
+            provider: ytdlp::PROVIDER.into(),
+            formats: vec![format.clone()],
+            unsupported: vec![],
+            thumbnail_url: None,
+            captions: Vec::new(),
+        };
+        Ok(Some((info, format)))
+    }
+
     /// A save of yt-dlp format `id` without a look-up first, when `id`
     /// spells out its own selection and yt-dlp is configured. yt-dlp then
     /// reads the link once, as it saves, instead of once to list formats
-    /// and again to save. Its file name supplies the title.
+    /// and again to save. The empty title marks the skipped look-up: yt-dlp
+    /// refuses a live stream, and its file name supplies the title.
     fn ytdlp_selection(&self, input: &str, id: &str) -> Result<Option<(MediaInfo, MediaFormat)>> {
         if self.ytdlp.get().is_none() || !ytdlp::names_selection(id, self.can_convert()) {
             return Ok(None);

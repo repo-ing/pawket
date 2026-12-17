@@ -75,7 +75,9 @@ pub(crate) fn plan(id: &str, can_merge: bool) -> Option<Plan> {
         "quick-mp3" => {
             return needs_ffmpeg(Plan::download(best_audio()).then(Conversion::Mp3, Some(128)))
         }
-        "best" => return Some(Plan::download(joined("", can_merge, "mp4"))),
+        // A save with no format chosen: yt-dlp finds the video and its best
+        // format in the same run.
+        "best" | "quick-video" => return Some(Plan::download(joined("", can_merge, "mp4"))),
         "best-mute" | "mute" => {
             return needs_ffmpeg(Plan::download(video_only("")).then(Conversion::Mute, None))
         }
@@ -141,6 +143,16 @@ pub(crate) fn is_item(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quick_video_asks_yt_dlp_for_what_best_asks() {
+        for can_merge in [true, false] {
+            let best = plan("ytdlp-best", can_merge).unwrap();
+            let quick = plan("ytdlp-quick-video", can_merge).unwrap();
+            assert_eq!(quick.args, best.args);
+            assert!(quick.post.is_none());
+        }
+    }
 
     #[test]
     fn video_choices_join_strip_or_re_encode() {

@@ -12,11 +12,10 @@ python3 scripts/resources/run.py --pawket target/release/pawket \
 
 - **Jobs.** Each tool starts once with `--version`. It then looks up, then saves, three public links: a 28 KiB MP3 file, an X video and a YouTube video.
   - The look-up is `pawket inspect` against `yt-dlp -J`.
-  - The save is `pawket get` against yt-dlp's default download.
+  - The save is `pawket get` against a yt-dlp download. For YouTube, yt-dlp is asked for the format Pawket saves by default (H.264 and AAC in MP4, at the highest resolution), so both save the same file. The other links have only one file to save.
 - **What each job produced** is shown next to the figures: the size of the answer a look-up printed, and the size of the file a save wrote. This shows where the two tools did different work.
   - Pawket answers a YouTube look-up from its own route, with a short list of choices. `yt-dlp -J` extracts everything about the video.
-  - The two tools also pick different YouTube files to save.
-  - Where the sizes differ, the comparison is between what each tool does by default, not identical work. The X video and the MP3 give files of the same size.
+  - Where the sizes differ, the comparison is between what each tool does by default, not identical work. Every save gives files of the same size.
 - **Runs.**
   - One warm-up round is thrown away, then four measured rounds follow. The order of the tools reverses every round, so each goes first equally.
   - The median of the four is reported, each figure on its own.
@@ -33,7 +32,7 @@ python3 scripts/resources/run.py --pawket target/release/pawket \
   - "Ready to serve" is the time from launch until the server prints its address.
   - This is a single run. CPU comes from `ps`, in 10 ms steps on macOS. On Linux, `ps` counts whole seconds, so only the macOS idle figure means much.
   - yt-dlp has no server mode to compare with.
-- **Competitors.** yt-dlp is the engine most desktop downloaders wrap, so it is the like-for-like comparison. GUI apps (4K Video Downloader, Downie, Parabolic and others) were not installed on the test machine. Adding one means measuring its app process during the same jobs.
+- **Competitors.** yt-dlp is the engine most desktop downloaders wrap, so it is the like-for-like comparison.
 
 ## Results, 17 December 2026
 
@@ -42,42 +41,42 @@ Pawket 0.3.6 and yt-dlp 2026.12.12 on Darwin arm64, home broadband, 2026-12-17. 
 | Job | Measure | Pawket | yt-dlp | Pawket uses |
 | --- | --- | --- | --- | --- |
 | Program | Size on disk | 9.0 MiB | 10.3 MiB | 1.1× less |
-| startup | Time | under 10 ms | 185 ms | too little to measure |
-| startup | CPU | under 10 ms | 170 ms | too little to measure |
-| startup | Peak memory | 3.3 MiB | 62.2 MiB | 18.9× less |
-| look-up:direct-mp3 | Time | 115 ms | 535 ms | 4.7× less |
-| look-up:direct-mp3 | CPU | 35 ms | 420 ms | 12.0× less |
-| look-up:direct-mp3 | Peak memory | 13.4 MiB | 81.9 MiB | 6.1× less |
+| startup | Time | under 10 ms | 170 ms | too little to measure |
+| startup | CPU | under 10 ms | 160 ms | too little to measure |
+| startup | Peak memory | 3.2 MiB | 62.2 MiB | 19.1× less |
+| look-up:direct-mp3 | Time | 105 ms | 525 ms | 5.0× less |
+| look-up:direct-mp3 | CPU | 20 ms | 415 ms | 20.8× less |
+| look-up:direct-mp3 | Peak memory | 13.6 MiB | 82.0 MiB | 6.0× less |
 | look-up:direct-mp3 | Answer printed | 3 KiB | 3 KiB | – |
-| save:direct-mp3 | Time | 225 ms | 645 ms | 2.9× less |
+| save:direct-mp3 | Time | 230 ms | 615 ms | 2.7× less |
 | save:direct-mp3 | CPU | 40 ms | 430 ms | 10.8× less |
-| save:direct-mp3 | Peak memory | 13.9 MiB | 82.0 MiB | 5.9× less |
+| save:direct-mp3 | Peak memory | 14.1 MiB | 82.1 MiB | 5.8× less |
 | save:direct-mp3 | Saved | 28 KiB | 28 KiB | same size |
-| look-up:x-video | Time | 430 ms | 690 ms | 1.6× less |
-| look-up:x-video | CPU | 40 ms | 405 ms | 10.1× less |
-| look-up:x-video | Peak memory | 14.4 MiB | 81.4 MiB | 5.7× less |
+| look-up:x-video | Time | 415 ms | 795 ms | 1.9× less |
+| look-up:x-video | CPU | 40 ms | 425 ms | 10.6× less |
+| look-up:x-video | Peak memory | 14.6 MiB | 81.5 MiB | 5.6× less |
 | look-up:x-video | Answer printed | 8 KiB | 17 KiB | – |
-| save:x-video | Time | 620 ms | 1.06 s | 1.7× less |
-| save:x-video | CPU | 40 ms | 510 ms | 12.8× less |
-| save:x-video | Peak memory | 15.7 MiB | 82.3 MiB | 5.3× less |
+| save:x-video | Time | 755 ms | 1.47 s | 1.9× less |
+| save:x-video | CPU | 50 ms | 585 ms | 11.7× less |
+| save:x-video | Peak memory | 15.7 MiB | 83.4 MiB | 5.3× less |
 | save:x-video | Saved | 3.0 MiB | 3.0 MiB | same size |
-| look-up:youtube | Time | 700 ms | 2.61 s | 3.7× less |
-| look-up:youtube | CPU | 40 ms | 1.33 s | 33.2× less |
-| look-up:youtube | Peak memory | 18.1 MiB | 363.0 MiB | 20.1× less |
+| look-up:youtube | Time | 820 ms | 2.62 s | 3.2× less |
+| look-up:youtube | CPU | 40 ms | 1.36 s | 34.0× less |
+| look-up:youtube | Peak memory | 19.1 MiB | 366.9 MiB | 19.2× less |
 | look-up:youtube | Answer printed | 5 KiB | 93 KiB | – |
-| save:youtube | Time | 3.52 s | 2.77 s | 1.3× more |
-| save:youtube | CPU | 1.41 s | 1.42 s | 1.0× less |
-| save:youtube | Peak memory | 369.1 MiB | 366.2 MiB | 1.0× more |
-| save:youtube | Saved | 614 KiB | 463 KiB | different files |
+| save:youtube | Time | 2.90 s | 2.67 s | 1.1× more |
+| save:youtube | CPU | 1.40 s | 1.34 s | 1.0× more |
+| save:youtube | Peak memory | 365.4 MiB | 359.7 MiB | 1.0× more |
+| save:youtube | Saved | 614 KiB | 614 KiB | same size |
 
 Pawket with no yt-dlp configured, on links it handles itself:
 
 | Job | Time | CPU | Peak memory |
 | --- | --- | --- | --- |
-| look-up:direct-mp3 | 120 ms | 30 ms | 13.2 MiB |
-| save:direct-mp3 | 230 ms | 40 ms | 13.7 MiB |
+| look-up:direct-mp3 | 110 ms | 20 ms | 13.3 MiB |
+| save:direct-mp3 | 180 ms | 40 ms | 13.7 MiB |
 
-Idle server, one run: ready to serve 261 ms after launch, 3.0 MiB resident, 0 ms of CPU over 30 s, energy impact 0.0. yt-dlp has no server to compare.
+Idle server, one run: ready to serve 236 ms after launch, 0 ms of CPU over 30 s, energy impact 0.0. This run counted only the server process (5.2 MiB). The server also keeps a warm yt-dlp running for quick audio saves, about 73 MiB more (a one-off observation); `run.py` now counts a program with everything it started. yt-dlp has no server to compare.
 
 Pawket hands most sites to yt-dlp, so an install that covers them holds both programs: 19.3 MiB, against yt-dlp's 10.3 MiB on its own. Pawket handles direct files and X posts by itself.
 
@@ -112,7 +111,19 @@ Before using a yt-dlp, Pawket asks it for its version, to confirm it runs and to
 
 The direct MP3 figures now match Pawket running with no yt-dlp configured. Jobs that do use yt-dlp, such as YouTube saves, still pay for yt-dlp itself.
 
+### YouTube saves in one yt-dlp run
+
+Asked for the same format, the two tools saved the same file, and Pawket was still about a second slower. Timing each step showed why. With no format chosen, Pawket looked the video up first (about 0.7 s), then had yt-dlp fetch the same page again to save it. Pawket's extra yt-dlp options and its connection checks cost nothing measurable.
+
+`pawket get` with no format now goes straight to yt-dlp for YouTube links, asking for the format the look-up would have picked first, so yt-dlp finds the video and saves it in one run. Choosing a format, the web page and the agent tool still look the video up first, because they show or return its details.
+
+`2026-12-17-ytdlp-checks.json` against `2026-12-17-youtube-one-run.json`, YouTube save:
+
+| | Pawket | yt-dlp |
+| --- | --- | --- |
+| Before, each tool's default | 3.52 s, 614 KiB | 2.77 s, 463 KiB |
+| After, the same format | 2.90 s, 614 KiB | 2.67 s, 614 KiB |
+
 ## What to improve next
 
-1. **YouTube saves take longer than yt-dlp's**, but the two tools save different files (614 KiB against 463 KiB here). Comparing them fairly means asking both for the same format first. Only then is it worth tuning.
-2. **Idle cost is already near zero:** a few MiB resident, no CPU the 10 ms clock could see over 30 seconds, and an energy impact of 0.0.
+1. **The warm yt-dlp is most of Pawket's idle memory**: 73 of 78 MiB. Starting it only when the page is open, or stopping it after a quiet spell, would bring an idle Pawket down to about 5 MiB, at the cost of a slower first audio save. CPU and energy at idle are already zero.

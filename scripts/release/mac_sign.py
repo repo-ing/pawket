@@ -48,6 +48,9 @@ FAT_MAGICS = {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 JAVA_CLASS_MIN_VERSION = 45
 # Executables that need more than the hardened runtime allows by default.
 EXTRA_ENTITLEMENTS = {"yt-dlp_macos": Path(__file__).resolve().parent / "mac-app/python-runtime.entitlements"}
+# Needed in every build, signed or not: macOS loads only sandboxed extensions.
+SHARE_EXTENSION = "PawketShare.appex"
+ALWAYS_ENTITLEMENTS = {SHARE_EXTENSION: Path(__file__).resolve().parent / "mac-app/share.entitlements"}
 IDENTITY_PATTERN = re.compile(r"Developer ID Application: .+ \([A-Z0-9]{10}\)|[0-9A-F]{40}")
 
 
@@ -149,6 +152,9 @@ def codesign_command(identity: str, path: Path, hardened: bool) -> list[str]:
     command = ["codesign", "--force", "--sign", identity]
     if identity != AD_HOC:
         command.append("--timestamp")
+    if path.name in ALWAYS_ENTITLEMENTS:
+        command += ["--entitlements", str(ALWAYS_ENTITLEMENTS[path.name])]
+        return command + (["--options", "runtime"] if hardened else []) + [str(path)]
     if hardened:
         command += ["--options", "runtime"]
         if path.name in EXTRA_ENTITLEMENTS:
@@ -176,9 +182,10 @@ def sign_paths(paths: Iterable[Path], signing: MacSigning | None, runner: Runner
 
 def sign_app(app: Path, signing: MacSigning | None, runner: Runner = run,
              hardened: bool | None = None) -> None:
-    """Sign every executable inside the app, then the app itself."""
+    """Sign every executable inside the app, then its extensions, then the app."""
     restore_framework_links(app / "Contents")
-    sign_paths([*macho_files(app / "Contents"), app], signing, runner, hardened)
+    extensions = sorted((app / "Contents/PlugIns").glob("*.appex"))
+    sign_paths([*macho_files(app / "Contents"), *extensions, app], signing, runner, hardened)
     runner(["codesign", "--verify", "--deep", "--strict", str(app)])
 
 

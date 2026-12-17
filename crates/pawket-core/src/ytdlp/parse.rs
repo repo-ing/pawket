@@ -206,9 +206,7 @@ pub(crate) fn to_media_info(
     let live = info.is_live == Some(true)
         || matches!(info.live_status.as_deref(), Some("is_live" | "is_upcoming"));
     if live {
-        return Err(PawketError::SourceUnavailable(
-            "This is a live or upcoming stream. Pawket can save it once it has ended.".into(),
-        ));
+        return Err(PawketError::SourceUnavailable(super::LIVE.into()));
     }
     let source_url = info
         .webpage_url

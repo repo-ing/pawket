@@ -34,8 +34,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/common -p 'test_*.py'
           python3 -m unittest discover -s scripts/compat -p 'test_*.py'
-          python3 -m unittest discover -s scripts/release -p 'test_mac_app.py'
-          python3 -m unittest discover -s scripts/release -p 'test_package_managers.py'
+          python3 -m unittest discover -s scripts/release -p 'test_*.py'
           python3 -m unittest discover -s scripts/resources -p 'test_*.py'
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown

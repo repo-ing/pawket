@@ -100,9 +100,12 @@ def idle_line(idle: dict[str, Any]) -> str:
         return f"Idle server: not measured ({idle.get('error', 'no result')})."
     energy = idle.get("energy_impact")
     energy_text = "" if energy is None else f", energy impact {energy:.1f}"
+    processes = idle.get("processes", 1)
+    spread = (f" across {processes} processes (the largest {measure.mebibytes(idle['largest_rss_bytes'])})"
+              if processes > 1 and idle.get("largest_rss_bytes") else "")
     return (
         f"Idle server, one run: ready to serve {measure.seconds(idle['ready_s'])} after launch, "
-        f"{measure.mebibytes(idle['rss_bytes'])} resident, {idle['cpu_s'] * 1000:.0f} ms of CPU "
+        f"{measure.mebibytes(idle['rss_bytes'])} resident{spread}, {idle['cpu_s'] * 1000:.0f} ms of CPU "
         f"over {idle['seconds']:.0f} s{energy_text}. yt-dlp has no server to compare."
     )
 

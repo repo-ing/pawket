@@ -397,6 +397,21 @@ impl Tally {
     }
 }
 
+/// Save a YouTube video in its best format with no look-up first.
+pub(crate) const QUICK_VIDEO: &str = "ytdlp-quick-video";
+
+/// Said when a link is a live stream or one that hasn't started.
+pub(crate) const LIVE: &str =
+    "This is a live or upcoming stream. Pawket can save it once it has ended.";
+
+/// A save without a look-up: a shortcut, or a format ID that names its own
+/// selection, whose info has no title (a looked-up title is never empty).
+/// The title comes from yt-dlp's file, and yt-dlp itself must skip live
+/// streams, as there was no look-up to.
+fn skips_look_up(format: &MediaFormat, info: &MediaInfo) -> bool {
+    is_quick_audio(format) || format.id == QUICK_VIDEO || info.title.is_empty()
+}
+
 /// The quick audio choices, whose engine-level routing picks between the
 /// direct-audio client and yt-dlp's full set of clients.
 pub(crate) fn is_quick_audio(format: &MediaFormat) -> bool {
@@ -468,10 +483,7 @@ pub(crate) async fn download_with_options(
         if let Some(ffmpeg) = ffmpeg {
             command.arg("--ffmpeg-location").arg(ffmpeg);
         }
-        if matches!(
-            format.id.as_str(),
-            "ytdlp-quick-mp3" | "ytdlp-quick-original"
-        ) {
+        if skips_look_up(format, info) {
             command.args([
                 "--match-filter",
                 "live_status!=?is_live & live_status!=?is_upcoming",
@@ -509,13 +521,27 @@ pub(crate) async fn download_with_options(
             return Err(backend.error_from(&errors));
         }
     }
-    let (file, bytes) = finished_file(if used_worker {
+    let saved = finished_file(if used_worker {
         worker_dir.path()
     } else {
         work.path()
     })
-    .await?;
-    let title = saved_title(&format.id, &info.title, &file);
+    .await;
+    let (file, bytes) = match saved {
+        // A clean exit with nothing saved is yt-dlp skipping a live stream.
+        Err(PawketError::SourceUnavailable(_)) if skips_look_up(format, info) && !used_worker => {
+            return Err(PawketError::SourceUnavailable(LIVE.into()));
+        }
+        saved => saved?,
+    };
+    let title = if skips_look_up(format, info) || select::is_item(&format.id) {
+        file.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&info.title)
+            .to_string()
+    } else {
+        info.title.clone()
+    };
     let (file, extension, bytes, _converted) = match (plan.post, ffmpeg) {
         (None, _) => {
             // yt-dlp can exit cleanly after saving a site's refusal as the file.
@@ -564,19 +590,6 @@ pub(crate) async fn download_with_options(
         bytes,
         source_url: info.source_url.clone(),
     })
-}
-
-/// The name to save under. yt-dlp names its file after the title it found,
-/// which is the only title there is for a quick save, a playlist item or a
-/// save that skipped the look-up (`names_selection`).
-fn saved_title(id: &str, title: &str, file: &Path) -> String {
-    let from_file = matches!(id, "ytdlp-quick-mp3" | "ytdlp-quick-original")
-        || select::is_item(id)
-        || title.is_empty();
-    match file.file_stem().and_then(|stem| stem.to_str()) {
-        Some(stem) if from_file => stem.to_string(),
-        _ => title.to_string(),
-    }
 }
 
 /// Whether a format ID spells out its own yt-dlp selection (such as
@@ -662,20 +675,25 @@ mod tests {
     }
 
     #[test]
-    fn saves_without_a_title_take_yt_dlps_file_name() {
-        let file = Path::new("/work/Caminandes 3 Llamigos.mp4");
-        assert_eq!(
-            saved_title("ytdlp-1080p", "Listed title", file),
-            "Listed title"
-        );
-        assert_eq!(
-            saved_title("ytdlp-1080p", "", file),
-            "Caminandes 3 Llamigos"
-        );
-        assert_eq!(
-            saved_title("ytdlp-quick-mp3", "YouTube audio", file),
-            "Caminandes 3 Llamigos"
-        );
+    fn saves_that_skipped_the_look_up_are_told_apart() {
+        let listed = MediaInfo {
+            title: "Listed title".into(),
+            ..Default::default()
+        };
+        let skipped = MediaInfo::default();
+        let named = MediaFormat {
+            id: "ytdlp-1080p".into(),
+            ..Default::default()
+        };
+        assert!(!skips_look_up(&named, &listed));
+        assert!(skips_look_up(&named, &skipped));
+        for id in [QUICK_VIDEO, "ytdlp-quick-mp3", "ytdlp-quick-original"] {
+            let quick = MediaFormat {
+                id: id.into(),
+                ..Default::default()
+            };
+            assert!(skips_look_up(&quick, &listed), "{id}");
+        }
     }
 
     #[test]
