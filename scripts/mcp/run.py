@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Live check of Pawket's agent tools through a real MCP client session.
+
+Starts `pawket mcp` over stdio, as an agent client does, and checks:
+  - the four tools and the limits pawket_capabilities reports;
+  - pawket_download with want=video|audio|image on real public links, and
+    that each returned artifact matches the saved file (size, SHA-256, and
+    length, picture and sound measured independently with ffprobe);
+  - pawket_download_batch: results in order, one bad link not stopping the
+    others;
+  - limits set on the command line: allowed sites, read-only, saves per
+    session and links per batch.
+
+Saved files go to a temporary folder that is removed afterwards.
+Exit codes: 0 all passed, 1 a check failed, 2 the run couldn't start.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+PROTOCOL = "2025-11-25"
+VIDEO = "https://x.com/elonmusk/status/1585341984679469056"
+PHOTO = "https://x.com/NASAWebb/status/1546621080298835970"
+DIRECT_VIDEO = "https://www.w3schools.com/html/mov_bbb.mp4"
+DIRECT_AUDIO = "https://www.w3schools.com/html/horse.mp3"
+NO_MEDIA = "https://www.iana.org/help/example-domains"
+TOOLS = ["pawket_capabilities", "pawket_download", "pawket_download_batch", "pawket_inspect"]
+CALL_TIMEOUT = 180.0
+
+
+class McpSession:
+    """A minimal MCP client over a child process's stdin and stdout."""
+
+    def __init__(self, command: list[str]) -> None:
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        self.next_id = 0
+        reply = self.request("initialize", {
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "pawket-mcp-check", "version": "1"},
+        })
+        if reply.get("protocolVersion") != PROTOCOL:
+            raise RuntimeError(f"unexpected protocol: {reply}")
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, message: dict[str, Any]) -> None:
+        assert self.process.stdin is not None
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+        self.process.stdin.flush()
+
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        assert self.process.stdout is not None
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"pawket mcp closed the session: {self.stderr()}")
+            message = json.loads(line)
+            if message.get("id") == self.next_id:
+                if "error" in message:
+                    raise RuntimeError(f"{method} failed: {message['error']}")
+                return message["result"]
+
+    def call(self, tool: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Call a tool; returns (is_error, structured content)."""
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        return bool(result.get("isError")), result.get("structuredContent") or {}
+
+    def stderr(self) -> str:
+        if self.process.poll() is None:
+            return ""
+        assert self.process.stderr is not None
+        return self.process.stderr.read().decode(errors="replace")[-2000:]
+
+    def close(self) -> int:
+        if self.process.stdin:
+            self.process.stdin.close()
+        try:
+            return self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            return self.process.wait()
+
+
+def probe(ffprobe: str, path: str) -> dict[str, Any]:
+    output = subprocess.check_output([
+        ffprobe, "-v", "error", "-of", "json", "-show_entries",
+        "format=duration:stream=codec_type,width,height:stream_disposition=attached_pic", path,
+    ], timeout=60)
+    data = json.loads(output)
+    streams = data.get("streams", [])
+    picture = next((s for s in streams if s.get("codec_type") == "video"
+                    and not s.get("disposition", {}).get("attached_pic")), {})
+    duration = data.get("format", {}).get("duration")
+    return {
+        "width": picture.get("width"),
+        "height": picture.get("height"),
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        "duration_ms": round(float(duration) * 1000) if duration not in (None, "N/A") else None,
+    }
+
+
+def artifact_problems(artifact: dict[str, Any], kind: str, ffprobe: str) -> list[str]:
+    """Differences between an artifact and the file it describes."""
+    path = Path(artifact["path"])
+    if not path.is_file():
+        return [f"no file at {path}"]
+    problems = []
+    data = path.read_bytes()
+    if artifact["bytes"] != len(data):
+        problems.append(f"bytes {artifact['bytes']} but the file has {len(data)}")
+    if artifact["sha256"] != hashlib.sha256(data).hexdigest():
+        problems.append("sha256 does not match the file")
+    if artifact["kind"] != kind:
+        problems.append(f"kind {artifact['kind']}, expected {kind}")
+    if not artifact.get("measured"):
+        problems.append("not measured, though ffprobe is available")
+    actual = probe(ffprobe, str(path))
+    for field in ("width", "height", "has_audio"):
+        if artifact.get(field) != actual[field]:
+            problems.append(f"{field} {artifact.get(field)!r}, ffprobe says {actual[field]!r}")
+    if actual["duration_ms"] and abs((artifact.get("duration_ms") or 0) - actual["duration_ms"]) > 50:
+        problems.append(f"duration_ms {artifact.get('duration_ms')}, ffprobe says {actual['duration_ms']}")
+    return problems
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.results: list[tuple[str, bool, str]] = []
+
+    def check(self, name: str, run: Callable[[], list[str]]) -> None:
+        try:
+            problems = run()
+        except Exception as error:  # A crashed check is a failed check, not a lost run.
+            problems = [f"{type(error).__name__}: {error}"]
+        self.results.append((name, not problems, "; ".join(problems)))
+        print(f"{'pass' if not problems else 'FAIL'}: {name}" + (f" ({'; '.join(problems)})" if problems else ""),
+              flush=True)
+
+    def failed(self) -> int:
+        return sum(not ok for _, ok, _ in self.results)
+
+
+def expect_error(session: McpSession, tool: str, arguments: dict[str, Any], code: str) -> list[str]:
+    is_error, content = session.call(tool, arguments)
+    actual = content.get("error", {}).get("code")
+    return [] if is_error and actual == code else [f"expected error {code}, got {actual or content}"]
+
+
+def run_checks(args: argparse.Namespace, output: Path) -> Checks:
+    base = [args.pawket, "--no-detect", "--ffmpeg", args.ffmpeg]
+    if args.yt_dlp:
+        base += ["--yt-dlp", args.yt_dlp]
+    checks = Checks()
+    session = McpSession([*base, "mcp", "--output", str(output / "open")])
+    try:
+        open_checks(checks, session, args.ffprobe)
+    finally:
+        session.close()
+    limits = ["--allow-site", "x.com", "--allow-site", "w3schools.com", "--max-saves", "1", "--max-batch", "2"]
+    limited = McpSession([*base, "mcp", "--output", str(output / "limited"), *limits])
+    try:
+        limited_checks(checks, limited)
+    finally:
+        limited.close()
+    read_only = McpSession([*base, "mcp", "--output", str(output / "read-only"), "--read-only"])
+    try:
+        checks.check("Read-only server refuses saves", lambda: expect_error(
+            read_only, "pawket_download", {"url": DIRECT_AUDIO}, "read_only"))
+        checks.check("Read-only server still inspects", lambda: [] if not read_only.call(
+            "pawket_inspect", {"url": DIRECT_AUDIO})[0] else ["inspect failed"])
+    finally:
+        read_only.close()
+    return checks
+
+
+def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
+    def tools() -> list[str]:
+        names = sorted(tool["name"] for tool in session.request("tools/list", {})["tools"])
+        return [] if names == TOOLS else [f"tools are {names}"]
+
+    def capabilities() -> list[str]:
+        _, report = session.call("pawket_capabilities", {})
+        limits = report.get("limits", {})
+        expected = {"allowed_sites": [], "read_only": False, "max_batch": 10,
+                    "used": {"saves": 0, "bytes": 0}, "can_measure_files": True}
+        return [f"{key} is {limits.get(key)!r}" for key, value in expected.items() if limits.get(key) != value]
+
+    def want(url: str, wanted: str) -> list[str]:
+        is_error, content = session.call("pawket_download", {"url": url, "want": wanted})
+        if is_error:
+            return [f"save failed: {content}"]
+        return artifact_problems(content, wanted, ffprobe)
+
+    def batch() -> list[str]:
+        items = [{"url": DIRECT_VIDEO, "want": "video"}, {"url": NO_MEDIA}, {"url": DIRECT_AUDIO}]
+        is_error, content = session.call("pawket_download_batch", {"items": items})
+        if is_error:
+            return [f"batch failed: {content}"]
+        problems = []
+        if (content.get("saved"), content.get("failed")) != (2, 1):
+            problems.append(f"saved {content.get('saved')}, failed {content.get('failed')}")
+        results = content.get("results", [])
+        if [item.get("url") for item in results] != [item["url"] for item in items]:
+            problems.append("results are not in the order given")
+        if len(results) == 3:
+            problems += artifact_problems(results[0]["artifact"], "video", ffprobe)
+            problems += artifact_problems(results[2]["artifact"], "audio", ffprobe)
+            if results[1].get("ok") or not results[1].get("error", {}).get("code"):
+                problems.append(f"the page without media was not a coded error: {results[1]}")
+        return problems
+
+    def used() -> list[str]:
+        _, report = session.call("pawket_capabilities", {})
+        saves = report.get("limits", {}).get("used", {}).get("saves")
+        return [] if saves == 5 else [f"used saves is {saves}, expected 5"]
+
+    checks.check("Four tools are listed", tools)
+    checks.check("Capabilities report the default limits", capabilities)
+    checks.check("want=video on an X post saves a measured video with sound", lambda: want(VIDEO, "video"))
+    checks.check("want=image on an X post saves the photo", lambda: want(PHOTO, "image"))
+    checks.check("want=audio on a direct MP3 saves measured audio", lambda: want(DIRECT_AUDIO, "audio"))
+    checks.check("A batch saves in order and reports the bad link", batch)
+    checks.check("Capabilities count the session's saves", used)
+
+
+def limited_checks(checks: Checks, session: McpSession) -> None:
+    checks.check("A site outside the list is refused", lambda: expect_error(
+        session, "pawket_inspect", {"url": NO_MEDIA}, "site_not_allowed"))
+    checks.check("A batch over the limit is refused", lambda: expect_error(
+        session, "pawket_download_batch", {"items": [{"url": DIRECT_AUDIO}] * 3}, "batch_too_large"))
+
+    def budget() -> list[str]:
+        is_error, content = session.call("pawket_download", {"url": DIRECT_AUDIO})
+        if is_error:
+            return [f"first save failed: {content}"]
+        return expect_error(session, "pawket_download", {"url": DIRECT_VIDEO}, "budget_exhausted")
+
+    checks.check("The session stops at its save limit", budget)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pawket", default="target/release/pawket")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--yt-dlp", default="", help="optional; the checks don't need it")
+    args = parser.parse_args()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pawket-mcp-") as directory:
+            checks = run_checks(args, Path(directory))
+    except (OSError, RuntimeError) as error:
+        print(f"The MCP check could not run: {error}", file=sys.stderr)
+        return 2
+    total = len(checks.results)
+    print(f"{total - checks.failed()} of {total} checks passed.")
+    return 1 if checks.failed() else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

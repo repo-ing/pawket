@@ -13,7 +13,7 @@ Turn a media link into a usable file with as little friction as possible. Use th
 - Website: paste a link and choose an actual available file.
 - Chrome: start from the current tab without copying its address manually.
 - CLI: script a repeatable operation and receive JSON.
-- MCP: let an agent inspect and save through bounded tools.
+- MCP: let an agent inspect and save, one link or a batch, within limits the operator sets, and get back a typed, measured record of each file.
 - API: use the same contract in a desktop interface, share sheet, or existing creative workflow.
 
 There is no need for five extraction engines, a dashboard, an account system, or a token. New interfaces should call the shared engine.
