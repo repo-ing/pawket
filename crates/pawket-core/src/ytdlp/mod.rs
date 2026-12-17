@@ -515,18 +515,7 @@ pub(crate) async fn download_with_options(
         work.path()
     })
     .await?;
-    let title = if matches!(
-        format.id.as_str(),
-        "ytdlp-quick-mp3" | "ytdlp-quick-original"
-    ) || select::is_item(&format.id)
-    {
-        file.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(&info.title)
-            .to_string()
-    } else {
-        info.title.clone()
-    };
+    let title = saved_title(&format.id, &info.title, &file);
     let (file, extension, bytes, _converted) = match (plan.post, ffmpeg) {
         (None, _) => {
             // yt-dlp can exit cleanly after saving a site's refusal as the file.
@@ -577,6 +566,27 @@ pub(crate) async fn download_with_options(
     })
 }
 
+/// The name to save under. yt-dlp names its file after the title it found,
+/// which is the only title there is for a quick save, a playlist item or a
+/// save that skipped the look-up (`names_selection`).
+fn saved_title(id: &str, title: &str, file: &Path) -> String {
+    let from_file = matches!(id, "ytdlp-quick-mp3" | "ytdlp-quick-original")
+        || select::is_item(id)
+        || title.is_empty();
+    match file.file_stem().and_then(|stem| stem.to_str()) {
+        Some(stem) if from_file => stem.to_string(),
+        _ => title.to_string(),
+    }
+}
+
+/// Whether a format ID spells out its own yt-dlp selection (such as
+/// `ytdlp-1080p` or `ytdlp-mp3-128`), so a save can hand the link straight
+/// to yt-dlp, which finds the streams as it saves, without reading the link
+/// once more beforehand to list them. Playlist item IDs need that listing.
+pub(crate) fn names_selection(id: &str, can_merge: bool) -> bool {
+    !select::is_item(id) && select::plan(id, can_merge).is_some()
+}
+
 /// Follow yt-dlp's progress lines.
 async fn watch_progress(stdout: tokio::process::ChildStdout, progress: &Progress) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
@@ -619,6 +629,54 @@ async fn finished_file(work: &Path) -> Result<(PathBuf, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_that_spell_out_a_selection_skip_the_look_up() {
+        for id in [
+            "ytdlp-1080p",
+            "ytdlp-720p-mute",
+            "ytdlp-mp3-128",
+            "ytdlp-audio-m4a",
+            "ytdlp-best",
+            "ytdlp-quick-mp3",
+        ] {
+            assert!(names_selection(id, true), "{id}");
+        }
+        // Conversions need FFmpeg; other providers' IDs and items need a listing.
+        assert!(!names_selection("ytdlp-mp3-128", false));
+        assert!(names_selection("ytdlp-audio-m4a", false));
+        for id in [
+            "original",
+            "original-as-mp3-128",
+            "x-1-1280x720",
+            "mp3",
+            "ytdlp-",
+            "ytdlp-99999p",
+        ] {
+            assert!(!names_selection(id, true), "{id}");
+        }
+        assert!(!names_selection(
+            &format!("{}2-best", offer::ITEM_PREFIX),
+            true
+        ));
+    }
+
+    #[test]
+    fn saves_without_a_title_take_yt_dlps_file_name() {
+        let file = Path::new("/work/Caminandes 3 Llamigos.mp4");
+        assert_eq!(
+            saved_title("ytdlp-1080p", "Listed title", file),
+            "Listed title"
+        );
+        assert_eq!(
+            saved_title("ytdlp-1080p", "", file),
+            "Caminandes 3 Llamigos"
+        );
+        assert_eq!(
+            saved_title("ytdlp-quick-mp3", "YouTube audio", file),
+            "Caminandes 3 Llamigos"
+        );
+    }
 
     #[test]
     fn tally_adds_up_separate_tracks() {

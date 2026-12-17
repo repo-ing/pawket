@@ -1,6 +1,72 @@
 # Link to finished MP3: results and reproduction
 
-## v0.3.6 result (December 17, 2026)
+## Command line vs yt-dlp (December 17, 2026)
+
+[`benchmarks/bench.py`](../benchmarks/README.md) runs `pawket` and `yt-dlp` as fresh commands on the same media, checks every saved file with ffprobe, and reports medians. This differs from the app test below, where Pawket is already running. Here every Pawket command starts from scratch, as yt-dlp does. "pawket before" is `main` at 2e5f70c (0.3.6). "pawket" adds this change:
+
+- **`get --format ytdlp-…` skips the look-up.** A yt-dlp format ID names its own selection, so the old look-up (a second full yt-dlp extraction) was wasted work. In the tables below, that took HLS to 1080p MP4 from 1.44 s to 878 ms (yt-dlp: 903 ms), and YouTube saves from 5.32 to 4.45 s (MP3) and 4.96 to 4.31 s (MP4).
+- **The FFmpeg check runs once a day, not every command.** Checking FFmpeg's protocols and encoders started FFmpeg twice, 42 ms per command. Now both run at once, and one-off commands reuse the result the same way they reuse yt-dlp's version check.
+- **`get --format mp3`** saves Pawket's quick 128 kbps MP3 from any link.
+
+**Offline**, against a local server and generated media (`python3 benchmarks/bench.py --local --build`):
+
+**local** run, 2026-12-17. Mac15,13, Apple M3, 8 cores, 16 GiB RAM, macOS 26.5. pawket 0.3.6 (before: pawket 0.3.6), yt-dlp 2026.12.12 (standalone build, Python included), ffmpeg version 9.0.2, aria2 version 1.37.0. Jobs: median of 5 runs after 1 warm-up round(s), tools interleaved; startup: hyperfine, 20 runs after 3 warm-ups (mean ± σ).
+
+| Measurement | pawket before | pawket | yt-dlp | yt-dlp + aria2c | pawket vs yt-dlp |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Program on disk | 9.1 MiB | 9.1 MiB | 129.8 MiB | – | **14.3× smaller** |
+| Start: `--version` | 2.0 ms ± 0.1 ms | 2.0 ms ± 0.1 ms | 202.5 ms ± 1.5 ms | – | **99.4× faster** |
+| Start: `--help` | 2.0 ms ± 0.1 ms | 2.1 ms ± 0.2 ms | 206.2 ms ± 1.1 ms | – | **97.7× faster** |
+| Peak memory: `--version` | 3.1 MiB | 3.1 MiB | 61.2 MiB | – | **19.8× less** |
+| Look up a 1080p MP4 file | 47.9 ms | 6.4 ms | 476.4 ms | – | **74.4× faster** |
+| Look up a 1080p HLS stream | 520.6 ms | 477.0 ms | 477.6 ms | – | tie (1.00×) |
+| MP3 128 kbps from 5:00 of AAC | 1.42 s | 1.39 s | 1.86 s | 1.91 s | **1.34× faster** |
+| MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | – | 513.1 ms | 1.89 s | 1.92 s | **3.7× faster** |
+| 1080p MP4 file (59 MiB) | 155.4 ms | 83.8 ms | 543.4 ms | 784.8 ms | **6.5× faster** |
+| 1080p MP4 from HLS, video and audio joined | 1.44 s | 878.4 ms | 903.4 ms | 1.06 s | tie (1.03×) |
+
+Peak memory is the largest single process in each job (for Pawket, often the yt-dlp or FFmpeg it runs); CPU covers the whole process tree:
+
+| Job | pawket memory | yt-dlp memory | pawket CPU | yt-dlp CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Look up a 1080p MP4 file | 5.3 MiB | 79.3 MiB | under 10 ms | 460.0 ms |
+| Look up a 1080p HLS stream | 78.0 MiB | 79.3 MiB | 460.0 ms | 460.0 ms |
+| MP3 128 kbps from 5:00 of AAC | 18.2 MiB | 81.7 MiB | 1.74 s | 2.16 s |
+| MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 44.4 MiB | 81.8 MiB | 2.18 s | 2.17 s |
+| 1080p MP4 file (59 MiB) | 8.1 MiB | 92.5 MiB | 40.0 ms | 510.0 ms |
+| 1080p MP4 from HLS, video and audio joined | 113.0 MiB | 102.0 MiB | 940.0 ms | 820.0 ms |
+
+**Live**, on public CC BY media from the Blender Foundation (`python3 benchmarks/bench.py --live`):
+
+**live** run, 2026-12-17. Mac15,13, Apple M3, 8 cores, 16 GiB RAM, macOS 26.5. pawket 0.3.6 (before: pawket 0.3.6), yt-dlp 2026.12.12 (standalone build, Python included), ffmpeg version 9.0.2, aria2 version 1.37.0. Jobs: median of 3 runs after 1 warm-up round(s), tools interleaved; startup: hyperfine, 20 runs after 3 warm-ups (mean ± σ).
+
+| Measurement | pawket before | pawket | yt-dlp | yt-dlp + aria2c | pawket vs yt-dlp |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Program on disk | 9.1 MiB | 9.1 MiB | 129.8 MiB | – | **14.3× smaller** |
+| Start: `--version` | 2.3 ms ± 1.2 ms | 2.0 ms ± 0.1 ms | 204.2 ms ± 1.5 ms | – | **103.4× faster** |
+| Start: `--help` | 2.0 ms ± 0.1 ms | 2.1 ms ± 0.2 ms | 207.4 ms ± 2.5 ms | – | **100.4× faster** |
+| Peak memory: `--version` | 3.1 MiB | 3.1 MiB | 61.2 MiB | – | **19.9× less** |
+| Look up a YouTube video | 733.4 ms | 759.2 ms | 2.86 s | – | **3.8× faster** |
+| Look up a 1080p MP4 file | 319.9 ms | 222.1 ms | 743.0 ms | – | **3.3× faster** |
+| YouTube to MP3 128 kbps (2:30) | 5.32 s | 4.45 s | 4.54 s | 14.53 s | tie (1.02×) |
+| YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | – | 2.98 s | 4.39 s | 14.56 s | **1.48× faster** |
+| YouTube to 1080p MP4 (2:30, ~38 MiB) | 4.96 s | 4.31 s | 4.19 s | 15.84 s | tie (0.97×) |
+| 1080p MP4 file (0:52, 14 MiB) | 818.3 ms | 821.2 ms | 1.35 s | 1.59 s | **1.64× faster** |
+
+Peak memory is the largest single process in each job (for Pawket, often the yt-dlp or FFmpeg it runs); CPU covers the whole process tree:
+
+| Job | pawket memory | yt-dlp memory | pawket CPU | yt-dlp CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Look up a YouTube video | 18.0 MiB | 383.2 MiB | under 10 ms | 1.60 s |
+| Look up a 1080p MP4 file | 12.3 MiB | 81.0 MiB | under 10 ms | 510.0 ms |
+| YouTube to MP3 128 kbps (2:30) | 381.2 MiB | 360.6 MiB | 3.48 s | 3.41 s |
+| YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 41.4 MiB | 380.2 MiB | 1.55 s | 3.48 s |
+| YouTube to 1080p MP4 (2:30, ~38 MiB) | 376.1 MiB | 382.5 MiB | 1.82 s | 1.74 s |
+| 1080p MP4 file (0:52, 14 MiB) | 14.9 MiB | 93.7 MiB | 30.0 ms | 530.0 ms |
+
+Where Pawket hands the whole job to yt-dlp (HLS streams, and YouTube at a chosen quality), it matches yt-dlp, because yt-dlp does the work in both columns. Pawket is faster where it does the work itself: its start-up, direct files, look-ups, and its quick MP3. The raw results are in [`benchmarks/2026-12-17-cli-suite`](benchmarks/2026-12-17-cli-suite/).
+
+## App vs yt-dlp: v0.3.6 result (December 17, 2026)
 
 On an Apple silicon Mac mini (M4, macOS 26.5.1), Pawket 0.3.6 turned a YouTube link into a finished 128 kbps MP3 in a median of **3.35 seconds**. A fresh yt-dlp command took **8.36 seconds** on the same links. Both medians cover all 33 measured runs: 11 videos and Shorts, three rounds each, after one warmup round.
 

@@ -19,18 +19,23 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check installer shell syntax
-        run: sh -n install.sh
+        run: |
+          sh -n install.sh
+          shellcheck install.sh
       - name: Installer regressions (offline)
         run: |
           command -v unzip
           python3 -m unittest discover -s scripts/install -p 'test_*.py'
       - name: Benchmark accounting (offline)
-        run: python3 -m unittest discover -s scripts/benchmark -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -s scripts/benchmark -p 'test_*.py'
+          python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - name: Compatibility matrix and shared script helpers (offline)
         run: |
           python3 -m unittest discover -s scripts/common -p 'test_*.py'
           python3 -m unittest discover -s scripts/compat -p 'test_*.py'
           python3 -m unittest discover -s scripts/release -p 'test_mac_app.py'
+          python3 -m unittest discover -s scripts/release -p 'test_package_managers.py'
           python3 -m unittest discover -s scripts/resources -p 'test_*.py'
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
@@ -38,6 +43,10 @@ jobs:
         run: cargo +stable test --workspace --locked
       - name: Lint
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Benchmark-only build (loopback fixtures)
+        run: |
+          cargo +stable test -p pawket-core --features bench-fixtures --locked --lib
+          cargo +stable clippy -p pawket --all-targets --features bench-fixtures --locked -- -D warnings
       - name: Security checks against a running server
         run: |
           cargo +stable build --locked -p pawket
@@ -60,6 +69,37 @@ jobs:
         run: cargo +stable test --workspace --locked
       - name: Native lint, including Windows tests
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check the PowerShell installer parses (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | Format-List; exit 1 }
+
+  benchmark:
+    name: Benchmark harness smoke test (offline)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: FFmpeg, GNU time and a pinned yt-dlp
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ffmpeg time
+          curl --fail --location --retry 3 --max-time 120 -o "$RUNNER_TEMP/yt-dlp" \
+            https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp
+          echo "64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf  $RUNNER_TEMP/yt-dlp" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/yt-dlp"
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Every job against the local fixture server, once
+        run: |
+          python3 benchmarks/bench.py --local --smoke --build --no-aria2c \
+            --yt-dlp "$RUNNER_TEMP/yt-dlp" --output "$RUNNER_TEMP/bench"
+          cat "$RUNNER_TEMP/bench/results.md" >> "$GITHUB_STEP_SUMMARY"
 
   browser:
     name: Browser jobs (web and extension)

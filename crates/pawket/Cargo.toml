@@ -1,11 +1,22 @@
 [package]
 name = "pawket"
+description = "Save video and audio from a link as MP4, MP3, WAV or FLAC: a fast local app, CLI and MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["video", "audio", "downloader", "mp3", "yt-dlp"]
+categories = ["command-line-utilities", "multimedia", "multimedia::video", "multimedia::audio"]
+
+[features]
+# Benchmark builds only, never releases: lets `benchmarks/bench.py --local`
+# serve media from 127.0.0.1. See crates/pawket-core/src/fixture.rs.
+bench-fixtures = ["pawket-core/bench-fixtures"]
 
 [dependencies]
-pawket-core = { path = "../pawket-core" }
+pawket-core = { path = "../pawket-core", version = "0.3.6" }
 anyhow = "1"
 axum = { version = "0.8", features = ["form", "json"] }
 clap = { version = "4", features = ["derive", "env"] }

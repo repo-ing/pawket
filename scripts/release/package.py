@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHERS = {
     "linux-x64": "start-pawket.sh",
+    "linux-arm64": "start-pawket.sh",
     "macos-arm64": "Start Pawket.command",
     "macos-x64": "Start Pawket.command",
     "windows-x64": "Start Pawket.cmd",

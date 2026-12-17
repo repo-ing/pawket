@@ -14,6 +14,12 @@ pub fn validate_url(input: &str) -> Result<Url> {
         return Err(PawketError::InvalidUrl);
     }
     let mut url = Url::parse(input.trim()).map_err(|_| PawketError::InvalidUrl)?;
+    // Benchmark builds only; see `fixture`.
+    #[cfg(feature = "bench-fixtures")]
+    if crate::fixture::address_for(&url).is_some() {
+        url.set_fragment(None);
+        return Ok(url);
+    }
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err(PawketError::InvalidUrl);
     }
@@ -88,6 +94,10 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 async fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
+    #[cfg(feature = "bench-fixtures")]
+    if let Some(fixture) = crate::fixture::address_for(url) {
+        return Ok(vec![fixture]);
+    }
     let host = url.host_str().ok_or(PawketError::InvalidUrl)?;
     let addresses: Vec<SocketAddr> = match url.host() {
         Some(Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), 443)],

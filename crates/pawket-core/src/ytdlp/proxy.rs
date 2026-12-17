@@ -62,6 +62,15 @@ async fn handle(mut client: TcpStream) -> io::Result<()> {
         return Ok(());
     };
     let Some(target) = connect_target(&head) else {
+        #[cfg(feature = "bench-fixtures")]
+        if let Some(fixture) = fixture_request(&head) {
+            // Every later request on this connection reaches the same server.
+            let mut upstream = TcpStream::connect(fixture).await?;
+            upstream.write_all(&head).await?;
+            upstream.write_all(&early).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+            return Ok(());
+        }
         return client.write_all(FORBIDDEN).await;
     };
     let Ok(mut upstream) = connect_public(&target).await else {
@@ -110,6 +119,19 @@ fn connect_target(head: &[u8]) -> Option<Url> {
         return None;
     }
     network::validate_url(&format!("https://{host}/")).ok()
+}
+
+/// Benchmark builds only: a plain-HTTP proxy request (`GET http://… HTTP/1.1`)
+/// for the fixture server, and that server's address. See `crate::fixture`.
+#[cfg(feature = "bench-fixtures")]
+fn fixture_request(head: &[u8]) -> Option<SocketAddr> {
+    let line = std::str::from_utf8(head).ok()?.lines().next()?;
+    let mut parts = line.split(' ');
+    let (_method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        return None;
+    }
+    crate::fixture::address_for(&Url::parse(target).ok()?)
 }
 
 async fn connect_public(target: &Url) -> Result<TcpStream> {
