@@ -45,6 +45,15 @@ class CommandTests(unittest.TestCase):
         kept = run.Tools("/p", "/y", "/f", "/state").command("pawket", "look-up", "direct-mp3", folder)
         self.assertEqual(kept[kept.index("--yt-dlp-dir") + 1], "/state")
 
+    def test_both_tools_save_the_same_youtube_format(self):
+        tools = run.Tools("/p", "/y", "/f")
+        youtube = tools.command("yt-dlp", "save", "youtube", Path("/out"))
+        self.assertEqual(youtube[youtube.index("-f") + 1], "bv*+ba/b")
+        self.assertEqual(youtube[youtube.index("-S") + 1], "res,vcodec:h264,acodec:aac")
+        self.assertEqual(youtube[youtube.index("--merge-output-format") + 1], "mp4")
+        # Links with one file need no choice, so yt-dlp keeps its defaults.
+        self.assertNotIn("-f", tools.command("yt-dlp", "save", "x-video", Path("/out")))
+
     def test_every_tool_goes_first_equally(self):
         self.assertEqual(run.tools_for("direct-mp3"), ["pawket", "yt-dlp", "pawket-alone"])
         self.assertEqual(run.tools_for("youtube"), ["pawket", "yt-dlp"])

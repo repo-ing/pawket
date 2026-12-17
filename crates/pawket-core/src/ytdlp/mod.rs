@@ -397,6 +397,19 @@ impl Tally {
     }
 }
 
+/// Save a YouTube video in its best format with no look-up first.
+pub(crate) const QUICK_VIDEO: &str = "ytdlp-quick-video";
+
+/// Said when a link is a live stream or one that hasn't started.
+pub(crate) const LIVE: &str =
+    "This is a live or upcoming stream. Pawket can save it once it has ended.";
+
+/// A shortcut saved without a look-up. The title comes from yt-dlp's file,
+/// and yt-dlp itself must skip live streams, as there was no look-up to.
+fn skips_look_up(format: &MediaFormat) -> bool {
+    is_quick_audio(format) || format.id == QUICK_VIDEO
+}
+
 /// The quick audio choices, whose engine-level routing picks between the
 /// direct-audio client and yt-dlp's full set of clients.
 pub(crate) fn is_quick_audio(format: &MediaFormat) -> bool {
@@ -468,10 +481,7 @@ pub(crate) async fn download_with_options(
         if let Some(ffmpeg) = ffmpeg {
             command.arg("--ffmpeg-location").arg(ffmpeg);
         }
-        if matches!(
-            format.id.as_str(),
-            "ytdlp-quick-mp3" | "ytdlp-quick-original"
-        ) {
+        if skips_look_up(format) {
             command.args([
                 "--match-filter",
                 "live_status!=?is_live & live_status!=?is_upcoming",
@@ -509,17 +519,20 @@ pub(crate) async fn download_with_options(
             return Err(backend.error_from(&errors));
         }
     }
-    let (file, bytes) = finished_file(if used_worker {
+    let saved = finished_file(if used_worker {
         worker_dir.path()
     } else {
         work.path()
     })
-    .await?;
-    let title = if matches!(
-        format.id.as_str(),
-        "ytdlp-quick-mp3" | "ytdlp-quick-original"
-    ) || select::is_item(&format.id)
-    {
+    .await;
+    let (file, bytes) = match saved {
+        // A clean exit with nothing saved is yt-dlp skipping a live stream.
+        Err(PawketError::SourceUnavailable(_)) if skips_look_up(format) && !used_worker => {
+            return Err(PawketError::SourceUnavailable(LIVE.into()));
+        }
+        saved => saved?,
+    };
+    let title = if skips_look_up(format) || select::is_item(&format.id) {
         file.file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(&info.title)
