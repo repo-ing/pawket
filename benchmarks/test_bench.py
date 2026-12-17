@@ -4,6 +4,8 @@ and the report. No Pawket, yt-dlp or FFmpeg needed.
 Run: python3 -m unittest discover -s benchmarks -p 'test_*.py' -v
 """
 
+import csv
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -184,6 +186,21 @@ class ReportTests(unittest.TestCase):
                                                       "median_wall_s": 0.8}
         text = bench.report(self.results(before=False), baseline)
         self.assertIn("| Save an MP3 | 800.0 ms | 500.0 ms | 1.50 s |", text)
+
+    def test_csv_keeps_every_figure_and_run(self):
+        results = self.results(before=False)
+        results["jobs"]["mp3"]["tools"]["pawket"]["samples"] = [0.4, 0.5, 0.6]
+        results["jobs"]["mp3"]["tools"]["yt-dlp"]["failures"] = ["exit 1"]
+        rows = list(csv.DictReader(io.StringIO(bench.csv_text(results))))
+        self.assertEqual(list(rows[0]), bench.CSV_COLUMNS)
+        by = {(row["measurement"], row["tool"]): row for row in rows}
+        self.assertEqual(by[("program-size", "yt-dlp")]["bytes"], str(130 * MIB))
+        self.assertEqual(by[("startup-version", "yt-dlp")]["mean_s"], "0.2")
+        self.assertEqual(by[("startup-version-memory", "pawket")]["peak_rss_bytes"], str(3 * MIB))
+        mp3 = by[("mp3", "pawket")]
+        self.assertEqual((mp3["median_s"], mp3["samples_s"], mp3["mode"]), ("0.5", "0.4 0.5 0.6", "local"))
+        self.assertEqual(by[("mp3", "yt-dlp")]["failures"], "exit 1")
+        self.assertNotIn(("program-size", "ffmpeg"), by)  # no size was measured for it
 
 
 if __name__ == "__main__":

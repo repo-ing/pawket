@@ -7,7 +7,8 @@
 Measures program size, startup (`--version`, `--help`), looking a link up
 without saving it, saving 128 kbps MP3 and saving 1080p MP4, each with wall
 time, CPU and peak memory. yt-dlp also runs with `--downloader aria2c` when
-aria2c is installed. Writes results.json and results.md to --output.
+aria2c is installed. Writes results.json, results.md and results.csv to
+--output.
 
 `--local` needs no network. It generates its media with FFmpeg's test
 sources and serves it from 127.0.0.1 with Range support. Pawket refuses
@@ -21,8 +22,10 @@ Python 3.10+, standard library only. Live runs need macOS or Linux.
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass, field
 import datetime
+import io
 import json
 import os
 from pathlib import Path
@@ -537,6 +540,52 @@ def report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
 # --- Entry point -------------------------------------------------------------
 
 
+CSV_COLUMNS = ["mode", "measured_at", "measurement", "label", "kind", "url", "tool", "runs", "succeeded",
+               "median_s", "mean_s", "stddev_s", "min_s", "max_s", "cpu_s", "peak_rss_bytes", "bytes",
+               "samples_s", "failures"]
+
+
+def csv_text(results: dict[str, Any]) -> str:
+    """Every figure in a results.json, one row per measurement and tool.
+
+    Program size and startup rows come first, then each job: its median
+    wall time, CPU and peak memory, the median size of what it printed or
+    saved (`bytes`), and every measured run's wall time in `samples_s`.
+    Times are seconds, sizes bytes; an empty cell was not measured.
+    """
+    out = io.StringIO()
+    writer = csv.DictWriter(out, CSV_COLUMNS, lineterminator="\n")
+    writer.writeheader()
+    base = {"mode": results.get("mode", ""), "measured_at": results.get("measured_at", "")}
+    tools = results.get("tools", {})
+    for tool, details in tools.items():
+        if "bytes" in details:
+            writer.writerow({**base, "measurement": "program-size", "label": "Program on disk",
+                             "kind": "footprint", "tool": tool, "bytes": details["bytes"]})
+    startup_rows = results.get("startup", {})
+    for command, label in (("version", "Start: --version"), ("help", "Start: --help")):
+        for tool, row in startup_rows.get(command, {}).items():
+            writer.writerow({**base, "measurement": f"startup-{command}", "label": label, "kind": "startup",
+                             "tool": tool, "median_s": row.get("median"), "mean_s": row.get("mean"),
+                             "stddev_s": row.get("stddev"), "min_s": row.get("min"), "max_s": row.get("max")})
+    for tool, peak in startup_rows.get("peak_rss_bytes", {}).items():
+        writer.writerow({**base, "measurement": "startup-version-memory", "label": "Peak memory: --version",
+                         "kind": "startup", "tool": tool, "peak_rss_bytes": peak})
+    for name, job in results.get("jobs", {}).items():
+        for tool, summary in job.get("tools", {}).items():
+            writer.writerow({
+                **base, "measurement": name, "label": job.get("label", ""), "kind": job.get("kind", ""),
+                "url": job.get("url", ""), "tool": tool, "runs": summary.get("runs"),
+                "succeeded": summary.get("succeeded"), "median_s": summary.get("median_wall_s"),
+                "min_s": summary.get("min_wall_s"), "max_s": summary.get("max_wall_s"),
+                "cpu_s": summary.get("median_cpu_s"), "peak_rss_bytes": summary.get("median_peak_rss_bytes"),
+                "bytes": summary.get("median_output_bytes"),
+                "samples_s": " ".join(str(sample) for sample in summary.get("samples", [])),
+                "failures": " | ".join(str(failure) for failure in summary.get("failures", [])),
+            })
+    return out.getvalue()
+
+
 def build(features: bool) -> str:
     argv = ["cargo", "build", "--release", "--locked", "-p", "pawket"]
     target = ROOT / "target"
@@ -559,6 +608,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--local", action="store_true", help="Offline: generated media served from 127.0.0.1.")
     mode.add_argument("--live", action="store_true", help="Public Creative Commons links.")
     mode.add_argument("--report", type=Path, metavar="RESULTS", help="Print the table for a results.json.")
+    mode.add_argument("--csv", type=Path, metavar="RESULTS", help="Print a results.json as CSV.")
     parser.add_argument("--baseline", type=Path, metavar="RESULTS",
                         help="An earlier results.json to show as a 'pawket before' column.")
     parser.add_argument("--build", action="store_true", help="Build the release (and fixtures) binaries first.")
@@ -582,8 +632,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fixtures", type=Path, default=HERE / ".fixtures", help="Where --local media is kept.")
     parser.add_argument("--output", type=Path, help="Default: benchmarks/out/<mode>-<time>.")
     args = parser.parse_args(argv)
-    if not (args.local or args.live or args.report):
-        parser.error("choose --local, --live or --report")
+    if not (args.local or args.live or args.report or args.csv):
+        parser.error("choose --local, --live, --report or --csv")
     if args.smoke:
         args.runs, args.warmup, args.startup_runs, args.startup_warmup = 1, 0, 3, 1
     if args.runs < 1 or args.warmup < 0 or args.startup_runs < 2:
@@ -596,6 +646,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         baseline = json.loads(args.baseline.read_text()) if args.baseline else None
         print(report(json.loads(args.report.read_text()), baseline), end="")
+        return 0
+    if args.csv:
+        print(csv_text(json.loads(args.csv.read_text())), end="")
         return 0
     if os.name == "nt":
         raise SystemExit("bench.py measures with /usr/bin/time; run it on macOS or Linux.")
@@ -658,7 +711,8 @@ def main(argv: list[str] | None = None) -> int:
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     text = report(results)
     (output / "results.md").write_text(text)
-    print(f"\n{text}\nWrote {output / 'results.json'} and results.md")
+    (output / "results.csv").write_text(csv_text(results))
+    print(f"\n{text}\nWrote {output / 'results.json'}, results.md and results.csv")
     failed = [f"{name}/{tool}" for name, job in results["jobs"].items()
               for tool, summary in job["tools"].items() if summary["succeeded"] < summary["runs"]]
     if failed:
