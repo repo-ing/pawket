@@ -1,5 +1,6 @@
 """Build the standalone Apple silicon app from the public v0.3.0 engine ZIP."""
 import hashlib
+import os
 import plistlib
 import shutil
 import subprocess
@@ -10,12 +11,21 @@ from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import mac_sign
 from media_tools import stage_tools
 
 def run(*args):
     subprocess.run(args, check=True)
 
+def zip_app(app, output):
+    # Leave out extended attributes: ditto stores them as ._ files, which
+    # Archive Utility unpacks into the app and so breaks its signature. The
+    # app keeps its signatures in its files, not in attributes.
+    run("ditto", "-c", "-k", "--keepParent", "--norsrc", "--noextattr", app, output)
+
 def main(engine_zip, output, expected, version):
+    # Fail on a missing or partial signing setup before any downloads.
+    signing = mac_sign.from_env(os.environ)
     with engine_zip.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise SystemExit("Engine ZIP checksum mismatch")
@@ -54,9 +64,15 @@ def main(engine_zip, output, expected, version):
             CFBundleIdentifier="app.repoing.pawket.launcher", CFBundlePackageType="APPL",
             CFBundleIconFile="Pawket", CFBundleShortVersionString=version, CFBundleVersion="1",
             LSMinimumSystemVersion="14.0", NSHighResolutionCapable=True)))
-        run("codesign", "--force", "--sign", "-", app)
-        run("codesign", "--verify", "--deep", "--strict", app)
-        run("ditto", "-c", "-k", "--keepParent", app, output)
+        mac_sign.sign_app(app, signing)
+        zip_app(app, output)
+        if signing:
+            # Apple checks the submitted ZIP; the stapled ticket lets the app
+            # open without a network check, so ship a ZIP of the stapled app.
+            mac_sign.notarize(output, signing)
+            mac_sign.staple(app)
+            output.unlink()
+            zip_app(app, output)
 
 if __name__ == "__main__":
     import argparse

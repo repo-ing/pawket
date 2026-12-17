@@ -6,7 +6,7 @@
 
 Paste a YouTube link and click **Save MP3**. You can save the video as MP4 too.
 
-**2.83 seconds from link to finished MP3** was Pawket’s median across 11 YouTube videos and Shorts on a Mac mini. The yt-dlp CLI took 8.65 seconds on the same links in a separate run. [See every timing and the test setup](docs/BENCHMARK.md).
+**3.35 seconds from link to finished MP3** was Pawket 0.3.6’s median across 11 YouTube videos and Shorts, three runs each, on a Mac mini. Starting yt-dlp fresh for each link took 8.36 seconds. The test compares Pawket already open with yt-dlp starting from scratch every time. [See every timing and the test setup](docs/BENCHMARK.md).
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [Intel Mac and Linux](https://github.com/repo-ing/pawket/releases/latest)
 
@@ -21,6 +21,28 @@ Paste a YouTube link and click **Save MP3**. You can save the video as MP4 too.
 | **Intel Mac or Linux** | [Other downloads](https://github.com/repo-ing/pawket/releases/latest) | Extract the ZIP and follow **START.md** inside. |
 
 The Windows installer and Apple silicon Mac app include the media tools. Pawket opens in your web browser. On Windows, leave the Pawket window running while you download.
+
+The first time you open Pawket, your computer will probably warn you about it. [Here's how to open it anyway](#if-your-computer-warns-you).
+
+### If your computer warns you
+
+Pawket isn't signed by a registered developer yet, so macOS and Windows can't tell who made it, and they ask you before opening it. You only need to do this once for each download, including updates. Pawket is open source, and every release lists its files' checksums in `SHA256SUMS`.
+
+**Mac.** macOS says **"Pawket.app" Not Opened** and offers only **Move to Trash** or **Done**.
+
+1. Click **Done**.
+2. Open **System Settings**, choose **Privacy & Security**, and scroll down to **Security**.
+3. Next to **"Pawket.app" was blocked to protect your Mac**, click **Open Anyway**. This button stays for about an hour after you tried to open Pawket.
+4. Click **Open Anyway** again, then enter your Mac password or use Touch ID.
+
+On an Intel Mac, the same thing happens with **Start Pawket.command**, and then once more with **pawket** the first time it starts. Follow the same steps for each one. The [command-line install](#command-line-install-on-macos-or-linux) avoids these warnings.
+
+**Windows.**
+
+1. If your browser says **Pawket-Setup.exe isn't commonly downloaded**, choose **Keep**. In Edge, choose **⋯** → **Keep** → **Show more** → **Keep anyway**.
+2. When **Windows protected your PC** appears, click **More info**, then **Run anyway**.
+
+If Windows 11 says **Smart App Control** blocked Pawket, there is no option to run it anyway. Pawket won't run on that PC until it is signed.
 
 ### Command-line install on macOS or Linux
 

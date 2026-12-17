@@ -1,0 +1,941 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-12-17T14:14:16.190972+00:00",
+  "host": {
+    "platform": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_count": 10
+  },
+  "executables": {
+    "pawket": {
+      "path": "target/release/pawket (built from v0.3.6, f24eed6)",
+      "version": "pawket 0.3.6",
+      "sha256": "8ca9d6230814891f9d51e903222c2abefb54671f9ee8398f330332b52f5febb4"
+    },
+    "yt_dlp": {
+      "path": "yt-dlp_macos 2026.12.12 folder build (yt-dlp_macos.zip)",
+      "version": "2026.12.12",
+      "sha256": "ee3024c4b2203dd13b523b539dc63f44ac9595c6365ca8996bc40b4fadcf7d22"
+    },
+    "ffmpeg": {
+      "path": "ffmpeg from ffmpeg-for-homebridge v2.2.2 (the build Pawket ships)",
+      "version": "ffmpeg version 8.0-homebridge-darwin-arm64 Copyright (c) 2000-2025 the FFmpeg developers",
+      "sha256": "07734c04cb2e30c64deb3a3816f2c5430cee7ec23c1838ce7eb0bae8995b2dcb"
+    },
+    "ffprobe": {
+      "path": "ffprobe 9.0.2 (Homebrew)",
+      "version": "ffprobe version 9.0.2 Copyright (c) 2007-2026 the FFmpeg developers",
+      "sha256": "258fa480850eec6cf7b6831b2d3edd164cdd2f9ddb7a14965dc9fdaf9d175ff7"
+    }
+  },
+  "presets": {
+    "pawket": "POST /v1/jobs, format_id=quick-mp3; persistent app/yt-dlp worker; public YouTube audio fast path with fallbacks; 128 kbps MP3; fast path LAME effort 7, parallel chunks with reservoir disabled",
+    "yt_dlp": "Fresh CLI; --ignore-config --no-playlist -f bestaudio/best -x --audio-format mp3 --audio-quality 128K; default extractor/encoder settings",
+    "equivalent_source_or_audio_quality": false
+  },
+  "options": {
+    "pawket": "target/release/pawket (built from v0.3.6, f24eed6)",
+    "yt_dlp": "yt-dlp_macos 2026.12.12 folder build (yt-dlp_macos.zip)",
+    "ffmpeg": "ffmpeg from ffmpeg-for-homebridge v2.2.2 (the build Pawket ships)",
+    "ffprobe": "ffprobe 9.0.2 (Homebrew)",
+    "cases": "scripts/benchmark/youtube.csv",
+    "output": "(local folder)",
+    "repeats": 3,
+    "warmup_rounds": 1,
+    "seed": 20261128,
+    "timeout": 180.0,
+    "startup_timeout": 30.0,
+    "poll_interval": 0.05,
+    "full_decode": true,
+    "dry_run": false
+  },
+  "schedule": [
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 1
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 2
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 3
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 4
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 5
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 6
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 7
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 8
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 9
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 10
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 11
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 12
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 13
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 14
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 15
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 16
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 17
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 18
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 19
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 20
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 21
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "warmup",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 22
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 23
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 24
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 25
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 26
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 27
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 28
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 29
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 30
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 31
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 32
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 33
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 34
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 35
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 36
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 37
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 38
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 39
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 40
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 41
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 42
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 43
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 1,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 44
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 45
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 46
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 47
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 48
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 49
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 50
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 51
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 52
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 53
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 54
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 55
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 56
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 57
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 58
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 59
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 60
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 61
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 62
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 63
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 64
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 65
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 2,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 66
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 67
+    },
+    {
+      "case_id": "M7lc1UVf-VE",
+      "url": "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+      "expected_duration_seconds": 1344.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 68
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 69
+    },
+    {
+      "case_id": "TlIB_iKhEkk",
+      "url": "https://www.youtube.com/shorts/TlIB_iKhEkk",
+      "expected_duration_seconds": 13.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 70
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 71
+    },
+    {
+      "case_id": "xJy1bCLx_Kc",
+      "url": "https://www.youtube.com/watch?v=xJy1bCLx_Kc",
+      "expected_duration_seconds": 107.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 72
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 73
+    },
+    {
+      "case_id": "9bZkp7q19f0",
+      "url": "https://www.youtube.com/watch?v=9bZkp7q19f0",
+      "expected_duration_seconds": 252.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 74
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 75
+    },
+    {
+      "case_id": "xXpsMebk-Mk",
+      "url": "https://www.youtube.com/watch?v=xXpsMebk-Mk",
+      "expected_duration_seconds": 329.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 76
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 77
+    },
+    {
+      "case_id": "jNQXAC9IVRw",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expected_duration_seconds": 19.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 78
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 79
+    },
+    {
+      "case_id": "aqz-KE-bpKQ",
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "expected_duration_seconds": 635.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 80
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 81
+    },
+    {
+      "case_id": "dQw4w9WgXcQ",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "expected_duration_seconds": 213.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 82
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 1,
+      "run_id": 83
+    },
+    {
+      "case_id": "18NGQq7p3LY",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "expected_duration_seconds": 3.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 2,
+      "run_id": 84
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 85
+    },
+    {
+      "case_id": "LXb3EKWsInQ",
+      "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+      "expected_duration_seconds": 314.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 86
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "pawket",
+      "order_in_pair": 1,
+      "run_id": 87
+    },
+    {
+      "case_id": "BGQWPY4IigY",
+      "url": "https://www.youtube.com/shorts/BGQWPY4IigY",
+      "expected_duration_seconds": 14.0,
+      "phase": "measured",
+      "repeat": 3,
+      "tool": "yt_dlp",
+      "order_in_pair": 2,
+      "run_id": 88
+    }
+  ],
+  "completion": "completed",
+  "timing": "Pawket: submit to observed done; attachment copy and validation excluded. yt-dlp: fresh process launch to exit; validation excluded. Polling adds up to one interval plus HTTP overhead. API readiness is not extractor readiness. Warmup attempts are recorded separately; cache state outside Pawket is not controlled.",
+  "api_ready_seconds": 0.38723466731607914,
+  "finished_at": "2026-12-17T14:23:21.606359+00:00",
+  "extra_environment": {
+    "deno": "2.9.8 (the build Pawket ships), first on PATH for both tools"
+  }
+}

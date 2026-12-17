@@ -1,8 +1,34 @@
 # Link to finished MP3: results and reproduction
 
-## Historical v0.3.5 result
+## v0.3.6 result (December 17, 2026)
 
-On an Apple silicon Mac mini, Pawket v0.3.5 saved all 11 YouTube videos and Shorts in a median of **2.83 seconds**. The yt-dlp CLI took **8.65 seconds**. Both produced 128 kbps MP3s on all 11 links. These are the original reported timings, preserved below; they have **not** been rerun with the new runner.
+On an Apple silicon Mac mini (M4, macOS 26.5.1), Pawket 0.3.6 turned a YouTube link into a finished 128 kbps MP3 in a median of **3.35 seconds**. A fresh yt-dlp command took **8.36 seconds** on the same links. Both medians cover all 33 measured runs: 11 videos and Shorts, three rounds each, after one warmup round.
+
+**This compares an open Pawket app with a fresh start of yt-dlp.** Pawket's clock starts when the link is submitted to an app that is already running. yt-dlp's clock starts when its command is launched, so it includes yt-dlp starting up every time. Opening Pawket took 0.39 seconds until it answered requests. That time is not in its numbers.
+
+Both tools saved all 33 links in every round, and every MP3 decoded fully. Pawket was faster on all 11 links. The median per-link speedup was **1.61×**, and the ratio of the two medians was 2.49×. On the four links that took 7 to 9 seconds with Pawket, the gap was 1 to 3 seconds.
+
+| Public YouTube link | Audio length | Pawket (median of 3) | yt-dlp (median of 3) |
+| --- | ---: | ---: | ---: |
+| [xXpsMebk-Mk](https://www.youtube.com/watch?v=xXpsMebk-Mk) | 5:29 | 7.60 s | 10.15 s |
+| [jNQXAC9IVRw](https://www.youtube.com/watch?v=jNQXAC9IVRw) | 0:19 | 1.66 s | 2.67 s |
+| [aqz-KE-bpKQ](https://www.youtube.com/watch?v=aqz-KE-bpKQ) | 10:35 | 3.35 s | 8.36 s |
+| [M7lc1UVf-VE](https://www.youtube.com/watch?v=M7lc1UVf-VE) | 22:24 | 4.23 s | 12.12 s |
+| [xJy1bCLx_Kc](https://www.youtube.com/watch?v=xJy1bCLx_Kc) | 1:47 | 2.07 s | 3.52 s |
+| [dQw4w9WgXcQ](https://www.youtube.com/watch?v=dQw4w9WgXcQ) | 3:33 | 7.39 s | 9.68 s |
+| [LXb3EKWsInQ](https://www.youtube.com/watch?v=LXb3EKWsInQ) | 5:14 | 7.78 s | 10.36 s |
+| [9bZkp7q19f0](https://www.youtube.com/watch?v=9bZkp7q19f0) | 4:12 | 8.48 s | 9.64 s |
+| [18NGQq7p3LY](https://www.youtube.com/shorts/18NGQq7p3LY) | 0:03 | 1.59 s | 2.70 s |
+| [BGQWPY4IigY](https://www.youtube.com/shorts/BGQWPY4IigY) | 0:14 | 1.55 s | 2.57 s |
+| [TlIB_iKhEkk](https://www.youtube.com/shorts/TlIB_iKhEkk) | 0:13 | 1.62 s | 2.77 s |
+
+Both tools used the same programs: yt-dlp 2026.12.12 (the `yt-dlp_macos.zip` folder build that Pawket 0.3.6 updates itself to on a Mac), the FFmpeg build Pawket ships, and Deno 2.9.8 first on the `PATH`. The run used the command under [Run a reproducible comparison](#run-a-reproducible-comparison) with `--repeats 3 --warmup-rounds 1 --seed 20261128 --full-decode`. The raw results, apart from the MP3s, are in [`benchmarks/2026-12-17-v0.3.6`](benchmarks/2026-12-17-v0.3.6/).
+
+## Earlier v0.3.5 result
+
+This section records the claim that the README made for v0.3.5. It has been replaced by the v0.3.6 result above.
+
+On an Apple silicon Mac mini, Pawket v0.3.5 saved all 11 YouTube videos and Shorts in a median of **2.83 seconds**. The yt-dlp CLI took **8.65 seconds**. Both produced 128 kbps MP3s on all 11 links. These are the original reported timings; they were **not** measured with the runner below.
 
 This compares Pawket's optimized audio workflow in an open app with a fresh yt-dlp CLI process. Pawket itself uses yt-dlp for extraction and FFmpeg for encoding. Its fast path uses different extractor and encoder settings, so the table does not establish equal source tracks, equal perceptual quality, or a universal speed advantage.
 
