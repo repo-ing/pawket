@@ -41,6 +41,28 @@ class InfoPlistTests(unittest.TestCase):
         self.assertEqual(self.info["CFBundleShortVersionString"], "9.9.9")
 
 
+class ShareExtensionTests(unittest.TestCase):
+    def test_is_a_share_extension_for_links_and_text(self):
+        info = plistlib.loads(plistlib.dumps(load_build().share_info_plist("9.9.9")))
+        self.assertEqual(info["CFBundlePackageType"], "XPC!")
+        # An extension's ID must start with its app's.
+        self.assertTrue(info["CFBundleIdentifier"].startswith("app.repoing.pawket.launcher."))
+        extension = info["NSExtension"]
+        self.assertEqual(extension["NSExtensionPointIdentifier"], "com.apple.share-services")
+        self.assertIn("@objc(ShareViewController)", (APP / "Share.swift").read_text())
+        self.assertEqual(extension["NSExtensionPrincipalClass"], "ShareViewController")
+        rule = extension["NSExtensionAttributes"]["NSExtensionActivationRule"]
+        self.assertEqual(rule["NSExtensionActivationSupportsWebURLWithMaxCount"], 1)
+        self.assertTrue(rule["NSExtensionActivationSupportsText"])
+        self.assertEqual(info["CFBundleShortVersionString"], "9.9.9")
+
+    @unittest.skipUnless(sys.platform == "darwin", "the extension needs macOS's AppKit")
+    def test_compiles_as_an_app_extension(self):
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(["swiftc", "-typecheck", "-application-extension", APP / "Share.swift"],
+                           check=True, capture_output=True, cwd=work)
+
+
 @unittest.skipUnless(shutil.which("swiftc"), "needs the Swift compiler")
 class SwiftLinkTests(unittest.TestCase):
     def test_link_rules(self):

@@ -41,6 +41,31 @@ def info_plist(version):
         )],
     )
 
+def share_info_plist(version):
+    """The share extension's Info.plist: Pawket in the share menu for a link,
+    or text with a link in it."""
+    return dict(
+        CFBundleName="Pawket", CFBundleDisplayName="Save with Pawket", CFBundleExecutable="PawketShare",
+        CFBundleIdentifier="app.repoing.pawket.launcher.share", CFBundlePackageType="XPC!",
+        CFBundleShortVersionString=version, CFBundleVersion="1", LSMinimumSystemVersion="14.0",
+        NSExtension=dict(
+            NSExtensionPointIdentifier="com.apple.share-services",
+            NSExtensionPrincipalClass="ShareViewController",
+            NSExtensionAttributes=dict(NSExtensionActivationRule=dict(
+                NSExtensionActivationSupportsWebURLWithMaxCount=1,
+                NSExtensionActivationSupportsText=True,
+            )),
+        ),
+    )
+
+def build_share_extension(contents, version):
+    extension = contents / "PlugIns" / mac_sign.SHARE_EXTENSION / "Contents"
+    (extension / "MacOS").mkdir(parents=True)
+    run("swiftc", "-O", "-target", "arm64-apple-macos14.0", "-application-extension",
+        "-module-name", "PawketShare", "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+        HERE / "Share.swift", "-o", extension / "MacOS/PawketShare")
+    (extension / "Info.plist").write_bytes(plistlib.dumps(share_info_plist(version)))
+
 def main(engine_zip, output, expected, version):
     # Fail on a missing or partial signing setup before any downloads.
     signing = mac_sign.from_env(os.environ)
@@ -69,6 +94,7 @@ def main(engine_zip, output, expected, version):
         shutil.copy2(HERE.parent / "media-tools.json", resources / "upstream.json")
         run("swiftc", "-O", "-target", "arm64-apple-macos14.0", HERE / "main.swift", HERE / "Links.swift",
             "-o", macos / "Pawket")
+        build_share_extension(contents, version)
         icons = work / "Pawket.iconset"
         icons.mkdir()
         for size in (16, 32, 128, 256, 512):
