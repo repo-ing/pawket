@@ -180,11 +180,13 @@ async function main() {
 
     // Notifications: the switch asks once; a save finishing while the page is
     // out of sight is announced; one finishing in view is not.
-    await page.click('#notify-button');
-    await page.waitForFunction(() => document.querySelector('#notify-button').getAttribute('aria-pressed') === 'true');
+    // The switch sits above the Downloads list, which shows once there are
+    // downloads.
     jobs = [job('n1', 'running'), job('n2', 'running')];
     await page.reload();
     await page.waitForSelector('[data-job-id="n1"]');
+    await page.click('#notify-button');
+    await page.waitForFunction(() => document.querySelector('#notify-button').getAttribute('aria-pressed') === 'true');
     await page.evaluate(() => { window.__hidden = true; });
     jobs = [job('n1', 'done', { filename: 'horse.mp3' }), job('n2', 'running')];
     await page.waitForFunction(() => window.__shown.length === 1, undefined, { timeout: 10_000 });

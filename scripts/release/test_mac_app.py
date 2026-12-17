@@ -52,6 +52,7 @@ class SwiftLinkTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("All link checks passed", result.stdout)
 
+    @unittest.skipUnless(sys.platform == "darwin", "the launcher needs macOS's AppKit")
     def test_the_launcher_compiles_with_its_link_rules(self):
         with tempfile.TemporaryDirectory() as work:
             subprocess.run(["swiftc", "-typecheck", APP / "main.swift", APP / "Links.swift"],
