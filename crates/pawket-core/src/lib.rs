@@ -5,6 +5,7 @@
 
 mod choice;
 mod convert;
+mod facts;
 mod network;
 mod parse;
 mod providers;
@@ -17,6 +18,7 @@ mod youtube;
 mod ytdlp;
 
 pub use choice::{AudioFormat, Choice};
+pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
 pub use ytdlp::CookieSource;
 
@@ -479,6 +481,22 @@ impl Engine {
         }
         let data = network::read_limited(response, MAX_HTML_BYTES).await?;
         parse::parse_html(&final_url, &String::from_utf8_lossy(&data))
+    }
+
+    /// Whether saved files can be measured: there is an ffprobe beside the
+    /// configured FFmpeg.
+    pub fn can_measure_files(&self) -> bool {
+        self.ffmpeg
+            .as_deref()
+            .and_then(facts::ffprobe_beside)
+            .is_some()
+    }
+
+    /// Measure a saved file's length, picture and tracks. None without an
+    /// ffprobe, or when it can't read the file.
+    pub async fn measure_file(&self, path: &Path) -> Option<FileFacts> {
+        let ffprobe = facts::ffprobe_beside(self.ffmpeg.as_deref()?)?;
+        facts::measure(&ffprobe, path).await
     }
 
     /// Download an inspected format, converting only when explicitly selected.

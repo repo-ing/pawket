@@ -51,6 +51,9 @@ jobs:
         run: >
           python3 scripts/compat/run.py --yt-dlp yt-dlp --output "$RUNNER_TEMP/compat"
           --network "GitHub runner (data centre)"
+      - name: Check the agent tools
+        if: always()
+        run: python3 scripts/mcp/run.py --pawket target/release/pawket
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@v4

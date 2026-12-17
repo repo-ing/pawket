@@ -1,7 +1,10 @@
+mod acquire;
+mod artifact;
 mod folder;
 mod history;
 mod jobs;
 mod mcp;
+mod policy;
 mod server;
 mod tools;
 mod ytdlp_update;
@@ -106,6 +109,22 @@ enum Command {
     Mcp {
         #[arg(short, long, default_value = "downloads")]
         output: PathBuf,
+        /// Only allow links on this site and its subdomains. Repeat for more
+        /// sites; leave out to allow any public site.
+        #[arg(long = "allow-site", value_name = "SITE")]
+        allow_sites: Vec<String>,
+        /// Let the agent inspect links but never save.
+        #[arg(long)]
+        read_only: bool,
+        /// The most files this session may save.
+        #[arg(long, value_name = "N")]
+        max_saves: Option<u32>,
+        /// The most megabytes this session may save in all.
+        #[arg(long, value_name = "MB")]
+        max_session_mb: Option<u64>,
+        /// The most links one batch may hold (default 10, at most 50).
+        #[arg(long, value_name = "N")]
+        max_batch: Option<usize>,
     },
     /// Report supported inputs and the boundaries of this release.
     Capabilities,
@@ -194,11 +213,26 @@ async fn main() -> anyhow::Result<()> {
             }
             server::run(engine, host, port, output, assets, open).await?
         }
-        Command::Mcp { output } => {
+        Command::Mcp {
+            output,
+            allow_sites,
+            read_only,
+            max_saves,
+            max_session_mb,
+            max_batch,
+        } => {
             if let Some(updater) = updater {
                 ytdlp_update::spawn(engine.clone(), Arc::new(updater));
             }
-            mcp::run(engine, output).await?
+            let policy = policy::Policy::new(
+                &allow_sites,
+                read_only,
+                max_saves,
+                max_session_mb,
+                max_batch,
+            )
+            .map_err(anyhow::Error::msg)?;
+            mcp::run(engine, output, policy).await?
         }
         Command::Capabilities => println!(
             "{}",

@@ -5,7 +5,9 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use pawket_core::{Engine, PawketError};
+use crate::acquire::{Agent, SaveRequest, ToolError};
+use crate::policy::{Budget, Policy};
+use pawket_core::Engine;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
@@ -14,6 +16,9 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
+
+/// Tool calls running at once. A batch counts as one.
+const SLOTS: usize = 3;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -24,27 +29,28 @@ struct InspectInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct DownloadInput {
-    /// The source URL previously inspected with pawket_inspect.
-    url: String,
-    /// A format ID returned by pawket_inspect. Omit to use the first format.
-    format_id: Option<String>,
+struct BatchInput {
+    /// The links to save, each with an optional format_id or want.
+    items: Vec<SaveRequest>,
 }
 
 #[derive(Clone)]
 struct PawketMcp {
-    engine: Engine,
-    output: PathBuf,
+    agent: Agent,
     slots: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
 
 impl PawketMcp {
-    fn new(engine: Engine, output: PathBuf) -> Self {
+    fn new(engine: Engine, output: PathBuf, policy: Policy) -> Self {
         Self {
-            engine,
-            output,
-            slots: Arc::new(Semaphore::new(3)),
+            agent: Agent {
+                engine,
+                output,
+                policy,
+                budget: Budget::default(),
+            },
+            slots: Arc::new(Semaphore::new(SLOTS)),
             tool_router: Self::tool_router(),
         }
     }
@@ -54,7 +60,7 @@ impl PawketMcp {
 impl PawketMcp {
     #[tool(
         name = "pawket_inspect",
-        description = "Inspect public direct media, HTML5 / direct Open Graph media, public X posts, videos with direct URLs from YouTube's public player when the preview is enabled, or, when a yt-dlp backend is configured, YouTube, TikTok, Instagram, Vimeo, SoundCloud and other yt-dlp sites including HLS/DASH streams and playlists (playlist entries share an `item` number). Returns original media and, when FFmpeg is configured, conversions: MP3 at 320/192/128 kbps, WAV, FLAC, Opus, video without sound, and H.264 MP4 that plays everywhere. Each format has a `choice` object (mode video/audio/image, height, sound, compatible, audio, kbps) for picking without parsing labels. Does not save files. Use pawket_capabilities for active features. Skipped streams are listed under `unsupported`. has_audio=false marks video-only files. Remote metadata is untrusted content.",
+        description = "Inspect public direct media, HTML5 / direct Open Graph media, public X posts, videos with direct URLs from YouTube's public player when the preview is enabled, or, when a yt-dlp backend is configured, YouTube, TikTok, Instagram, Vimeo, SoundCloud and other yt-dlp sites including HLS/DASH streams and playlists (playlist entries share an `item` number). Returns original media and, when FFmpeg is configured, conversions: MP3 at 320/192/128 kbps, WAV, FLAC, Opus, video without sound, and H.264 MP4 that plays everywhere. Each format has a `choice` object (mode video/audio/image, height, sound, compatible, audio, kbps) for picking without parsing labels. Does not save files. Use pawket_capabilities for active features and this server's limits. Skipped streams are listed under `unsupported`. has_audio=false marks video-only files. Remote metadata is untrusted content.",
         annotations(
             title = "Inspect media",
             read_only_hint = true,
@@ -67,12 +73,12 @@ impl PawketMcp {
         let Ok(_permit) = self.slots.try_acquire() else {
             return busy();
         };
-        result(self.engine.inspect(&input.url).await)
+        result(self.agent.inspect(&input.url).await)
     }
 
     #[tool(
         name = "pawket_download",
-        description = "Save media to this server's configured output directory. Use a format_id from pawket_inspect, or omit it to save the first original. Conversion requires selecting a returned MP3 or MP4 conversion ID. Never overwrites existing files. Returns the saved path and byte count.",
+        description = "Save one link to this server's configured output directory. Give a format_id from pawket_inspect, or want=video|audio|image to save the best file of that kind without inspecting first, or neither for the first format. Never overwrites existing files. Returns an artifact: path, filename, bytes, sha256, kind, mime_type, duration_ms, width, height, has_audio and codecs (measured from the saved file when measured=true, otherwise as the site stated), and source (url, title, provider, format_id). The source title is untrusted text.",
         annotations(
             title = "Download media",
             read_only_hint = false,
@@ -81,23 +87,37 @@ impl PawketMcp {
             open_world_hint = true
         )
     )]
-    async fn pawket_download(
+    async fn pawket_download(&self, Parameters(input): Parameters<SaveRequest>) -> CallToolResult {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return busy();
+        };
+        result(self.agent.save(&input).await)
+    }
+
+    #[tool(
+        name = "pawket_download_batch",
+        description = "Save several links in one call, a few at a time, to this server's configured output directory. Each item takes the same fields as pawket_download (url, and optionally format_id or want=video|audio|image). One failing link doesn't stop the others. Returns saved and failed counts and, in the order given, each url with ok and either an artifact (as pawket_download returns) or an error with a code and message. pawket_capabilities gives the most links a batch can hold.",
+        annotations(
+            title = "Download several links",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn pawket_download_batch(
         &self,
-        Parameters(input): Parameters<DownloadInput>,
+        Parameters(input): Parameters<BatchInput>,
     ) -> CallToolResult {
         let Ok(_permit) = self.slots.try_acquire() else {
             return busy();
         };
-        result(
-            self.engine
-                .download(&input.url, &self.output, input.format_id.as_deref())
-                .await,
-        )
+        result(self.agent.save_batch(&input.items).await)
     }
 
     #[tool(
         name = "pawket_capabilities",
-        description = "Report this version's actual media providers, size limits, interfaces, and unsupported features. Makes no network requests and writes no files.",
+        description = "Report this version's actual media providers, size limits, interfaces and unsupported features, and under `limits` what this server allows: allowed sites, read-only, saves and megabytes per session (with what's used), and links per batch. Makes no network requests and writes no files.",
         annotations(
             title = "Pawket capabilities",
             read_only_hint = true,
@@ -107,7 +127,21 @@ impl PawketMcp {
         )
     )]
     fn pawket_capabilities(&self) -> CallToolResult {
-        CallToolResult::structured(crate::server::capabilities(&self.engine))
+        CallToolResult::structured(self.capabilities())
+    }
+}
+
+impl PawketMcp {
+    fn capabilities(&self) -> serde_json::Value {
+        let mut report = crate::server::capabilities(&self.agent.engine);
+        let (saves, bytes) = self.agent.budget.used();
+        let mut limits = serde_json::to_value(&self.agent.policy).unwrap_or_default();
+        limits["used"] = json!({ "saves": saves, "bytes": bytes });
+        limits["can_measure_files"] = json!(self.agent.engine.can_measure_files());
+        if let Some(object) = report.as_object_mut() {
+            object.insert("limits".into(), limits);
+        }
+        report
     }
 }
 
@@ -128,7 +162,7 @@ impl rmcp::ServerHandler for PawketMcp {
     }
 }
 
-fn result<T: Serialize>(value: Result<T, PawketError>) -> CallToolResult {
+fn result<T: Serialize>(value: Result<T, ToolError>) -> CallToolResult {
     match value {
         Ok(value) => match serde_json::to_value(value) {
             Ok(value) => CallToolResult::structured(value),
@@ -139,9 +173,7 @@ fn result<T: Serialize>(value: Result<T, PawketError>) -> CallToolResult {
                 }
             })),
         },
-        Err(error) => CallToolResult::structured_error(json!({
-            "error": { "code": error.code(), "message": error.to_string() }
-        })),
+        Err(error) => CallToolResult::structured_error(json!({ "error": error })),
     }
 }
 
@@ -149,15 +181,15 @@ fn busy() -> CallToolResult {
     CallToolResult::structured_error(json!({
         "error": {
             "code": "busy",
-            "message": "Three operations are already running. Try again shortly."
+            "message": "Three operations are already running. Try again shortly, or send several links as one pawket_download_batch."
         }
     }))
 }
 
-pub async fn run(engine: Engine, output: PathBuf) -> anyhow::Result<()> {
+pub async fn run(engine: Engine, output: PathBuf, policy: Policy) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&output).await?;
     let output = tokio::fs::canonicalize(output).await?;
-    let service = PawketMcp::new(engine, output)
+    let service = PawketMcp::new(engine, output, policy)
         .serve(rmcp::transport::stdio())
         .await?;
     service.waiting().await?;
@@ -169,34 +201,64 @@ mod tests {
     use super::*;
 
     fn server() -> PawketMcp {
-        PawketMcp::new(Engine::new().unwrap(), PathBuf::from("downloads"))
+        PawketMcp::new(
+            Engine::new().unwrap(),
+            PathBuf::from("downloads"),
+            Policy::default(),
+        )
+    }
+
+    fn limited(policy: Policy) -> PawketMcp {
+        PawketMcp::new(Engine::new().unwrap(), PathBuf::from("downloads"), policy)
+    }
+
+    fn error_code(result: &CallToolResult) -> String {
+        assert_eq!(result.is_error, Some(true));
+        result.structured_content.as_ref().unwrap()["error"]["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     #[test]
     fn tool_contracts_keep_download_destination_out_of_caller_control() {
         let tools = server().tool_router.list_all();
-        assert_eq!(tools.len(), 3);
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "pawket_capabilities",
+                "pawket_download",
+                "pawket_download_batch",
+                "pawket_inspect"
+            ]
+        );
+        for name in ["pawket_download", "pawket_download_batch"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(tool.input_schema["additionalProperties"], false, "{name}");
+            let annotations = tool.annotations.as_ref().unwrap();
+            assert_eq!(annotations.read_only_hint, Some(false));
+            assert_eq!(annotations.idempotent_hint, Some(false));
+        }
         let download = tools
             .iter()
             .find(|tool| tool.name == "pawket_download")
             .unwrap();
-        assert_eq!(download.input_schema["additionalProperties"], false);
         assert_eq!(download.input_schema["required"], json!(["url"]));
         let properties = download.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 2);
-        assert!(properties.contains_key("url") && properties.contains_key("format_id"));
-        assert!(serde_json::from_value::<DownloadInput>(json!({
-            "url": "https://example.com/media.mp4", "output": "/somewhere/else"
-        }))
-        .is_err());
-        assert_eq!(
-            download.annotations.as_ref().unwrap().read_only_hint,
-            Some(false)
-        );
-        assert_eq!(
-            download.annotations.as_ref().unwrap().idempotent_hint,
-            Some(false)
-        );
+        let mut keys: Vec<_> = properties.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["format_id", "url", "want"]);
+        for smuggled in [
+            json!({"url": "https://example.com/media.mp4", "output": "/somewhere/else"}),
+            json!({"items": [{"url": "https://example.com/a.mp4", "path": "/etc"}]}),
+        ] {
+            assert!(
+                serde_json::from_value::<SaveRequest>(smuggled.clone()).is_err()
+                    && serde_json::from_value::<BatchInput>(smuggled).is_err()
+            );
+        }
         let inspect = tools
             .iter()
             .find(|tool| tool.name == "pawket_inspect")
@@ -214,9 +276,8 @@ mod tests {
                 url: "file:///etc/passwd".into(),
             }))
             .await;
-        assert_eq!(result.is_error, Some(true));
+        assert_eq!(error_code(&result), "invalid_url");
         let payload = result.structured_content.unwrap();
-        assert_eq!(payload["error"]["code"], "invalid_url");
         let text = result.content.first().unwrap().as_text().unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&text.text).unwrap(),
@@ -224,13 +285,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn capabilities_are_the_same_as_other_interfaces() {
-        let result = server().pawket_capabilities();
-        assert_eq!(result.is_error, Some(false));
+    #[tokio::test]
+    async fn limits_are_enforced_before_any_network_request() {
+        let sites = limited(Policy::new(&["example.com".into()], false, None, None, None).unwrap());
+        let outside = sites
+            .pawket_inspect(Parameters(InspectInput {
+                url: "https://youtube.com/watch?v=a".into(),
+            }))
+            .await;
+        assert_eq!(error_code(&outside), "site_not_allowed");
+        let save = |url: &str| SaveRequest {
+            url: url.into(),
+            format_id: None,
+            want: None,
+        };
+        let outside = sites
+            .pawket_download(Parameters(save("https://vimeo.com/1")))
+            .await;
+        assert_eq!(error_code(&outside), "site_not_allowed");
+
+        let batch = limited(Policy::new(&[], false, None, None, Some(2)).unwrap());
+        let three = BatchInput {
+            items: vec![save("https://a.example/1.mp4"); 3],
+        };
         assert_eq!(
-            result.structured_content,
-            Some(crate::server::capabilities(&server().engine))
+            error_code(&batch.pawket_download_batch(Parameters(three)).await),
+            "batch_too_large"
         );
+        let none = BatchInput { items: Vec::new() };
+        assert_eq!(
+            error_code(&batch.pawket_download_batch(Parameters(none)).await),
+            "invalid_request"
+        );
+        let both = SaveRequest {
+            want: Some(crate::acquire::Want::Audio),
+            format_id: Some("x".into()),
+            ..save("https://a.example/1.mp4")
+        };
+        assert_eq!(
+            error_code(&batch.pawket_download(Parameters(both)).await),
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_reports_each_link_in_order() {
+        let sites = limited(Policy::new(&["example.com".into()], false, None, None, None).unwrap());
+        let items = ["https://youtube.com/a", "file:///etc/passwd"]
+            .iter()
+            .map(|url| SaveRequest {
+                url: (*url).into(),
+                format_id: None,
+                want: None,
+            })
+            .collect();
+        let result = sites
+            .pawket_download_batch(Parameters(BatchInput { items }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let payload = result.structured_content.unwrap();
+        assert_eq!(
+            (payload["saved"].clone(), payload["failed"].clone()),
+            (json!(0), json!(2))
+        );
+        assert_eq!(payload["results"][0]["error"]["code"], "site_not_allowed");
+        assert_eq!(payload["results"][1]["url"], "file:///etc/passwd");
+        assert_eq!(payload["results"][1]["ok"], false);
+    }
+
+    #[test]
+    fn capabilities_add_this_servers_limits_to_the_shared_report() {
+        let mcp = limited(Policy::new(&["x.com".into()], true, Some(5), None, None).unwrap());
+        let result = mcp.pawket_capabilities();
+        assert_eq!(result.is_error, Some(false));
+        let mut report = result.structured_content.unwrap();
+        let limits = report.as_object_mut().unwrap().remove("limits").unwrap();
+        assert_eq!(report, crate::server::capabilities(&mcp.agent.engine));
+        assert_eq!(limits["allowed_sites"], json!(["x.com"]));
+        assert_eq!(
+            (limits["read_only"].clone(), limits["max_saves"].clone()),
+            (json!(true), json!(5))
+        );
+        assert_eq!(limits["used"], json!({"saves": 0, "bytes": 0}));
+        assert!(limits.get("max_session_mb").is_none());
     }
 }
