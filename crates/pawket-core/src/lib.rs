@@ -8,6 +8,7 @@ mod convert;
 mod network;
 mod parse;
 mod providers;
+mod sniff;
 mod storage;
 mod x;
 mod youtube;
@@ -633,7 +634,11 @@ impl Engine {
                 .await?;
                 (converted, output.extension(), bytes)
             }
-            None => (temp_path, actual.extension.as_str(), written),
+            None => {
+                // FFmpeg rejects junk when converting; unconverted files are checked here.
+                sniff::require_media(&temp_path).await?;
+                (temp_path, actual.extension.as_str(), written)
+            }
         };
         let path = storage::commit_temporary(&temp_path, directory, &info.title, extension).await?;
         let filename = path
