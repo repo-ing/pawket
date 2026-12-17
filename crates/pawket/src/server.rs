@@ -147,6 +147,8 @@ pub fn capabilities(engine: &Engine) -> Value {
     })
 }
 
+const ROUTES_FILE: &str = "routes.json";
+
 pub async fn run(
     engine: Engine,
     host: IpAddr,
@@ -156,6 +158,8 @@ pub async fn run(
     open: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(host.is_loopback(), "This release binds to loopback only. Public hosting requires a separate authenticated deployment.");
+    // Learned routes live beside the history, so they survive restarts.
+    let engine = engine.with_route_memory(output.join(ROUTES_FILE)).await;
     let warm_engine = engine.clone();
     tokio::spawn(async move {
         warm_engine.warm_audio().await;
@@ -275,6 +279,7 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/v1/jobs/{id}/retry", post(retry_job))
         .route("/v1/history", get(history))
+        .route("/v1/routes", get(routes))
         .route("/v1/history/clear", post(clear_history))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found", "This Pawket endpoint does not exist.") })
@@ -449,7 +454,10 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
     }
     // History and jobs list what the user saved, so reading them needs pairing too.
     let path = request.uri().path();
-    let is_private_read = path.starts_with("/v1/history") || path.starts_with("/v1/jobs");
+    // Learned routes name the sites the user visited.
+    let is_private_read = path.starts_with("/v1/history")
+        || path.starts_with("/v1/jobs")
+        || path.starts_with("/v1/routes");
     let requires_token =
         path.starts_with("/v1/") && (request.method() == Method::POST || is_private_read);
     if requires_token
@@ -1103,6 +1111,10 @@ async fn clear_jobs(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn routes(State(state): State<AppState>) -> Response {
+    Json(state.engine.route_summary()).into_response()
+}
+
 async fn history(State(state): State<AppState>) -> Response {
     Json(json!({ "entries": state.history.list().await })).into_response()
 }
@@ -1403,6 +1415,33 @@ mod tests {
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             assert_eq!(error_code(response).await, "pairing_required");
         }
+    }
+
+    #[tokio::test]
+    async fn learned_routes_need_pairing_and_name_the_network() {
+        let (_directory, state, router) = fixture().await;
+        let unpaired = router
+            .clone()
+            .oneshot(request(Method::GET, "/v1/routes", None, None, ""))
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(unpaired).await, "pairing_required");
+        let paired = router
+            .oneshot(request(
+                Method::GET,
+                "/v1/routes",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), StatusCode::OK);
+        let bytes = to_bytes(paired.into_body(), 16384).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["network"].is_string());
+        assert_eq!(body["entries"], json!([]));
     }
 
     #[tokio::test]
