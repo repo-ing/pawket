@@ -142,6 +142,7 @@ fn catalog(
         provider: crate::ytdlp::PROVIDER.into(),
         formats,
         unsupported: Vec::new(),
+        thumbnail_url: video_id(source).map(|id| thumbnail_for(&id)),
     })
 }
 
@@ -333,6 +334,7 @@ fn parse_player(source: &Url, id: &str, player: Player, can_mux: bool) -> Result
         },
         formats,
         provider: "youtube".into(),
+        thumbnail_url: Some(thumbnail_for(id)),
         unsupported,
     })
 }
@@ -401,6 +403,11 @@ fn to_format(entry: Format, combined: bool) -> Option<MediaFormat> {
         MediaKind::Image => None,
     };
     Some(format)
+}
+
+/// YouTube's standard still for a video, which every public video has.
+fn thumbnail_for(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 }
 
 #[cfg(test)]
