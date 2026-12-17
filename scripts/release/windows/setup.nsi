@@ -4,6 +4,11 @@ OutFile "${OUTPUT}"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Pawket"
 SetCompressor /SOLID lzma
+!ifdef SIGN_UNINSTALLER
+  ; cmd /c strips the outer quotes of a line with more than two, so the
+  ; hook's path (the build's temp folder, no spaces) stays unquoted.
+  !uninstfinalize '${SIGN_UNINSTALLER} "%1"' = 0
+!endif
 !include "MUI2.nsh"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Start Pawket.cmd"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchPawket
