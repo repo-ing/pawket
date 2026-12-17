@@ -46,6 +46,12 @@ class ReportTests(unittest.TestCase):
     def test_shows_pawket_without_ytdlp_separately(self):
         self.assertIn("| look-up:direct-mp3 | 280 ms | 190 ms | 15.0 MiB |", self.text)
 
+    def test_idle_counts_what_the_server_keeps_running(self):
+        idle = {**RESULTS["idle"], "processes": 2, "rss_bytes": 45 * 1024 * 1024,
+                "largest_rss_bytes": 40 * 1024 * 1024}
+        self.assertIn("45.0 MiB resident across 2 processes (the largest 40.0 MiB)",
+                      report.idle_line(idle))
+
     def test_idle_and_failures(self):
         self.assertIn("Idle server, one run: ready to serve 210 ms after launch, 5.0 MiB resident, "
                       "10 ms of CPU over 30 s, energy impact 0.0.", self.text)

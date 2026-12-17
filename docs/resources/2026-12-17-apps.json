@@ -1,0 +1,96 @@
+{
+  "measured": "2026-12-17",
+  "seconds": 30,
+  "host": "macOS 26.5.1",
+  "apps": [
+    {
+      "path": "/private/tmp/claude-501/s/275617450538/scratchpad/pawket-036-app/Pawket.app",
+      "name": "Pawket",
+      "version": "0.3.6",
+      "identifier": "app.repoing.pawket.launcher",
+      "size_bytes": 248248942,
+      "idle": {
+        "ready_s": 0.387,
+        "rss_bytes": 81788928,
+        "cpu_s": 0.0,
+        "seconds": 30.36326541705057,
+        "energy_impact": 0.0,
+        "processes": 2,
+        "largest_rss_bytes": 76627968,
+        "cpu_percent": 0.0
+      }
+    },
+    {
+      "path": "/Applications/Downie 4.app",
+      "name": "Downie 4",
+      "version": "4.13.9",
+      "identifier": "com.charliemonroe.Downie-4",
+      "size_bytes": 176618244,
+      "idle": {
+        "rss_bytes": 117145600,
+        "cpu_s": 0.0,
+        "seconds": 30.364401542115957,
+        "energy_impact": 0.0,
+        "processes": 1,
+        "largest_rss_bytes": 117145600,
+        "cpu_percent": 0.0,
+        "system_helpers": 0,
+        "helpers_left_out": 0
+      }
+    },
+    {
+      "path": "/Applications/4K Video Downloader.app",
+      "name": "4K Video Downloader",
+      "version": "4.33",
+      "identifier": "com.openmedia.4kvideodownloader",
+      "size_bytes": 373128851,
+      "idle": {
+        "rss_bytes": 163528704,
+        "cpu_s": 0.95,
+        "seconds": 30.359663291834295,
+        "energy_impact": 3.1,
+        "processes": 2,
+        "largest_rss_bytes": 157585408,
+        "cpu_percent": 3.129,
+        "system_helpers": 0,
+        "helpers_left_out": 0
+      }
+    },
+    {
+      "path": "/Applications/Open Video Downloader.app",
+      "name": "Open Video Downloader",
+      "version": "3.2.1",
+      "identifier": "com.jelleglebbeek.youtube-dl-gui",
+      "size_bytes": 15164170,
+      "idle": {
+        "rss_bytes": 267010048,
+        "cpu_s": 0.21999999999999997,
+        "seconds": 30.359934667125344,
+        "energy_impact": 1.2,
+        "processes": 5,
+        "largest_rss_bytes": 108740608,
+        "cpu_percent": 0.725,
+        "system_helpers": 4,
+        "helpers_left_out": 0
+      }
+    },
+    {
+      "path": "/Applications/MediaHuman YouTube Downloader.app",
+      "name": "MediaHuman YouTube Downloader",
+      "version": "3.9.24",
+      "identifier": "com.mediahuman.YouTube Downloader",
+      "size_bytes": 478070912,
+      "idle": {
+        "rss_bytes": 331857920,
+        "cpu_s": 0.22999999999999998,
+        "seconds": 30.360393540933728,
+        "energy_impact": 0.8,
+        "processes": 2,
+        "largest_rss_bytes": 235175936,
+        "cpu_percent": 0.758,
+        "system_helpers": 0,
+        "helpers_left_out": 1
+      }
+    }
+  ]
+}

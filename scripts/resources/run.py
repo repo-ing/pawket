@@ -31,6 +31,7 @@ import time
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import family  # noqa: E402
 import measure  # noqa: E402
 import report  # noqa: E402
 
@@ -183,11 +184,8 @@ def idle_server(tools: Tools, seconds: int, work: Path) -> dict[str, Any]:
     try:
         ready_s = wait_until_ready(server, log, started)
         time.sleep(IDLE_SETTLE_S)
-        first = ps_sample(server.pid)
-        watch_started = time.monotonic()
-        energy = watch_energy(server.pid, seconds)
-        last = ps_sample(server.pid)
-        idle = measure.idle_from_samples(first, last, time.monotonic() - watch_started, energy)
+        # The server and what it keeps running, such as its warm yt-dlp.
+        idle = family.watch(lambda _: {server.pid}, seconds).idle()
         return {"ready_s": round(ready_s, 3), **idle.to_json()}
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         return {"error": str(error)}
@@ -213,26 +211,6 @@ def stop_server(server: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         pass
     stop_group(server)
-
-
-def ps_sample(pid: int) -> str:
-    return subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True,
-                          text=True, check=True).stdout.strip()
-
-
-def watch_energy(pid: int, seconds: int) -> float | None:
-    """Wait `seconds`; on macOS, read the energy impact over that time, the
-    figure Activity Monitor shows. Elsewhere there's no such figure."""
-    if platform.system() != "Darwin":
-        time.sleep(seconds)
-        return None
-    try:
-        done = subprocess.run(["top", "-l", "2", "-s", str(seconds), "-pid", str(pid),
-                               "-stats", "pid,power"], capture_output=True, text=True,
-                              errors="replace", timeout=seconds + 60)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    return measure.parse_top_power(done.stdout, pid) if done.returncode == 0 else None
 
 
 def tool_details(tools: Tools) -> dict[str, Any]:

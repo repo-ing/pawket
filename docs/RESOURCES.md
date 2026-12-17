@@ -32,7 +32,7 @@ python3 scripts/resources/run.py --pawket target/release/pawket \
   - "Ready to serve" is the time from launch until the server prints its address.
   - This is a single run. CPU comes from `ps`, in 10 ms steps on macOS. On Linux, `ps` counts whole seconds, so only the macOS idle figure means much.
   - yt-dlp has no server mode to compare with.
-- **Competitors.** yt-dlp is the engine most desktop downloaders wrap, so it is the like-for-like comparison. GUI apps (4K Video Downloader, Downie, Parabolic and others) were not installed on the test machine. Adding one means measuring its app process during the same jobs.
+- **Competitors.** yt-dlp is the engine most desktop downloaders wrap, so it is the like-for-like comparison for jobs. Desktop apps are compared at idle, with `scripts/resources/apps.py`: see [Next to desktop apps](#next-to-desktop-apps).
 
 ## Results, 17 December 2026
 
@@ -76,9 +76,28 @@ Pawket with no yt-dlp configured, on links it handles itself:
 | look-up:direct-mp3 | 110 ms | 20 ms | 13.3 MiB |
 | save:direct-mp3 | 180 ms | 40 ms | 13.7 MiB |
 
-Idle server, one run: ready to serve 236 ms after launch, 5.2 MiB resident, 0 ms of CPU over 30 s, energy impact 0.0. yt-dlp has no server to compare.
+Idle server, one run: ready to serve 236 ms after launch, 0 ms of CPU over 30 s, energy impact 0.0. This run counted only the server process (5.2 MiB) and missed the warm yt-dlp it keeps running; the [desktop app comparison](#next-to-desktop-apps) counts both: 78.0 MiB. yt-dlp has no server to compare.
 
 Pawket hands most sites to yt-dlp, so an install that covers them holds both programs: 19.3 MiB, against yt-dlp's 10.3 MiB on its own. Pawket handles direct files and X posts by itself.
+
+## Next to desktop apps
+
+Four popular Mac download apps, installed from Homebrew and compared at idle: open, settled, and left alone. Pawket's row is its engine as the Mac app runs it, with the warm yt-dlp it keeps ready for quick audio saves, and the size of the 0.3.6 Mac app. From `2026-12-17-apps.json`:
+
+Measured 2026-12-17 on macOS 26.5.1. Each app opened in the background, settled for 20 s, then was watched for 30 s. Memory is resident memory added up across every process the app kept running.
+
+| App | Size on disk | Idle memory, processes | Largest process | CPU while idle | Energy impact |
+| --- | --- | --- | --- | --- | --- |
+| Pawket 0.3.6 | 236.7 MiB | 78.0 MiB in 2 | 73.1 MiB | 0 ms | 0.0 |
+| Downie 4 4.13.9 | 168.4 MiB | 111.7 MiB in 1 | 111.7 MiB | 0 ms | 0.0 |
+| 4K Video Downloader 4.33 | 355.8 MiB | 156.0 MiB in 2 | 150.3 MiB | 950 ms | 3.1 |
+| Open Video Downloader 3.2.1 | 14.5 MiB | 254.6 MiB in 5 | 103.7 MiB | 220 ms | 1.2 |
+| MediaHuman YouTube Downloader 3.9.24 | 455.9 MiB | 316.5 MiB in 2 | 224.3 MiB | 230 ms | 0.8 |
+
+- **What counts as the app.** Every process running a program from inside the app, and everything those started. Some apps draw their window with the system's web view, which macOS runs in its own processes. Those count as the app's when they started after it opened and ended when it quit: four for Open Video Downloader. One of MediaHuman's outlived it and was left out.
+- **Pawket's window is a browser tab**, which this leaves out: its cost depends on the browser. The engine alone holds about 5 MiB. The other 73 MiB is the warm yt-dlp.
+- **Size on disk** is the app as installed. Pawket's includes yt-dlp, FFmpeg and Deno. Open Video Downloader's 14.5 MiB leaves out what it fetches on first use.
+- **Not compared:** downloads and start-up time. These apps are driven by clicks, and the script never clicks. One run each, on one Mac; the apps were uninstalled afterwards.
 
 ## What changed
 
@@ -126,4 +145,4 @@ Asked for the same format, the two tools saved the same file, and Pawket was sti
 
 ## What to improve next
 
-1. **Idle cost is already near zero:** a few MiB resident, no CPU the 10 ms clock could see over 30 seconds, and an energy impact of 0.0.
+1. **The warm yt-dlp is most of Pawket's idle memory**: 73 of 78 MiB. Starting it only when the page is open, or stopping it after a quiet spell, would bring an idle Pawket down to about 5 MiB, at the cost of a slower first audio save. CPU and energy at idle are already zero.

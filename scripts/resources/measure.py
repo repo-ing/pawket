@@ -93,33 +93,6 @@ def clock_seconds(text: str) -> float:
     return total + (int(days) * 86_400 if days else 0)
 
 
-def parse_ps_sample(line: str) -> tuple[int, float]:
-    """One `ps -o rss=,time=` line: resident bytes and CPU seconds so far."""
-    fields = line.split()
-    if len(fields) != 2:
-        raise ValueError(f"not a ps sample: {line!r}")
-    return int(fields[0]) * KIB, clock_seconds(fields[1])
-
-
-def parse_top_power(report: str, pid: int) -> float | None:
-    """The energy impact in the second of two `top -l 2 -stats pid,power`
-    samples. The first sample has no interval behind it and always reads
-    0.0, so a report without a second sample for `pid` gives None."""
-    samples: list[list[str]] = []
-    for line in report.splitlines():
-        fields = line.split()
-        if fields[:1] == ["PID"]:
-            samples.append([])
-        elif samples and len(fields) == 2 and fields[0] == str(pid):
-            samples[-1].append(fields[1])
-    if len(samples) != 2 or len(samples[1]) != 1:
-        return None
-    try:
-        return float(samples[1][0])
-    except ValueError:
-        return None
-
-
 @dataclass(frozen=True)
 class Idle:
     """A server left alone: memory and the CPU it uses doing nothing."""
@@ -127,6 +100,8 @@ class Idle:
     cpu_s: float
     seconds: float
     energy_impact: float | None = None
+    processes: int = 1
+    largest_rss_bytes: int | None = None
 
     @property
     def cpu_percent(self) -> float:
@@ -134,15 +109,6 @@ class Idle:
 
     def to_json(self) -> dict[str, Any]:
         return {**asdict(self), "cpu_percent": round(self.cpu_percent, 3)}
-
-
-def idle_from_samples(first: str, last: str, seconds: float,
-                      energy_impact: float | None = None) -> Idle:
-    """Idle use between two `ps` samples taken `seconds` apart."""
-    _, cpu_before = parse_ps_sample(first)
-    rss_after, cpu_after = parse_ps_sample(last)
-    return Idle(rss_bytes=rss_after, cpu_s=max(cpu_after - cpu_before, 0.0), seconds=seconds,
-                energy_impact=energy_impact)
 
 
 @dataclass(frozen=True)

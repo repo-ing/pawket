@@ -56,40 +56,6 @@ class ClockTests(unittest.TestCase):
             measure.clock_seconds("1:2:3:4")
         with self.assertRaises(ValueError):
             measure.clock_seconds("")
-        with self.assertRaises(ValueError):
-            measure.parse_ps_sample("")
-
-
-class IdleTests(unittest.TestCase):
-    def test_idle_use_is_the_difference_between_samples(self):
-        idle = measure.idle_from_samples(" 20480   0:00.50", " 21504   0:00.62", 30)
-        self.assertEqual(idle.rss_bytes, 21_504 * 1024)
-        self.assertAlmostEqual(idle.cpu_s, 0.12)
-        self.assertAlmostEqual(idle.cpu_percent, 0.4)
-
-    def test_a_restarted_counter_never_gives_negative_use(self):
-        idle = measure.idle_from_samples("100 0:05.00", "100 0:01.00", 10)
-        self.assertEqual(idle.cpu_s, 0.0)
-
-
-class EnergyTests(unittest.TestCase):
-    def test_reads_the_last_sample_for_the_process(self):
-        report = """Processes: 512 total
-PID    POWER
-4242   7.3
-
-Processes: 513 total
-PID    POWER
-4242   0.4
-"""
-        self.assertEqual(measure.parse_top_power(report, 4242), 0.4)
-        self.assertIsNone(measure.parse_top_power(report, 99))
-
-    def test_a_missing_second_sample_is_not_read_as_zero(self):
-        # The first sample always reads 0.0; an exited process has no second.
-        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\n\nPID POWER\n", 5))
-        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\n", 5))
-        self.assertIsNone(measure.parse_top_power("PID POWER\n5 0.0\nPID POWER\n5 n/a\n", 5))
 
 
 class SummaryTests(unittest.TestCase):
