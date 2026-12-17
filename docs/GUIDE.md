@@ -57,16 +57,16 @@ The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public em
 
 Every way in ends the same way: the link lands in the box and Pawket looks it up, so you only choose a format and save. A lookup never saves anything by itself.
 
-- **Drop a link** on the Pawket page or the extension window: drag it from another tab's address bar, a chat or a document.
-- **Paste anywhere** on the page with ⌘V or Ctrl+V. You don't need to click the box first. Pasted words that aren't a link are ignored.
-- **Mac app shortcut:** copy a link in any app, then press **⌃⌥P** (Control-Option-P). Pawket reads the clipboard only when you press it. The app menu has the same command as **Save Copied Link**. If another app already uses ⌃⌥P, the menu item still works.
+- **Drop a link** on the Pawket page: drag it from another tab's address bar, a chat or a document. Words that aren't a link, and anything dropped on other fields, drop as usual.
+- **Paste anywhere** on the page or in the extension window with ⌘V or Ctrl+V. You don't need to click the box first. Pasted words that aren't a link are ignored. While Pawket is busy looking up or starting a save, a new link waits: drop or paste it again when that finishes.
+- **Mac app shortcut:** copy a link in any app, then press **⌃⌥P** (Control-Option-P). Pawket reads the clipboard only when you press it, passes on only the first link in it, and skips anything a password manager marked as concealed. The app menu has the same command as **Save Copied Link**. If another app already uses ⌃⌥P, the menu item still works.
 - **Mac Services menu:** select a link or text containing one in any app, then choose **Services ▸ Save with Pawket** from the app menu or the right-click menu. macOS lists the service after Pawket has been opened once from Applications.
-- **Mac Shortcuts and share sheets:** `pawket://save?url=<link>` opens Pawket with that link. A Shortcut that takes URLs from the share sheet and opens that address puts **Pawket** in the share sheet of Safari and other apps. macOS asks before a web page may open a `pawket://` link.
+- **Mac Shortcuts and share sheets:** `pawket://save?url=<link>` opens Pawket with that link. A Shortcut that takes URLs from the share sheet and opens that address puts **Pawket** in the share sheet of Safari and other apps. Your browser asks before a web page may open a `pawket://` link, and Pawket takes at most one such link every two seconds.
 - **Share sheets on Windows, Android and ChromeOS:** in Chrome or Edge, install the Pawket page as an app (the install icon in the address bar, or the browser menu ▸ **Install Pawket**). It then appears in the system share sheet, and links shared to it are looked up straight away. The installed app is tied to the page's address, so start the engine on the default port, 3987.
 - **Extension shortcut:** **Alt+Shift+P** opens the extension with the current tab's address filled in. Change it at `chrome://extensions/shortcuts`.
-- **Notifications:** on the Pawket page, choose **Notify me when saves finish** above the download list and allow notifications. When a save finishes or fails while the page is out of sight, a system notification says so. When the page is in view, the list already shows it, so you get no notification. Notifications need the page left open in a tab or window; closing the extension window ends them.
+- **Notifications:** on the Pawket page, choose **Notify me when saves finish** above the download list and allow notifications. When a save finishes or fails while the page is out of sight, a system notification says so. When the page is in view, the list already shows it, so you get no notification. Notifications need the page left open in a tab or window; closing the extension window ends them. Browsers slow down or pause tabs left in the background for a long time, so a notification may come late. Android browsers don't offer the switch.
 
-Anything that opens the page with a link can make Pawket look that link up, just as if you had pasted it there. The lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
+The address bar, a share sheet or the Mac app can open the page with a link, and Pawket looks it up as if you had pasted it. A link from another website opens the plain page instead: the browser marks such visits, and Pawket drops the link. Every lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
 
 ### How Pawket picks a route
 

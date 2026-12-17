@@ -234,6 +234,9 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         Surface::Web => intake::link_in(current_url),
     }
     .filter(|link| valid_source(link).is_ok());
+    // Something was shared, but no web link was in it.
+    let shared_nothing =
+        surface == Surface::Web && !current_url.trim().is_empty() && arrived.is_none();
     if let Some(link) = &arrived {
         input("url-input")?.set_value(link);
     }
@@ -539,6 +542,12 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         load_history(state.clone()).await;
         // Pick up downloads that kept running while this window was closed.
         watch_jobs(state.clone());
+        if shared_nothing {
+            status(
+                "No link found in what was shared. Paste or drop a link that starts with https://",
+                "error",
+            );
+        }
         if should_inspect {
             inspect(state).await;
         }

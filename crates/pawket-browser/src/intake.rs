@@ -14,15 +14,29 @@ const TRAILING: &[char] = &[
 pub fn link_in(text: &str) -> Option<String> {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace)
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || SEPARATORS.contains(&c)))
         .find_map(link_from_word)
 }
+
+/// Characters a link never contains unencoded, which surround links in
+/// Markdown (`[a](https://…)`) and HTML (`href="https://…">`).
+const SEPARATORS: &[char] = &['<', '>', '"', '[', ']', '`'];
+/// Characters before `https://` that make it part of a longer address, as
+/// in `https://a.com/?next=https://b.com` or `xhttps://`.
+const JOINED: &[char] = &['=', '/', '?', '&', '%', '#', '+', '-', '.', '_', '~'];
 
 fn link_from_word(word: &str) -> Option<String> {
     let start = ["https://", "http://"]
         .iter()
         .filter_map(|scheme| find_ignoring_case(word, scheme))
         .min()?;
+    let joined = word[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|before| before.is_ascii_alphanumeric() || JOINED.contains(&before));
+    if joined {
+        return None;
+    }
     let link = word[start..].trim_end_matches(TRAILING);
     // A closing bracket that belongs to the link, as in Wikipedia's
     // https://en.wikipedia.org/wiki/Paw_(disambiguation), is kept.
@@ -59,6 +73,36 @@ pub fn shared_link(url: &str, text: &str, title: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_links_in_markdown_and_html() {
+        assert_eq!(
+            link_in("[clip](https://x.com/a/status/1)").as_deref(),
+            Some("https://x.com/a/status/1")
+        );
+        assert_eq!(
+            link_in("[https://x.com/a](https://x.com/b)").as_deref(),
+            Some("https://x.com/a")
+        );
+        assert_eq!(
+            link_in(r#"<a href="https://x.com/a">t</a>"#).as_deref(),
+            Some("https://x.com/a")
+        );
+    }
+
+    #[test]
+    fn ignores_a_link_inside_another_address() {
+        assert_eq!(link_in("ftp://h/?u=https://x.com/a"), None);
+        assert_eq!(link_in("xhttps://x.com/a"), None);
+        assert_eq!(
+            link_in("Link:https://x.com/a").as_deref(),
+            Some("https://x.com/a")
+        );
+        assert_eq!(
+            link_in("(https://x.com/a) ‘https://y.com’").as_deref(),
+            Some("https://x.com/a")
+        );
+    }
 
     #[test]
     fn finds_a_bare_link() {

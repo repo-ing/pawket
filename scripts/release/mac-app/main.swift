@@ -10,6 +10,9 @@ final class Launcher: NSObject, NSApplicationDelegate {
     /// Links that arrived before the engine was ready.
     var waiting: [String] = []
     var hotKey: EventHotKeyRef?
+    var copiedItem: NSMenuItem?
+    /// When the last pawket:// link was taken; see application(_:open:).
+    var lastSchemeLink = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -17,6 +20,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
         let copied = submenu.addItem(withTitle: "Save Copied Link", action: #selector(saveCopiedLink), keyEquivalent: "p")
         copied.keyEquivalentModifierMask = [.control, .option]
         copied.target = self
+        copiedItem = copied
         submenu.addItem(.separator())
         submenu.addItem(withTitle: "Quit Pawket", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let item = NSMenuItem()
@@ -66,11 +70,11 @@ final class Launcher: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Hand text with a link in it to the page, now or once it is ready.
+    /// Hand the first link in `text` to the page, now or once it is ready.
     func open(_ text: String) {
-        guard Links.hasLink(text) else { NSSound.beep(); return }
-        guard let page = page else { waiting.append(text); return }
-        if let address = Links.pageAddress(base: page, text: text) {
+        guard let link = Links.firstLink(in: text) else { NSSound.beep(); return }
+        guard let page = page else { waiting.append(link); return }
+        if let address = Links.pageAddress(base: page, text: link) {
             NSWorkspace.shared.open(address)
         }
     }
@@ -79,6 +83,9 @@ final class Launcher: NSObject, NSApplicationDelegate {
     /// because the person asked.
     @objc func saveCopiedLink() {
         let board = NSPasteboard.general
+        // Password managers mark what they copy; never pass that on.
+        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        if board.types?.contains(concealed) == true { NSSound.beep(); return }
         let text = board.string(forType: .URL) ?? board.string(forType: .string) ?? ""
         open(text)
     }
@@ -86,7 +93,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
     /// Services ▸ Save with Pawket, on selected text or a link in any app.
     @objc func saveLink(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {
         let text = board.string(forType: .URL) ?? board.string(forType: .string) ?? ""
-        guard Links.hasLink(text) else {
+        guard Links.firstLink(in: text) != nil else {
             error.pointee = "There’s no link in that selection." as NSString
             return
         }
@@ -94,8 +101,13 @@ final class Launcher: NSObject, NSApplicationDelegate {
     }
 
     /// pawket://save?url=… from a Shortcut, a share sheet action or a page.
+    /// One link at a time, at most one every two seconds, so a web page
+    /// can't open a pile of browser tabs by repeating the link.
     func application(_ application: NSApplication, open urls: [URL]) {
-        urls.compactMap(Links.fromSchemeLink).forEach(open)
+        guard Date().timeIntervalSince(lastSchemeLink) >= 2,
+              let link = urls.lazy.compactMap(Links.fromSchemeLink).first else { return }
+        lastSchemeLink = Date()
+        open(link)
     }
 
     func registerHotKey() {
@@ -106,12 +118,18 @@ final class Launcher: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { launcher.saveCopiedLink() }
             return noErr
         }
-        InstallEventHandler(GetApplicationEventTarget(), handler, 1, &type,
-                            Unmanaged.passUnretained(self).toOpaque(), nil)
+        let installed = InstallEventHandler(GetApplicationEventTarget(), handler, 1, &type,
+                                            Unmanaged.passUnretained(self).toOpaque(), nil)
         let id = EventHotKeyID(signature: OSType(0x50574B54), id: 1) // "PWKT"
-        // Another app may already own ⌃⌥P; the menu item still works then.
-        RegisterEventHotKey(UInt32(kVK_ANSI_P), UInt32(controlKey | optionKey), id,
-                            GetApplicationEventTarget(), 0, &hotKey)
+        let registered = installed == noErr
+            ? RegisterEventHotKey(UInt32(kVK_ANSI_P), UInt32(controlKey | optionKey), id,
+                                  GetApplicationEventTarget(), 0, &hotKey)
+            : installed
+        if registered != noErr {
+            // Another app owns ⌃⌥P; the menu item still works, and says so.
+            copiedItem?.title = "Save Copied Link (⌃⌥P is used by another app)"
+            copiedItem?.keyEquivalent = ""
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

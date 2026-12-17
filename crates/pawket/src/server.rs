@@ -384,6 +384,20 @@ fn response_headers(mut response: Response, allowed_origin: Option<&str>) -> Res
     response
 }
 
+/// A link handed to the page by another website. The address bar, share
+/// sheets and the desktop app send `none`; browsers too old to say are let
+/// through, as a lookup saves nothing.
+fn shared_from_another_site(request: &Request) -> bool {
+    let site = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok());
+    request.method() == Method::GET
+        && request.uri().path() == "/"
+        && request.uri().query().is_some_and(|query| !query.is_empty())
+        && matches!(site, Some("cross-site" | "same-site"))
+}
+
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let raw_origin = request.headers().get(header::ORIGIN);
     let origin = raw_origin.and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -426,6 +440,13 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
                 "origin_denied",
                 "This origin is not allowed.",
             ),
+            None,
+        );
+    }
+    if shared_from_another_site(&request) {
+        // Load the page without the link: another site may not start lookups.
+        return response_headers(
+            (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response(),
             None,
         );
     }
@@ -1459,6 +1480,31 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["network"].is_string());
         assert_eq!(body["entries"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn another_site_cannot_make_the_page_look_a_link_up() {
+        let (_directory, _state, router) = fixture().await;
+        let shared = "/?url=https%3A%2F%2Fexample.com%2Fa.mp3";
+        let fetch = |site: Option<&'static str>| {
+            let mut request = request(Method::GET, shared, None, None, "");
+            if let Some(site) = site {
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-site", HeaderValue::from_static(site));
+            }
+            router.clone().oneshot(request)
+        };
+        let response = fetch(Some("cross-site")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/");
+        let response = fetch(Some("same-site")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        // The address bar, a share sheet, the desktop app and old browsers.
+        for site in [Some("none"), Some("same-origin"), None] {
+            let response = fetch(site).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{site:?}");
+        }
     }
 
     #[tokio::test]

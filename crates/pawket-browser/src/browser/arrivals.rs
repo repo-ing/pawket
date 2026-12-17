@@ -30,13 +30,21 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
         let state = state.clone();
         move |event: DragEvent| {
             show_dropping(false);
+            // Other fields, such as the pairing code, take drops as usual.
+            let target = event.target();
+            if is_editable(target.clone()) && !is_link_box(target) {
+                return;
+            }
             let Some(data) = event.data_transfer() else {
                 return;
             };
+            // The first kind that holds a link: a uri-list may hold only
+            // another kind of address while the plain text has the link.
             let text = ["text/uri-list", "text/plain"]
                 .iter()
                 .filter_map(|kind| data.get_data(kind).ok())
-                .find(|text| !text.trim().is_empty());
+                .find(|text| intake::link_in(text).is_some());
+            // Words without a link drop as usual.
             let Some(text) = text else {
                 return;
             };
@@ -87,15 +95,20 @@ pub(super) fn take(state: &Shared, text: &str) {
         );
         return;
     };
+    if state.borrow().busy {
+        // Changing the page now would lose track of the request under way.
+        status(
+            "Pawket is busy. Drop or paste the link again when this finishes.",
+            "idle",
+        );
+        return;
+    }
     let Ok(field) = input("url-input") else {
         return;
     };
     field.set_value(&link);
     clear_result(state);
-    let ready = {
-        let state = state.borrow();
-        !state.busy && !state.connection.token.is_empty()
-    };
+    let ready = !state.borrow().connection.token.is_empty();
     if ready {
         let state = state.clone();
         spawn_local(async move { inspect(state).await });
@@ -123,6 +136,12 @@ fn show_dropping(on: bool) {
     } else {
         classes.remove_1(DROPPING)
     };
+}
+
+fn is_link_box(target: Option<web_sys::EventTarget>) -> bool {
+    target
+        .and_then(|target| target.dyn_into::<HtmlElement>().ok())
+        .is_some_and(|element| element.id() == "url-input")
 }
 
 fn is_editable(target: Option<web_sys::EventTarget>) -> bool {

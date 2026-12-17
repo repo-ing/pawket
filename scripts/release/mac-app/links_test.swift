@@ -16,28 +16,34 @@ struct LinksTest {
     static func main() {
         let base = URL(string: "http://127.0.0.1:52011")!
 
-        expect(Links.hasLink("https://x.com/a/status/1"), "a bare link")
-        expect(Links.hasLink("Watch this HTTPS://Example.com/v now"), "a link in a sentence, any case")
-        expect(!Links.hasLink("just words"), "words")
-        expect(!Links.hasLink("https://"), "a scheme with nothing after it")
-        expect(!Links.hasLink("ftp://example.com/a"), "another scheme")
+        expect(Links.firstLink(in: "https://x.com/a/status/1") == "https://x.com/a/status/1", "a bare link")
+        expect(Links.firstLink(in: "Watch this HTTPS://Example.com/v now") == "HTTPS://Example.com/v",
+               "a link in a sentence, any case")
+        expect(Links.firstLink(in: "just words") == nil, "words")
+        expect(Links.firstLink(in: "https://") == nil, "a scheme with nothing after it")
+        expect(Links.firstLink(in: "ftp://example.com/a") == nil, "another scheme")
+        expect(Links.firstLink(in: "ftp://h/?u=https://x.com/a") == nil, "a link inside another address")
+        expect(Links.firstLink(in: "[clip](https://x.com/a)") == "https://x.com/a)",
+               "a Markdown link; the page trims the closing bracket")
+        expect(Links.firstLink(in: "<a href=\"https://x.com/a\">t</a>") == "https://x.com/a", "an HTML link")
+        expect(Links.firstLink(in: "login me https://bank.example/x password hunter2") == "https://bank.example/x",
+               "only the link, never the words around it")
+        expect(Links.firstLink(in: "https://example.com/" + String(repeating: "a", count: 3000)) == nil,
+               "an overlong link")
 
-        let page = Links.pageAddress(base: base, text: "see https://x.com/a/status/1?s=20&t=x")
-        expect(page?.absoluteString == "http://127.0.0.1:52011/?text=see%20https://x.com/a/status/1?s%3D20%26t%3Dx",
-               "the text is one query value: \(page?.absoluteString ?? "nil")")
-        let parsed = URLComponents(url: page!, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
-        expect(parsed == "see https://x.com/a/status/1?s=20&t=x", "the page reads the text back unchanged")
+        let page = Links.pageAddress(base: base, text: "see https://x.com/a?q=a+b&c=1#t and more")
+        expect(page?.absoluteString == "http://127.0.0.1:52011/?url=https%3A%2F%2Fx.com%2Fa%3Fq%3Da%2Bb%26c%3D1%23t",
+               "only the link, with + & and # encoded: \(page?.absoluteString ?? "nil")")
+        // The page reads it with URLSearchParams, which turns a raw + into a space.
+        let read = page?.query?.dropFirst(4).replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+        expect(read == "https://x.com/a?q=a+b&c=1#t", "the page reads the link back unchanged")
         expect(Links.pageAddress(base: base, text: "no link") == nil, "no page without a link")
         expect(Links.pageAddress(base: URL(string: "http://evil.example:80")!, text: "https://x.com/a") == nil,
                "only the loopback page opens")
-        let long = "https://example.com/" + String(repeating: "a", count: 10_000)
-        let longText = URLComponents(url: Links.pageAddress(base: base, text: long)!, resolvingAgainstBaseURL: false)?
-            .queryItems?.first?.value
-        expect(longText?.count == Links.maxText, "long text is cut")
 
         expect(Links.fromSchemeLink(URL(string: "pawket://save?url=https%3A%2F%2Fx.com%2Fa")!) == "https://x.com/a",
                "pawket://save?url=")
-        expect(Links.fromSchemeLink(URL(string: "pawket://save?text=look%20https%3A%2F%2Fx.com%2Fa")!) == "look https://x.com/a",
+        expect(Links.fromSchemeLink(URL(string: "pawket://save?text=look%20https%3A%2F%2Fx.com%2Fa")!) == "https://x.com/a",
                "pawket://save?text=")
         expect(Links.fromSchemeLink(URL(string: "pawket://save?url=javascript%3Aalert(1)")!) == nil, "no web link")
         expect(Links.fromSchemeLink(URL(string: "pawket://delete?url=https%3A%2F%2Fx.com")!) == nil, "only save")

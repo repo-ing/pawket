@@ -67,7 +67,14 @@ pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) {
 }
 
 fn can_notify() -> bool {
-    js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("Notification")).unwrap_or(false)
+    let present = js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("Notification"))
+        .unwrap_or(false);
+    // Android browsers only notify through a service worker; `new
+    // Notification` throws there, so the switch would do nothing.
+    let android = web_sys::window()
+        .and_then(|window| window.navigator().user_agent().ok())
+        .is_some_and(|agent| agent.contains("Android"));
+    present && !android
 }
 
 fn should_show() -> bool {

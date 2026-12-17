@@ -53,27 +53,32 @@ async function main() {
     await page.addInitScript(() => {
       window.__shown = [];
       window.__hidden = false;
+      // Permission survives reloads, as it does in a real browser.
       class FakeNotification {
-        static permission = 'default';
-        static async requestPermission() { FakeNotification.permission = 'granted'; return 'granted'; }
+        static get permission() { return sessionStorage.getItem('fake-permission') || 'default'; }
+        static async requestPermission() { sessionStorage.setItem('fake-permission', 'granted'); return 'granted'; }
         constructor(title, options) { window.__shown.push({ title, body: options?.body, tag: options?.tag }); }
       }
       window.Notification = FakeNotification;
       Object.defineProperty(Document.prototype, 'hidden', { get: () => window.__hidden });
     });
     const inspected = [];
+    const wrongTokens = [];
     let jobs = [];
+    // While set, lookups wait for it, so the page stays busy.
+    let held = null;
     await page.route(/\/((v1\/.*)|(health))$/, async route => {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
       const reply = (body, status = 200) => route.fulfill({ status, json: body });
       if (pathname === '/health') return reply({ status: 'ok' });
-      assert.equal(request.headers()['x-pawket-token'], token);
+      if (request.headers()['x-pawket-token'] !== token) wrongTokens.push(pathname);
       if (pathname === '/v1/history') return reply({ entries: [] });
       if (pathname === '/v1/folder/status') return reply({ path: '/Downloads/Pawket' });
       if (pathname === '/v1/jobs') return reply({ jobs });
       if (pathname === '/v1/inspect') {
         inspected.push(request.postDataJSON().url);
+        if (held) await held.promise;
         return reply({ error: { code: 'unsupported', message: 'Not in this test.' } }, 422);
       }
       throw Error(`Unexpected API request: ${pathname}`);
@@ -124,7 +129,54 @@ async function main() {
     }, HORSE);
     assert.deepEqual(pastes, { link: true, words: false, field: false });
     await waitFor(() => inspected.length === 3, 'pasted link looked up');
+    await idle(page);
+    await page.waitForTimeout(300);
     assert.equal(inspected.length, 3, 'words and the link box did not trigger lookups');
+
+    // Drops that aren't links, and drops on other fields, behave as usual.
+    const drops = await page.evaluate(horse => {
+      const drop = (target, kind, text) => {
+        const data = new DataTransfer();
+        data.setData(kind, text);
+        const event = new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      return {
+        words: drop(document.body, 'text/plain', 'just words'),
+        pairing: drop(document.querySelector('#api-token'), 'text/plain', horse),
+        // A uri-list without a web link doesn't hide the link in the text.
+        mixed: (() => {
+          const data = new DataTransfer();
+          data.setData('text/uri-list', 'mailto:someone@example.com');
+          data.setData('text/plain', `look ${horse}`);
+          const event = new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+          document.body.dispatchEvent(event);
+          return event.defaultPrevented;
+        })(),
+      };
+    }, HORSE);
+    assert.deepEqual(drops, { words: false, pairing: false, mixed: true });
+    await waitFor(() => inspected.length === 4, 'link from the plain text looked up');
+    await idle(page);
+    assert.equal(inspected[3], HORSE);
+
+    // While a lookup is under way, a new link waits rather than disturbing it.
+    held = Promise.withResolvers();
+    await page.fill('#url-input', POST);
+    await page.click('#inspect-button');
+    await waitFor(() => inspected.length === 5, 'slow lookup started');
+    await page.evaluate(horse => {
+      const data = new DataTransfer();
+      data.setData('text/plain', horse);
+      document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    }, HORSE);
+    assert.match(await page.textContent('#status'), /busy/);
+    assert.equal(await page.inputValue('#url-input'), POST, 'the link under way stays in the box');
+    held.resolve();
+    held = null;
+    await idle(page);
+    assert.equal(inspected.length, 5, 'no lookup started while busy');
 
     // Notifications: the switch asks once; a save finishing while the page is
     // out of sight is announced; one finishing in view is not.
@@ -143,6 +195,7 @@ async function main() {
     assert.deepEqual(shown, [{ title: 'Saved', body: 'horse.mp3', tag: 'pawket-n1' }]);
 
     assert.deepEqual(errors, [], 'no browser exceptions');
+    assert.deepEqual(wrongTokens, [], 'every API call carried the token');
     await context.close();
     console.log('web: shared link, drop, paste and completion notification checks passed');
   } finally {
