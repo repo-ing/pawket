@@ -6,7 +6,7 @@
 
 Paste a YouTube link and click **Save MP3**. You can save the video as MP4 too.
 
-**2.83 seconds from link to finished MP3** was Pawket’s median across 11 YouTube videos and Shorts on a Mac mini. The yt-dlp CLI took 8.65 seconds on the same links in a separate run. [See every timing and the test setup](docs/BENCHMARK.md).
+**3.35 seconds from link to finished MP3** was Pawket 0.3.6’s median across 11 YouTube videos and Shorts, three runs each, on a Mac mini. Starting yt-dlp fresh for each link took 8.36 seconds. The test compares Pawket already open with yt-dlp starting from scratch every time. [See every timing and the test setup](docs/BENCHMARK.md).
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [Intel Mac and Linux](https://github.com/repo-ing/pawket/releases/latest)
 

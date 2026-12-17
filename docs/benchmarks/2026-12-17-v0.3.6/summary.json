@@ -1,0 +1,30 @@
+{
+  "tools": {
+    "pawket": {
+      "attempts": 33,
+      "successes": 33,
+      "outcomes": {
+        "ok": 33
+      },
+      "median_seconds_successful": 3.35298779187724
+    },
+    "yt_dlp": {
+      "attempts": 33,
+      "successes": 33,
+      "outcomes": {
+        "ok": 33
+      },
+      "median_seconds_successful": 8.357709958218038
+    }
+  },
+  "planned_measured_pairs": 33,
+  "observed_pair_outcomes": {
+    "matched": 33
+  },
+  "unstarted_pairs": 0,
+  "matched_pairs": 33,
+  "median_paired_speedup_yt_dlp_over_pawket": 1.6074038349461113,
+  "ratio_of_matched_medians_yt_dlp_over_pawket": 2.492615683977424,
+  "warmup_attempts_recorded": 22,
+  "note": "Only successful, duration-matched measured pairs enter speedup metrics. Failures and missing pairs remain counted. These presets do not establish equal audio quality."
+}
