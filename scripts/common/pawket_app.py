@@ -57,12 +57,16 @@ class ApiError(RuntimeError):
 
 
 def stop_process(process, graceful=False):
+    """Stop a process started by `start_process`, including its children
+    (yt-dlp, FFmpeg) that may outlive it in the same process group."""
     if process.poll() is not None:
+        kill_group(process)
         return
     if graceful and os.name != "nt":
         process.send_signal(signal.SIGINT)
         try:
             process.wait(timeout=5)
+            kill_group(process)
             return
         except subprocess.TimeoutExpired:
             pass
@@ -75,6 +79,15 @@ def stop_process(process, graceful=False):
         except ProcessLookupError:
             pass
     process.wait(timeout=5)
+
+
+def kill_group(process):
+    if os.name == "nt":
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def start_process(command, **kwargs):

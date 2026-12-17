@@ -71,6 +71,10 @@
         "pick": "first",
         "streams": [
           "video"
+        ],
+        "seconds": [
+          0.3,
+          0.5
         ]
       }
     },
@@ -102,7 +106,8 @@
       "expect": {
         "error": [
           "source_unavailable"
-        ]
+        ],
+        "message": "signed in"
       }
     },
     {
@@ -113,7 +118,8 @@
       "expect": {
         "error": [
           "source_unavailable"
-        ]
+        ],
+        "message": "doesn.t exist|deleted"
       }
     },
     {
@@ -124,7 +130,8 @@
       "expect": {
         "error": [
           "source_unavailable"
-        ]
+        ],
+        "message": "no video, GIF or photo"
       }
     },
     {
@@ -178,7 +185,11 @@
         "streams": [
           "audio"
         ],
-        "codec": "mp3"
+        "codec": "mp3",
+        "seconds": [
+          3,
+          4
+        ]
       }
     },
     {
@@ -217,7 +228,8 @@
       "expect": {
         "error": [
           "source_unavailable"
-        ]
+        ],
+        "message": "unavailable"
       }
     },
     {
@@ -243,6 +255,10 @@
         "streams": [
           "video",
           "audio"
+        ],
+        "seconds": [
+          34,
+          37
         ]
       }
     },
@@ -265,7 +281,8 @@
         "pick": "smallest",
         "error": [
           "source_unavailable"
-        ]
+        ],
+        "message": "DRM"
       }
     },
     {
@@ -289,6 +306,10 @@
         "pick": "quick-original",
         "streams": [
           "audio"
+        ],
+        "seconds": [
+          142,
+          145
         ]
       }
     },
@@ -314,6 +335,10 @@
         "streams": [
           "video",
           "audio"
+        ],
+        "seconds": [
+          10,
+          11
         ]
       }
     },
@@ -339,6 +364,10 @@
         "streams": [
           "video",
           "audio"
+        ],
+        "seconds": [
+          185,
+          189
         ]
       }
     },
@@ -385,7 +414,11 @@
         "streams": [
           "audio"
         ],
-        "codec": "mp3"
+        "codec": "mp3",
+        "seconds": [
+          1.4,
+          1.7
+        ]
       }
     },
     {
@@ -405,6 +438,10 @@
         "pick": "first",
         "streams": [
           "audio"
+        ],
+        "seconds": [
+          5.9,
+          6.3
         ]
       }
     },
@@ -417,7 +454,8 @@
         "error": [
           "http_error",
           "unsupported_source"
-        ]
+        ],
+        "message": "404"
       }
     },
     {
@@ -437,6 +475,27 @@
       }
     },
     {
+      "id": "html-page-audio",
+      "provider": "Web page",
+      "situation": "Page with an audio file",
+      "url": "https://commons.wikimedia.org/wiki/File:Example.ogg",
+      "expect": {
+        "kinds": [
+          "audio"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "audio"
+        ],
+        "seconds": [
+          5.9,
+          6.3
+        ]
+      }
+    },
+    {
       "id": "html-no-media",
       "provider": "Web page",
       "situation": "Page with no media",
@@ -444,7 +503,8 @@
       "expect": {
         "error": [
           "unsupported_source"
-        ]
+        ],
+        "message": "No files found"
       }
     }
   ]

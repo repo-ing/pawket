@@ -4,46 +4,47 @@ This page is the evidence behind the [supported-source table](GUIDE.md#what-work
 
 ## Provider compatibility
 
-Each row is one real public link. Pawket finds its files through the same local API the website uses, saves one as a background job, then opens the saved file with `ffprobe` and fully decodes it with FFmpeg. A row passes only when the file holds what the row expects: video with sound, video without sound, audio only, or a photo, at the right length. For links that should fail, such as deleted posts, protected accounts and DRM-protected videos, the row passes only when Pawket refuses with the right error code and a message a person can act on.
+Each row is one real public link. Pawket finds its files through the same local API the website uses, saves one as a background job, then opens the saved file with `ffprobe` and fully decodes it with FFmpeg. A row passes only when the file holds what the row expects: video with sound, video without sound, audio only, or a photo, at the right length. For links that should fail, such as deleted posts, protected accounts and DRM-protected videos, the row passes only when Pawket refuses with the right error code and a message that says why.
 
 **What the results mean**
 
 - **Pass**: Pawket did the right thing.
 - **Failed**: Pawket did the wrong thing. Treat it as a bug until shown otherwise.
 - **Blocked**: the site refused this network, for example with a bot check or "too many requests". Sites treat data-centre addresses, such as the weekly GitHub run, much more harshly than home connections. A blocked row says nothing about Pawket either way.
-- **Skipped**: the row needs FFmpeg or yt-dlp, and the run had neither.
+- **Skipped**: the row needs FFmpeg or yt-dlp, and the run didn't have it.
 
 **Route** is the part of Pawket that answered: `x` (Pawket's own X reader), `direct_https` (a direct file link), `html_media` (Pawket's own web page scan) or `ytdlp` (yt-dlp). This latest run was on the owner's Mac on a home connection:
 
 <!-- compat:begin -->
 Run on 2026-12-17 · pawket 0.3.6 · yt-dlp 2026.12.12 · ffmpeg 9.0.2 · macOS 26.5.1 arm64 · network: home broadband, macOS
 
-**22 of 22 passed**.
+**23 of 23 passed**.
 
 | Provider | Situation | Result | Route | Time | What was checked |
 | --- | --- | --- | --- | ---: | --- |
-| X | Video with sound | Pass | `x` | 0.7 s | 14 formats; saved h264 480×270 + aac, 9.3 s, 206.3 KB |
+| X | Video with sound | Pass | `x` | 0.9 s | 14 formats; saved h264 480×270 + aac, 9.3 s, 206.3 KB |
 | X | Video without sound | Pass | `x` | 1.1 s | 3 formats; saved h264 480×270, 60.0 s, 2.0 MB |
 | X | GIF | Pass | `x` | 0.6 s | 1 format; saved h264 320×320, 0.4 s, 10.9 KB |
 | X | Photo | Pass | `x` | 0.6 s | 1 format; saved mjpeg 1386×1415, 216.2 KB |
-| X | Protected account | Pass |  | 1.0 s | `source_unavailable`: X only shows this post to people who are signed in. You’re unable to view this post because this account owner limits who can view their posts. |
-| X | Deleted or missing post | Pass |  | 1.1 s | `source_unavailable`: That X post doesn’t exist, or it was deleted. |
+| X | Protected account | Pass |  | 1.2 s | `source_unavailable`: X only shows this post to people who are signed in. You’re unable to view this post because this account owner limits who can view their posts. |
+| X | Deleted or missing post | Pass |  | 1.0 s | `source_unavailable`: That X post doesn’t exist, or it was deleted. |
 | X | Post with no media | Pass |  | 1.1 s | `source_unavailable`: That X post has no video, GIF or photo to save. |
-| YouTube | Video with sound, several qualities | Pass | `ytdlp` | 3.9 s | 11 formats; saved h264 192×144 + aac, 19.1 s, 506.0 KB |
-| YouTube | Short, saved as MP3 | Pass | `ytdlp` | 2.8 s | 22 formats; saved mp3, 3.3 s, 54.1 KB |
-| YouTube | Audio only, original track | Pass | `ytdlp` | 2.6 s | 11 formats; saved opus, 19.0 s, 252.2 KB |
-| YouTube | Missing video | Pass |  | 1.8 s | `source_unavailable`: Couldn’t read that link: This video is unavailable |
-| Vimeo | Public video through the player | Pass | `ytdlp` | 2.6 s | 11 formats; saved h264 240×320 + aac, 35.3 s, 1.8 MB |
-| Vimeo | DRM-protected video | Pass | `ytdlp` | 3.1 s | 15 formats; saving refused with `source_unavailable`: This video is DRM-protected, so it can't be saved. |
-| SoundCloud | Audio track | Pass | `ytdlp` | 4.2 s | 7 formats; saved aac, 143.2 s, 1.7 MB |
-| TikTok | Video with sound | Pass | `ytdlp` | 3.6 s | 12 formats; saved h264 576×1024 + aac, 10.5 s, 3.0 MB |
-| Dailymotion | Video with sound | Pass | `ytdlp` | 4.8 s | 14 formats; saved aac + h264 512×288, 186.9 s, 10.9 MB |
-| Direct file | MP4 link | Pass | `direct_https` | 0.6 s | 8 formats; saved h264 320×176 + aac + aac, 10.0 s, 788.5 KB |
-| Direct file | MP3 link | Pass | `direct_https` | 0.6 s | 7 formats; saved mp3, 1.5 s, 28.9 KB |
+| YouTube | Video with sound, several qualities | Pass | `ytdlp` | 4.3 s | 11 formats; saved h264 192×144 + aac, 19.1 s, 506.0 KB |
+| YouTube | Short, saved as MP3 | Pass | `ytdlp` | 5.1 s | 22 formats; saved mp3, 3.3 s, 54.1 KB |
+| YouTube | Audio only, original track | Pass | `ytdlp` | 2.7 s | 11 formats; saved opus, 19.0 s, 252.2 KB |
+| YouTube | Missing video | Pass |  | 1.7 s | `source_unavailable`: Couldn’t read that link: This video is unavailable |
+| Vimeo | Public video through the player | Pass | `ytdlp` | 2.7 s | 11 formats; saved h264 240×320 + aac, 35.3 s, 1.8 MB |
+| Vimeo | DRM-protected video | Pass | `ytdlp` | 2.9 s | 15 formats; saving refused with `source_unavailable`: This video is DRM-protected, so it can't be saved. |
+| SoundCloud | Audio track | Pass | `ytdlp` | 3.6 s | 7 formats; saved aac, 143.2 s, 1.7 MB |
+| TikTok | Video with sound | Pass | `ytdlp` | 3.9 s | 12 formats; saved h264 576×1024 + aac, 10.5 s, 3.0 MB |
+| Dailymotion | Video with sound | Pass | `ytdlp` | 4.7 s | 14 formats; saved aac + h264 512×288, 186.9 s, 10.9 MB |
+| Direct file | MP4 link | Pass | `direct_https` | 0.4 s | 8 formats; saved h264 320×176 + aac + aac, 10.0 s, 788.5 KB |
+| Direct file | MP3 link | Pass | `direct_https` | 0.4 s | 7 formats; saved mp3, 1.5 s, 28.9 KB |
 | Direct file | Link that redirects to the file | Pass | `direct_https` | 1.3 s | 7 formats; saved vorbis, 6.1 s, 104.8 KB |
-| Direct file | File that does not exist | Pass |  | 1.3 s | `http_error`: That site answered with an error (404). The link may be wrong or private. |
-| Web page | Page with several video files | Pass | `ytdlp` | 1.2 s | 21 formats |
-| Web page | Page with no media | Pass |  | 0.8 s | `unsupported_source`: No files found on that page. Try a direct link to the video, audio or image. |
+| Direct file | File that does not exist | Pass |  | 1.2 s | `http_error`: That site answered with an error (404). The link may be wrong or private. |
+| Web page | Page with several video files | Pass | `ytdlp` | 1.1 s | 21 formats |
+| Web page | Page with an audio file | Pass | `ytdlp` | 2.6 s | 7 formats; saved mp3, 6.1 s, 137.6 KB |
+| Web page | Page with no media | Pass |  | 0.7 s | `unsupported_source`: No files found on that page. Try a direct link to the video, audio or image. |
 <!-- compat:end -->
 
 ### Rerun it
@@ -75,16 +76,17 @@ The rows live in [`scripts/compat/cases.json`](../scripts/compat/cases.json). Th
 }
 ```
 
-`expect` checks what Pawket found: `route`, `kinds`, `min_formats`, `min_heights` (distinct video qualities), `has_audio`, or `error` (the error codes a correct refusal uses). `save` picks a format (`first`, `smallest`, `quick-mp3` or `quick-original`) and checks the file: `streams` must match exactly, plus an optional `codec` and `seconds` range. A save that must be refused lists `error` instead. `requires` names `yt-dlp` or `ffmpeg` when a row needs them. The offline tests in `scripts/compat/test_checks.py` run in CI on every push and check the file's shape.
+`expect` checks what Pawket found: `route`, `kinds` (of the original files, not conversions), `min_formats`, `min_heights` (distinct video qualities), `has_audio`, or, for a link that must be refused, `error` (the right error codes) with `message` (a pattern the message must match). `save` picks a format (`first`, `smallest`, `quick-mp3` or `quick-original`) and checks the file: `streams` must match exactly, `seconds` is the allowed length range (required for anything but a photo), and `codec` is optional. A save that must be refused lists `error` and `message` instead. `requires` names `yt-dlp` or `ffmpeg` when a row needs them. The offline tests in `scripts/compat/test_checks.py` run in CI on every push and check the file's shape.
 
 Deterministic fixtures for Pawket's own X reader are in `crates/pawket-core/tests/fixtures/x/`. Unlike the live rows, they never change.
 
 ### Found by the first run
 
-The first run, on 17 December 2026, found two real problems:
+The first run, on 17 December 2026, found three real problems:
 
 - **Ogg files from Wikimedia didn't work.** Wikimedia serves `.ogg` files as `application/ogg`, the registered Ogg type, and Pawket didn't recognise it. It reported "No files found", or passed the link to yt-dlp, which Wikimedia then rate-limited. Fixed: `application/ogg` is now audio, or video for an `.ogv` link.
-- **Some Vimeo videos are now DRM-protected.** Vimeo lists the formats of video 76979871, then encrypts every stream, and yt-dlp only finds out when it saves. Pawket already explains that the video is DRM-protected when you save. The row now checks that refusal, and a different public Vimeo video checks that ordinary Vimeo saves still work.
+- **Some Vimeo videos are now DRM-protected.** Vimeo lists the formats of video 76979871, then encrypts every stream, and yt-dlp only finds out when it saves. Pawket already explains that the video is DRM-protected when you save. The row now checks that refusal and its wording, and a different public Vimeo video checks that ordinary Vimeo saves still work.
+- **Some audio files were offered as video.** yt-dlp's Wikimedia reader reports a height of 0 and no codec for audio files, and Pawket took any height as a picture. It offered "Best quality" video and a "no sound" version of a sound file. Fixed: a zero height no longer means video, and a file with no stated codec in an audio container (MP3, M4A, Ogg, Opus, FLAC, WAV and so on) is audio.
 
 ## Security checks
 

@@ -16,9 +16,7 @@ IMAGE_CODECS = {"mjpeg", "png", "webp", "gif", "bmp", "tiff", "av1_image"}
 # rather than that Pawket got the link wrong.
 BLOCKED_CODES = {"rate_limited"}
 BLOCKED_MESSAGE = re.compile(
-    r"not a bot|sign in to confirm|confirm you.re not|captcha|HTTP Error 403|blocked|unusual traffic",
-    re.IGNORECASE,
-)
+    r"not a bot|sign in to confirm|confirm you.re not|captcha|unusual traffic", re.IGNORECASE)
 # Codes worth one more attempt: the next try can plausibly differ.
 TRANSIENT_CODES = {"network_error", "rate_limited", "busy", "timeout"}
 CASE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -56,20 +54,35 @@ def validate_cases(document: dict[str, Any]) -> list[Case]:
                 raise ValueError(f"{name}: \"error\" is a list of error codes")
             if save:
                 raise ValueError(f"{name}: a case that expects an error cannot save a file")
+            check_message_pattern(name, expect)
         if save is not None:
             if save.get("pick") not in PICKS:
                 raise ValueError(f"{name}: save.pick must be one of {sorted(PICKS)}")
             if "error" in save:
-                if not save["error"] or set(save) - {"pick", "error"}:
-                    raise ValueError(f"{name}: a save that must fail lists only pick and error codes")
+                if not save["error"] or set(save) - {"pick", "error", "message"}:
+                    raise ValueError(f"{name}: a save that must fail lists pick, error codes and message")
+                check_message_pattern(name, save)
                 continue
             streams = save.get("streams")
             if not streams or not set(streams) <= STREAM_KINDS:
                 raise ValueError(f"{name}: save.streams lists video, audio or image")
             seconds = save.get("seconds")
+            if seconds is None and set(streams) != {"image"}:
+                raise ValueError(f"{name}: save.seconds is required, so a cut-short file fails")
             if seconds is not None and (len(seconds) != 2 or seconds[0] > seconds[1]):
                 raise ValueError(f"{name}: save.seconds is [lowest, highest]")
     return cases
+
+
+def check_message_pattern(name: str, rule: dict[str, Any]) -> None:
+    """An expected refusal names words its message must contain."""
+    pattern = rule.get("message")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f"{name}: an expected error needs \"message\", a pattern its text must match")
+    try:
+        re.compile(pattern)
+    except re.error as error:
+        raise ValueError(f"{name}: bad message pattern: {error}") from None
 
 
 def missing_tools(case: Case, available: set[str]) -> list[str]:
@@ -89,7 +102,7 @@ def check_inspection(case: Case, info: Info) -> list[str]:
     routes = expect.get("route")
     if routes and info.get("provider") not in routes:
         problems.append(f"route {info.get('provider')!r}, expected {' or '.join(routes)}")
-    kinds = {f.get("kind") for f in formats}
+    kinds = {f.get("kind") for f in originals(info)}
     for kind in expect.get("kinds", []):
         if kind not in kinds:
             problems.append(f"no {kind} format")
@@ -106,11 +119,14 @@ def check_inspection(case: Case, info: Info) -> list[str]:
     return problems
 
 
-def check_error(expected: list[str] | None, code: str | None, message: str) -> tuple[str, list[str]]:
-    """Status and problems for a step the engine refused, given the codes it
-    should have refused with (None when it should have succeeded)."""
-    if expected and code in expected:
-        return "pass", []
+def check_error(rule: dict[str, Any] | None, code: str | None, message: str) -> tuple[str, list[str]]:
+    """Status and problems for a step the engine refused. `rule` holds the
+    codes (`error`) and the message pattern (`message`) a correct refusal
+    has; None when the step should have succeeded."""
+    if rule and code in rule.get("error", []):
+        if re.search(rule.get("message", ""), message or "", re.IGNORECASE):
+            return "pass", []
+        return "fail", [f"`{code}` is right, but the message does not match /{rule.get('message')}/: {message}"]
     if code in BLOCKED_CODES or BLOCKED_MESSAGE.search(message or ""):
         return "blocked", [f"{code}: {message}"]
     return "fail", [f"{code}: {message}"]

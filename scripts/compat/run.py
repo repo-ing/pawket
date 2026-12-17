@@ -5,11 +5,12 @@ Python 3.10+, standard library only. Starts `pawket serve`, then for each
 case in cases.json finds the link's files through the local API, saves the
 chosen one as a background job, and checks the file with ffprobe (and a full
 FFmpeg decode). Results go to a new directory as results.json and matrix.md;
---write-doc also refreshes the generated block of docs/COMPATIBILITY.md.
+--write-doc also refreshes the generated block of docs/RELIABILITY.md.
 
 Statuses: pass; fail (Pawket did the wrong thing); blocked (the provider
 refused this network, e.g. a bot check or HTTP 429); skipped (a required
-media tool is not configured). Exit code 1 when anything failed.
+media tool is not configured). Exit code 1 when anything failed, 2 when the
+run could not start.
 """
 
 from __future__ import annotations
@@ -112,8 +113,8 @@ def attempt(app: PawketApp, case: dict[str, Any], args: argparse.Namespace, dire
     try:
         info = app.api("/v1/inspect", {"url": case["url"]}, timeout=args.inspect_timeout)
     except ApiError as error:
-        result["status"], result["problems"] = checks.check_error(
-            case["expect"].get("error"), error.code, error.message)
+        rule = case["expect"] if "error" in case["expect"] else None
+        result["status"], result["problems"] = checks.check_error(rule, error.code, error.message)
         result.update(error_code=error.code, seconds=time.monotonic() - started)
         if result["status"] == "pass":
             result["evidence"] = f"`{error.code}`: {error.message}"
@@ -125,17 +126,18 @@ def attempt(app: PawketApp, case: dict[str, Any], args: argparse.Namespace, dire
     if plan and not problems:
         try:
             path = save(app, case, checks.choose_format(info, plan["pick"]), directory, args.save_timeout)
-            if "error" in plan:
-                path.unlink()
-                raise RuntimeError(f"saved a file, expected {' or '.join(plan['error'])}")
-            facts = probe(path, args)
-            problems += checks.check_saved(plan, facts)
-            if facts.get("decode_ok") is False:
-                problems.append("the file did not decode cleanly")
-            evidence.append(f"saved {checks.describe_file(facts, path.stat().st_size)}")
-            path.unlink()  # Keep the results directory small; the evidence is recorded.
+            try:
+                if "error" in plan:
+                    raise RuntimeError(f"saved a file, expected {' or '.join(plan['error'])}")
+                facts = probe(path, args)
+                problems += checks.check_saved(plan, facts)
+                if facts.get("decode_ok") is False:
+                    problems.append("the file did not decode cleanly")
+                evidence.append(f"saved {checks.describe_file(facts, path.stat().st_size)}")
+            finally:
+                path.unlink(missing_ok=True)  # Keep results small; the evidence is recorded.
         except ApiError as error:
-            status, more = checks.check_error(plan.get("error"), error.code, error.message)
+            status, more = checks.check_error(plan if "error" in plan else None, error.code, error.message)
             if status == "pass":
                 evidence.append(f"saving refused with `{error.code}`: {error.message}")
             result.update(status=status, problems=problems + more, error_code=error.code,
@@ -159,7 +161,7 @@ def run_case(app: PawketApp, case: dict[str, Any], args: argparse.Namespace, dir
             first = result
             result = attempt(app, case, args, directory)
             result["first_attempt"] = {key: first.get(key) for key in ("status", "error_code", "problems")}
-    except (TimeoutError, subprocess.SubprocessError, OSError, RuntimeError, ValueError) as error:
+    except Exception as error:  # One broken row must not lose the report for the others.
         result = {**{key: case[key] for key in ("id", "provider", "situation", "url")},
                   "status": "fail", "problems": [f"{type(error).__name__}: {error}"[:500]]}
     return result
@@ -179,6 +181,8 @@ def write_json(path: Path, value: Any) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.write_doc and args.only:
+        raise ValueError("--write-doc publishes the whole matrix; drop --only")
     cases = load_cases(args.cases, args.only)
     if args.dry_run:
         for case in cases:
@@ -230,6 +234,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"The compatibility run could not start: {error}", file=sys.stderr)
         sys.exit(2)

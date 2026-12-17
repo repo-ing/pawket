@@ -24,7 +24,8 @@ VIDEO_CASE = {
 }
 ERROR_CASE = {
     "id": "gone", "provider": "Example", "situation": "Deleted post",
-    "url": "https://media.example.org/gone", "expect": {"error": ["source_unavailable"]},
+    "url": "https://media.example.org/gone",
+    "expect": {"error": ["source_unavailable"], "message": "doesn.t exist"},
 }
 INFO = {"provider": "x", "formats": [
     {"id": "big", "kind": "video", "height": 1080, "size_bytes": 9_000_000, "has_audio": True},
@@ -56,7 +57,9 @@ class CaseFileTest(unittest.TestCase):
             (document(dict(VIDEO_CASE, requires=["vlc"])), "requirement"),
             (document(dict(VIDEO_CASE, save={"pick": "best", "streams": ["video"]})), "save.pick"),
             (document(dict(VIDEO_CASE, save={"pick": "first", "error": ["x"], "streams": ["video"]})),
-             "only pick and error"),
+             "pick, error codes and message"),
+            (document(dict(ERROR_CASE, expect={"error": ["source_unavailable"]})), "needs \"message\""),
+            (document(dict(VIDEO_CASE, save={"pick": "first", "streams": ["audio"]})), "seconds is required"),
         ]:
             with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
                 checks.validate_cases(broken)
@@ -79,11 +82,27 @@ class InspectionTest(unittest.TestCase):
         self.assertIn("expected source_unavailable", checks.check_inspection(ERROR_CASE, INFO)[0])
 
     def test_errors_are_pass_blocked_or_fail(self):
-        self.assertEqual(checks.check_error(["source_unavailable"], "source_unavailable", "gone")[0], "pass")
+        rule = ERROR_CASE["expect"]
+        self.assertEqual(checks.check_error(rule, "source_unavailable", "It doesn't exist")[0], "pass")
         self.assertEqual(checks.check_error(None, "rate_limited", "slow down")[0], "blocked")
         self.assertEqual(checks.check_error(None, "source_unavailable",
                                             "Sign in to confirm you're not a bot")[0], "blocked")
         self.assertEqual(checks.check_error(None, "unsupported_source", "no files")[0], "fail")
+
+    def test_the_right_code_with_the_wrong_message_fails(self):
+        # A deleted video must not pass a row about DRM just because the code matches.
+        status, problems = checks.check_error({"error": ["source_unavailable"], "message": "DRM"},
+                                              "source_unavailable", "This video was deleted")
+        self.assertEqual(status, "fail")
+        self.assertIn("does not match /DRM/", problems[0])
+
+    def test_a_plain_403_is_a_failure_not_a_block(self):
+        self.assertEqual(checks.check_error(None, "http_error", "HTTP Error 403: Forbidden")[0], "fail")
+
+    def test_conversions_do_not_count_as_kinds_the_source_has(self):
+        video_only = {"formats": [{"id": "v", "kind": "video"}, {"id": "m", "kind": "audio", "conversion": "mp3"}]}
+        case = dict(VIDEO_CASE, expect={"kinds": ["audio"]})
+        self.assertEqual(checks.check_inspection(case, video_only), ["no audio format"])
 
 
 class FormatChoiceTest(unittest.TestCase):
@@ -177,11 +196,34 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("doesn't exist", result["evidence"])
 
     def test_a_transient_failure_is_retried_once(self):
-        app = FakeApp([api_error("network_error"), api_error("source_unavailable")])
+        app = FakeApp([api_error("network_error"), api_error("source_unavailable", "It doesn't exist")])
         with patch.object(run.time, "sleep"):
             result = run.run_case(app, ERROR_CASE, self.ARGS, Path("."), set())
         self.assertEqual((result["status"], app.calls), ("pass", 2))
         self.assertEqual(result["first_attempt"]["error_code"], "network_error")
+
+    def test_an_unexpected_crash_fails_one_row_instead_of_the_run(self):
+        app = FakeApp([KeyError("jobs")])
+        result = run.run_case(app, ERROR_CASE, self.ARGS, Path("."), set())
+        self.assertEqual(result["status"], "fail")
+        self.assertIn("KeyError", result["problems"][0])
+
+    def test_the_saved_file_is_removed_even_when_checking_it_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "clip.mp4"
+
+            def fake_save(*_):
+                saved.write_bytes(b"x")
+                return saved
+
+            with patch.object(run, "save", fake_save), patch.object(run, "probe", side_effect=OSError("ffprobe")):
+                result = run.run_case(FakeApp([INFO]), VIDEO_CASE, self.ARGS, Path(directory), set())
+            self.assertEqual(result["status"], "fail")
+            self.assertFalse(saved.exists())
+
+    def test_publishing_a_partial_run_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "drop --only"):
+            run.main(["--only", "x-gif", "--write-doc", "docs/RELIABILITY.md", "--output", "unused"])
 
     def test_missing_tools_skip_without_calling_the_app(self):
         app = FakeApp([])
@@ -189,7 +231,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((result["status"], app.calls), ("skipped", 0))
 
     def test_a_save_that_must_fail_but_succeeds_is_a_failure(self):
-        case = dict(VIDEO_CASE, save={"pick": "smallest", "error": ["source_unavailable"]})
+        case = dict(VIDEO_CASE, save={"pick": "smallest", "error": ["source_unavailable"], "message": "DRM"})
         with tempfile.TemporaryDirectory() as directory:
             saved = Path(directory) / "clip.mp4"
 
@@ -203,7 +245,7 @@ class RunnerTest(unittest.TestCase):
             self.assertFalse(saved.exists())
 
     def test_a_refused_save_that_was_expected_passes(self):
-        case = dict(VIDEO_CASE, save={"pick": "smallest", "error": ["source_unavailable"]})
+        case = dict(VIDEO_CASE, save={"pick": "smallest", "error": ["source_unavailable"], "message": "DRM"})
         with patch.object(run, "save", side_effect=api_error("source_unavailable", "DRM-protected")):
             result = run.attempt(FakeApp([INFO]), case, self.ARGS, Path("."))
         self.assertEqual(result["status"], "pass")
