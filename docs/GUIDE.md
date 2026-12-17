@@ -128,6 +128,16 @@ pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
 - **Vimeo without a login:** Vimeo links go through Vimeo's public embeddable player (`player.vimeo.com`), which still serves logged-out visitors. Videos Vimeo encrypts for that player are refused as DRM.
 - **Not supported:** DRM and live streams.
 
+### Keeping yt-dlp up to date
+
+Sites change often, and an old yt-dlp stops working with them. When Pawket finds yt-dlp by itself (the copy in the Mac app or Windows installer, or one on your PATH), it keeps a newer copy current in its own folder:
+
+- **When:** at startup and then at most once a day while it runs, and again after a yt-dlp run fails if it hasn't looked in the last 30 minutes. A check that can't reach GitHub is tried again after 15 minutes.
+- **What:** the newest release from [yt-dlp's GitHub releases](https://github.com/yt-dlp/yt-dlp/releases), only when it's newer than the copy in use. The download must match the `SHA2-256SUMS` file published with that release, and must answer `--version` before Pawket uses it. A running Pawket switches to the new copy for the next save; saves already running finish on the old one.
+- **Where:** `~/Library/Application Support/Pawket/yt-dlp` on macOS, `%LOCALAPPDATA%\Pawket\yt-dlp` on Windows, `~/.local/share/pawket/yt-dlp` on Linux. Each version gets its own folder and `state.json` names the current one, so an interrupted update never replaces a working copy. The current and previous versions are kept.
+- **Fallback:** the copy Pawket found is never changed. If the updated copy won't run, Pawket uses the found one again and fetches a fresh update.
+- **Turn it off:** pass `--no-yt-dlp-update` or set `PAWKET_NO_YTDLP_UPDATE=true`. An explicit `--yt-dlp` path or `--no-detect` is always used as given and never updated, and Pawket never downloads yt-dlp on a computer where it found none.
+
 ## Chrome extension
 
 The repository includes a ready-to-load `extension` directory with the compiled WASM asset. It has not been submitted to the Chrome Web Store.

@@ -4,10 +4,13 @@ mod jobs;
 mod mcp;
 mod server;
 mod tools;
+mod ytdlp_update;
 
 use clap::{Parser, Subcommand};
 use pawket_core::{CookieSource, Engine};
-use std::{net::IpAddr, path::PathBuf};
+use std::{net::IpAddr, path::PathBuf, sync::Arc};
+use url::Url;
+use ytdlp_update::Updater;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +45,32 @@ struct Cli {
     /// Don't look for FFmpeg and yt-dlp on PATH; use only the paths given.
     #[arg(long, global = true, env = "PAWKET_NO_DETECT")]
     no_detect: bool,
+    /// Don't update yt-dlp. Otherwise, when Pawket finds yt-dlp, it keeps a
+    /// current copy in its own folder (checked at most daily, and soon after a
+    /// yt-dlp run fails) and falls back to the found copy if that one fails.
+    #[arg(
+        long = "no-yt-dlp-update",
+        global = true,
+        env = "PAWKET_NO_YTDLP_UPDATE"
+    )]
+    no_ytdlp_update: bool,
+    /// Where Pawket keeps the yt-dlp it updates.
+    #[arg(
+        long = "yt-dlp-dir",
+        global = true,
+        env = "PAWKET_YTDLP_DIR",
+        hide = true
+    )]
+    ytdlp_dir: Option<PathBuf>,
+    /// Fetch yt-dlp updates from this mirror of its GitHub releases.
+    #[arg(
+        long = "yt-dlp-releases",
+        global = true,
+        env = "PAWKET_YTDLP_RELEASES",
+        hide = true,
+        value_parser = releases_url
+    )]
+    ytdlp_releases: Option<Url>,
     #[command(subcommand)]
     command: Command,
 }
@@ -107,22 +136,30 @@ async fn main() -> anyhow::Result<()> {
         },
         (None, None) => engine,
     };
-    let engine = match (cli.ytdlp.clone(), detect("yt-dlp")) {
-        (Some(executable), _) => engine.with_ytdlp(executable).await?,
-        (None, Some(found)) => match engine.clone().with_ytdlp(found.clone()).await {
-            Ok(engine) => {
-                setup.push(format!("yt-dlp: {}", found.display()));
-                engine
+    // An explicit --yt-dlp is used as given and never replaced.
+    let updater = (cli.ytdlp.is_none() && !cli.no_detect && !cli.no_ytdlp_update)
+        .then(|| {
+            let dir = cli.ytdlp_dir.clone().or_else(ytdlp_update::default_dir)?;
+            let updater = Updater::new(dir, ytdlp_update::this_asset()?);
+            Some(match cli.ytdlp_releases.clone() {
+                Some(mirror) => updater.with_releases(mirror),
+                None => updater,
+            })
+        })
+        .flatten();
+    let found = detect("yt-dlp");
+    let updated = updater.as_ref().and_then(Updater::installed);
+    // Only keep yt-dlp current where the computer has one to begin with.
+    let updater = updater.filter(|_| found.is_some() || updated.is_some());
+    let engine = match cli.ytdlp.clone() {
+        Some(executable) => engine.with_ytdlp(executable).await?,
+        None => {
+            let (engine, broken) = choose_ytdlp(engine, found, updated, &mut setup).await;
+            if let (Some(version), Some(updater)) = (broken, &updater) {
+                let _ = updater.discard(&version);
             }
-            Err(_) => {
-                setup.push(format!(
-                    "yt-dlp at {} didn't run; more sites are off",
-                    found.display()
-                ));
-                engine
-            }
-        },
-        (None, None) => engine,
+            engine
+        }
     };
     let engine = match (cli.cookies_from_browser, cli.cookies) {
         (Some(browser), _) => engine.with_cookies(CookieSource::browser(&browser)?)?,
@@ -152,13 +189,99 @@ async fn main() -> anyhow::Result<()> {
             for line in &setup {
                 eprintln!("{line}");
             }
+            if let Some(updater) = updater {
+                ytdlp_update::spawn(engine.clone(), Arc::new(updater));
+            }
             server::run(engine, host, port, output, assets, open).await?
         }
-        Command::Mcp { output } => mcp::run(engine, output).await?,
+        Command::Mcp { output } => {
+            if let Some(updater) = updater {
+                ytdlp_update::spawn(engine.clone(), Arc::new(updater));
+            }
+            mcp::run(engine, output).await?
+        }
         Command::Capabilities => println!(
             "{}",
             serde_json::to_string_pretty(&server::capabilities(&engine))?
         ),
     }
     Ok(())
+}
+
+/// Use the newer of the yt-dlp found on PATH (often the one that shipped
+/// with Pawket) and the copy the updater installed. Either one that fails
+/// to run is skipped in favour of the other. Also returns the version of
+/// an updated copy that didn't run.
+async fn choose_ytdlp(
+    engine: Engine,
+    found: Option<PathBuf>,
+    updated: Option<(PathBuf, String)>,
+    setup: &mut Vec<String>,
+) -> (Engine, Option<String>) {
+    let try_path = |path: Option<PathBuf>| {
+        let engine = engine.clone();
+        async move {
+            match path {
+                Some(path) => Some(engine.with_ytdlp(path).await),
+                None => None,
+            }
+        }
+    };
+    let (shipped, newer) = tokio::join!(
+        try_path(found.clone()),
+        try_path(updated.as_ref().map(|(path, _)| path.clone()))
+    );
+    let version = |engine: &Engine| engine.ytdlp_version().unwrap_or_default();
+    let broken = match &newer {
+        Some(Err(_)) => updated.as_ref().map(|(_, version)| version.clone()),
+        _ => None,
+    };
+    let engine = match (shipped, newer) {
+        (shipped, Some(Ok(newer)))
+            if shipped.as_ref().is_none_or(|shipped| match shipped {
+                Ok(shipped) => ytdlp_update::is_newer(&version(&newer), &version(shipped)),
+                Err(_) => true,
+            }) =>
+        {
+            if let Some((path, _)) = &updated {
+                setup.push(format!("yt-dlp: {} (updated)", path.display()));
+            }
+            newer
+        }
+        (Some(Ok(shipped)), newer) => {
+            if let (Some(Err(_)), Some((path, _))) = (&newer, &updated) {
+                setup.push(format!(
+                    "The updated yt-dlp at {} didn't run; using the one Pawket found",
+                    path.display()
+                ));
+            }
+            if let Some(path) = &found {
+                setup.push(format!("yt-dlp: {}", path.display()));
+            }
+            shipped
+        }
+        _ => {
+            if let Some(path) = &found {
+                setup.push(format!(
+                    "yt-dlp at {} didn't run; more sites are off until an update installs",
+                    path.display()
+                ));
+            }
+            engine
+        }
+    };
+    (engine, broken)
+}
+
+/// A releases mirror must use HTTPS, except on this computer.
+fn releases_url(value: &str) -> Result<Url, String> {
+    let mut url = Url::parse(value).map_err(|error| error.to_string())?;
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        return Err("use an https:// address".into());
+    }
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Ok(url)
 }

@@ -26,11 +26,13 @@ use proxy::GuardProxy;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
+    sync::Notify,
     time::timeout,
 };
 use url::Url;
@@ -62,10 +64,64 @@ const ISOLATION: [&str; 2] = ["--ignore-config", "--no-plugin-dirs"];
 /// A checked yt-dlp executable.
 #[derive(Clone, Debug)]
 pub(crate) struct Backend {
-    worker: std::sync::Arc<worker::AudioWorker>,
+    worker: Arc<worker::AudioWorker>,
     executable: PathBuf,
     version: String,
     cookies: Option<CookieSource>,
+    failures: Arc<Notify>,
+}
+
+/// The engine's yt-dlp, shared by its clones so a newer executable can be
+/// switched in while the server runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Slot {
+    current: Arc<RwLock<Option<Backend>>>,
+    failures: Arc<Notify>,
+}
+
+impl Slot {
+    /// A snapshot of the current backend. Runs keep the snapshot they
+    /// started with, so a switch never changes a run halfway.
+    pub(crate) fn get(&self) -> Option<Backend> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A slot that no longer shares its backend with this one's clones,
+    /// for the engine's builder methods.
+    pub(crate) fn detached(&self, backend: Option<Backend>) -> Self {
+        let backend = backend.map(|backend| self.adopt(backend));
+        Self {
+            current: Arc::new(RwLock::new(backend)),
+            failures: self.failures.clone(),
+        }
+    }
+
+    /// Switch every clone to `backend`, keeping the configured logins.
+    pub(crate) fn replace(&self, backend: Backend) {
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let backend = match current.as_ref().and_then(Backend::cookies) {
+            Some(cookies) => backend.with_cookies(cookies.clone()),
+            None => backend,
+        };
+        *current = Some(self.adopt(backend));
+    }
+
+    pub(crate) fn failures(&self) -> Arc<Notify> {
+        self.failures.clone()
+    }
+
+    fn adopt(&self, backend: Backend) -> Backend {
+        Backend {
+            failures: self.failures.clone(),
+            ..backend
+        }
+    }
 }
 
 impl Backend {
@@ -77,6 +133,10 @@ impl Backend {
 
     pub(crate) fn version(&self) -> &str {
         &self.version
+    }
+
+    pub(crate) fn executable(&self) -> &Path {
+        &self.executable
     }
 
     /// Sign runs in with these cookies.
@@ -92,6 +152,8 @@ impl Backend {
     }
 
     fn error_from(&self, stderr: &[u8]) -> PawketError {
+        // A run that fails may need a newer yt-dlp; let the app look.
+        self.failures.notify_one();
         parse::error_from(&String::from_utf8_lossy(stderr), self.cookies.is_some())
     }
 
@@ -134,6 +196,7 @@ pub(crate) async fn check_executable(executable: PathBuf) -> Result<Backend> {
         executable,
         version: String::new(),
         cookies: None,
+        failures: Default::default(),
     };
     let mut command = backend.base_command();
     command.arg("--version").kill_on_drop(true);
@@ -495,6 +558,77 @@ mod tests {
     async fn an_empty_work_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(finished_file(dir.path()).await.is_err());
+    }
+
+    #[cfg(unix)]
+    fn fake_ytdlp(dir: &Path, version: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("yt-dlp-{version}"));
+        std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switched_yt_dlp_reaches_every_clone_and_keeps_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new()
+            .unwrap()
+            .with_ytdlp(fake_ytdlp(dir.path(), "2026.11.23"))
+            .await
+            .unwrap()
+            .with_cookies(CookieSource::browser("firefox").unwrap())
+            .unwrap();
+        let serving = engine.clone();
+        let version = engine
+            .replace_ytdlp(fake_ytdlp(dir.path(), "2026.12.12"))
+            .await
+            .unwrap();
+        assert_eq!(version, "2026.12.12");
+        assert_eq!(serving.ytdlp_version().as_deref(), Some("2026.12.12"));
+        assert_eq!(serving.cookies_kind().as_deref(), Some("firefox"));
+        // A copy that doesn't run changes nothing.
+        let broken = dir.path().join("broken");
+        std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(engine.replace_ytdlp(broken).await.is_err());
+        assert_eq!(serving.ytdlp_version().as_deref(), Some("2026.12.12"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builder_calls_on_a_clone_leave_the_original_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = crate::Engine::new()
+            .unwrap()
+            .with_ytdlp(fake_ytdlp(dir.path(), "2026.11.23"))
+            .await
+            .unwrap();
+        let other = original
+            .clone()
+            .with_ytdlp(fake_ytdlp(dir.path(), "2026.12.12"))
+            .await
+            .unwrap();
+        assert_eq!(original.ytdlp_version().as_deref(), Some("2026.11.23"));
+        assert_eq!(other.ytdlp_version().as_deref(), Some("2026.12.12"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_run_wakes_the_failure_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new()
+            .unwrap()
+            .with_ytdlp(fake_ytdlp(dir.path(), "2026.11.23"))
+            .await
+            .unwrap();
+        let failures = engine.ytdlp_failures();
+        let backend = engine.ytdlp.get().unwrap();
+        let error = backend.error_from(b"ERROR: [youtube] abc: Unable to extract nsig");
+        assert_eq!(error.code(), "source_unavailable");
+        timeout(Duration::from_secs(1), failures.notified())
+            .await
+            .expect("the failure signal fired");
     }
 
     fn live_backend() -> Option<PathBuf> {

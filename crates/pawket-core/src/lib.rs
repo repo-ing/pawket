@@ -235,7 +235,7 @@ pub struct Engine {
     ffmpeg: Option<PathBuf>,
     encoders: convert::Encoders,
     youtube_preview: bool,
-    ytdlp: Option<ytdlp::Backend>,
+    ytdlp: ytdlp::Slot,
 }
 
 impl Engine {
@@ -244,7 +244,7 @@ impl Engine {
             ffmpeg: None,
             encoders: convert::Encoders::default(),
             youtube_preview: false,
-            ytdlp: None,
+            ytdlp: ytdlp::Slot::default(),
         })
     }
 
@@ -271,35 +271,63 @@ impl Engine {
     /// Use a local yt-dlp executable for sites, streams and playlists the
     /// built-in providers do not cover.
     pub async fn with_ytdlp(mut self, executable: PathBuf) -> Result<Self> {
-        self.ytdlp = Some(ytdlp::check_executable(executable).await?);
+        let backend = ytdlp::check_executable(executable).await?;
+        self.ytdlp = self.ytdlp.detached(Some(backend));
         Ok(self)
+    }
+
+    /// Switch every clone of this engine to another yt-dlp executable, for
+    /// example a newer copy the updater installed. Runs already started
+    /// keep the old one; logins carry over. On error nothing changes.
+    /// Returns the new version.
+    pub async fn replace_ytdlp(&self, executable: PathBuf) -> Result<String> {
+        let backend = ytdlp::check_executable(executable).await?;
+        let version = backend.version().to_string();
+        self.ytdlp.replace(backend);
+        Ok(version)
+    }
+
+    /// The configured yt-dlp executable, when one is configured.
+    pub fn ytdlp_executable(&self) -> Option<PathBuf> {
+        self.ytdlp
+            .get()
+            .map(|backend| backend.executable().to_path_buf())
+    }
+
+    /// Wakes once after one or more yt-dlp runs exit with an error, for
+    /// example so the application can look for a newer yt-dlp.
+    pub fn ytdlp_failures(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.ytdlp.failures()
     }
 
     /// Sign yt-dlp runs in with a browser session or cookies file, so
     /// private, members-only and login-gated media can be saved.
     pub fn with_cookies(mut self, source: CookieSource) -> Result<Self> {
-        let backend = self.ytdlp.take().ok_or_else(|| {
+        let backend = self.ytdlp.get().ok_or_else(|| {
             PawketError::CookiesUnavailable("logins need the yt-dlp backend (--yt-dlp).".into())
         })?;
-        self.ytdlp = Some(backend.with_cookies(source));
+        self.ytdlp = self.ytdlp.detached(Some(backend.with_cookies(source)));
         Ok(self)
     }
 
     /// Which login source is configured: a browser name or "file".
     pub fn cookies_kind(&self) -> Option<String> {
         self.ytdlp
+            .get()
             .as_ref()
             .and_then(ytdlp::Backend::cookies)
             .map(CookieSource::kind)
     }
 
     /// Version of the configured yt-dlp, when one is configured.
-    pub fn ytdlp_version(&self) -> Option<&str> {
-        self.ytdlp.as_ref().map(ytdlp::Backend::version)
+    pub fn ytdlp_version(&self) -> Option<String> {
+        self.ytdlp
+            .get()
+            .map(|backend| backend.version().to_string())
     }
 
     pub async fn warm_audio(&self) {
-        if let Some(backend) = &self.ytdlp {
+        if let Some(backend) = self.ytdlp.get() {
             backend.warm_audio().await;
         }
     }
@@ -319,7 +347,7 @@ impl Engine {
             return Err(PawketError::ConverterUnavailable);
         }
         let source = network::validate_url(input)?;
-        if self.ytdlp.is_some() && youtube::video_id(&source).is_some() {
+        if self.ytdlp.get().is_some() && youtube::video_id(&source).is_some() {
             let base = MediaFormat {
                 url: source.to_string(),
                 kind: MediaKind::Audio,
@@ -397,9 +425,10 @@ impl Engine {
 
     async fn inspect_originals(&self, input: &str) -> Result<MediaInfo> {
         let source = network::validate_url(input)?;
+        let backend = self.ytdlp.get();
         if let Some(post_id) = x::post_id(&source) {
             let native = x::inspect(&source, &post_id).await;
-            return match (&native, &self.ytdlp) {
+            return match (&native, &backend) {
                 (Err(_), Some(backend)) => ytdlp::inspect(backend, &source, self.abilities())
                     .await
                     .map(|(info, _)| info)
@@ -407,7 +436,7 @@ impl Engine {
                 _ => native,
             };
         }
-        let Some(backend) = &self.ytdlp else {
+        let Some(backend) = &backend else {
             return self.inspect_native(source).await;
         };
         if backend.cookies().is_none() {
@@ -513,9 +542,9 @@ impl Engine {
         progress: &Progress,
     ) -> Result<DownloadResult> {
         if info.provider == ytdlp::PROVIDER {
-            let backend = self.ytdlp.as_ref().ok_or(PawketError::FormatUnavailable)?;
+            let backend = self.ytdlp.get().ok_or(PawketError::FormatUnavailable)?;
             return ytdlp::download(
-                backend,
+                &backend,
                 self.ffmpeg.as_deref(),
                 info,
                 format,
