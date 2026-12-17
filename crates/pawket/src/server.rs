@@ -34,6 +34,11 @@ use uuid::Uuid;
 
 const INDEX: &str = include_str!("../../../web/index.html");
 const STYLE: &str = include_str!("../../../web/style.css");
+/// Lets a browser install the page as an app, which then appears in the
+/// system share sheet (Windows, Android, ChromeOS) and hands links to "/".
+const MANIFEST: &str = include_str!("../../../web/manifest.webmanifest");
+const ICON_192: &[u8] = include_bytes!("../../../web/icons/pawket-192.png");
+const ICON_512: &[u8] = include_bytes!("../../../web/icons/pawket-512.png");
 const BOOTSTRAP: &str = include_str!("../../../web/bootstrap.js");
 const BROWSER_JS: &str = include_str!("../../../web/pkg/pawket_browser.js");
 const BROWSER_WASM: &[u8] = include_bytes!("../../../web/pkg/pawket_browser_bg.wasm");
@@ -266,6 +271,18 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
     assets
         .route("/", get(index))
         .route("/style.css", get(style))
+        .route(
+            "/manifest.webmanifest",
+            get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], MANIFEST) }),
+        )
+        .route(
+            "/icons/pawket-192.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_192) }),
+        )
+        .route(
+            "/icons/pawket-512.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_512) }),
+        )
         .route("/health", get(|| async { Json(json!({"status":"ok", "version":env!("CARGO_PKG_VERSION"), "providers":pawket_core::PROVIDERS})) }))
         .route("/v1/capabilities", get(|State(state): State<AppState>| async move {
                 Json(capabilities(&state.engine))
@@ -367,6 +384,20 @@ fn response_headers(mut response: Response, allowed_origin: Option<&str>) -> Res
     response
 }
 
+/// A link handed to the page by another website. The address bar, share
+/// sheets and the desktop app send `none`; browsers too old to say are let
+/// through, as a lookup saves nothing.
+fn shared_from_another_site(request: &Request) -> bool {
+    let site = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok());
+    request.method() == Method::GET
+        && request.uri().path() == "/"
+        && request.uri().query().is_some_and(|query| !query.is_empty())
+        && matches!(site, Some("cross-site" | "same-site"))
+}
+
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let raw_origin = request.headers().get(header::ORIGIN);
     let origin = raw_origin.and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -409,6 +440,13 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
                 "origin_denied",
                 "This origin is not allowed.",
             ),
+            None,
+        );
+    }
+    if shared_from_another_site(&request) {
+        // Load the page without the link: another site may not start lookups.
+        return response_headers(
+            (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response(),
             None,
         );
     }
@@ -1442,6 +1480,84 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["network"].is_string());
         assert_eq!(body["entries"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn another_site_cannot_make_the_page_look_a_link_up() {
+        let (_directory, _state, router) = fixture().await;
+        let shared = "/?url=https%3A%2F%2Fexample.com%2Fa.mp3";
+        let fetch = |site: Option<&'static str>| {
+            let mut request = request(Method::GET, shared, None, None, "");
+            if let Some(site) = site {
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-site", HeaderValue::from_static(site));
+            }
+            router.clone().oneshot(request)
+        };
+        let response = fetch(Some("cross-site")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/");
+        let response = fetch(Some("same-site")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        // The address bar, a share sheet, the desktop app and old browsers.
+        for site in [Some("none"), Some("same-origin"), None] {
+            let response = fetch(site).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{site:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_can_be_installed_and_receive_shared_links() {
+        let (_directory, _state, router) = fixture().await;
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/manifest.webmanifest",
+                None,
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/manifest+json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest["share_target"]["action"], "/");
+        assert_eq!(manifest["share_target"]["params"]["url"], "url");
+        for icon in manifest["icons"].as_array().unwrap() {
+            let path = icon["src"].as_str().unwrap();
+            let response = router
+                .clone()
+                .oneshot(request(Method::GET, path, None, None, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(bytes.starts_with(b"\x89PNG"), "{path}");
+        }
+        // A shared link arrives as a query on the page itself.
+        let page = router
+            .oneshot(request(
+                Method::GET,
+                "/?url=https%3A%2F%2Fexample.com%2Fv",
+                None,
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
     }
 
     #[tokio::test]

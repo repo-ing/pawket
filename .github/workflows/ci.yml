@@ -30,6 +30,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/common -p 'test_*.py'
           python3 -m unittest discover -s scripts/compat -p 'test_*.py'
+          python3 -m unittest discover -s scripts/release -p 'test_mac_app.py'
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
       - name: Tests
@@ -95,9 +96,11 @@ jobs:
           # Test tooling lives outside the product; Pawket does not require Node.
           npm install --prefix "$RUNNER_TEMP/pawket-browser-test" --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright@1.62.1
           node "$RUNNER_TEMP/pawket-browser-test/node_modules/playwright/cli.js" install --with-deps chromium
-      - name: Exercise job controls on both surfaces
-        timeout-minutes: 3
+      - name: Exercise job controls, drops, pastes and notices
+        timeout-minutes: 5
         env:
           NODE_PATH: ${{ runner.temp }}/pawket-browser-test/node_modules
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pawket-test-browsers
-        run: node scripts/tests/browser-jobs.cjs
+        run: |
+          node scripts/tests/browser-jobs.cjs
+          node scripts/tests/browser-arrivals.cjs

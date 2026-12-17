@@ -232,6 +232,8 @@ h1 {
 /* Downloads in progress */
 .jobs { border-top: 1px solid var(--line); }
 .jobs-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 0 18px; }
+.jobs-actions { display: flex; gap: 4px; }
+.ghost-button[aria-pressed="true"] { color: var(--accent); }
 .jobs h2 { font-size: 13px; font-weight: 500; color: var(--muted); }
 .jobs-list { margin: 0; padding: 0 0 6px; list-style: none; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
 .job { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; padding: 10px 18px; }
@@ -350,3 +352,6 @@ footer { border-top: 1px solid var(--line); }
 #folder-name { overflow-wrap:anywhere; }
 
 .audio-shortcuts { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 10px; }
+
+/* A link held over the page: show where it will land. */
+body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6px; }

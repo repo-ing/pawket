@@ -1,8 +1,10 @@
+mod alerts;
+mod arrivals;
 mod picker_view;
 
 use std::{cell::RefCell, rc::Rc};
 
-use crate::picker;
+use crate::{intake, picker};
 
 use js_sys::{Function, Object, Reflect};
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,8 @@ struct State {
     jobs_revision: u64,
     /// Prevent repeated clicks while an action is being acknowledged.
     job_actions: Vec<String>,
+    /// Jobs that were queued or running at the last look, for notices.
+    watched_jobs: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -214,6 +218,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         is_polling: false,
         jobs_revision: 0,
         job_actions: Vec::new(),
+        watched_jobs: Vec::new(),
     }));
 
     input("api-base")?.set_value(&state.borrow().connection.base);
@@ -222,9 +227,21 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         // Reveal the token only after the user opens the connection panel.
         token_field.set_value("");
     }
-    if surface == Surface::Extension && valid_source(current_url).is_ok() {
-        input("url-input")?.set_value(current_url);
+    // The extension passes the tab's address; the page gets whatever a
+    // share sheet or the desktop app sent, with the link somewhere in it.
+    let arrived = match surface {
+        Surface::Extension => Some(current_url.to_owned()),
+        Surface::Web => intake::link_in(current_url),
     }
+    .filter(|link| valid_source(link).is_ok());
+    // Something was shared, but no web link was in it.
+    let shared_nothing =
+        surface == Surface::Web && !current_url.trim().is_empty() && arrived.is_none();
+    if let Some(link) = &arrived {
+        input("url-input")?.set_value(link);
+    }
+    arrivals::bind(&state)?;
+    alerts::bind()?;
 
     if surface == Surface::Web {
         for shortcut in ["quick-mp3", "quick-original"] {
@@ -518,14 +535,19 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         );
     }
     // A right-click "Save with Pawket" opens the popup with a link to look up.
-    let should_inspect = auto_inspect
-        && valid_source(current_url).is_ok()
-        && !state.borrow().connection.token.is_empty();
+    let should_inspect =
+        auto_inspect && arrived.is_some() && !state.borrow().connection.token.is_empty();
     spawn_local(async move {
         check_health(state.clone()).await;
         load_history(state.clone()).await;
         // Pick up downloads that kept running while this window was closed.
         watch_jobs(state.clone());
+        if shared_nothing {
+            status(
+                "No link found in what was shared. Paste or drop a link that starts with https://",
+                "error",
+            );
+        }
         if should_inspect {
             inspect(state).await;
         }
@@ -972,6 +994,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
         .into_iter()
         .filter(|job| job.client == surface.client_tag())
         .collect();
+    alerts::after_refresh(state, &mine);
     let mut collected = false;
     for job in mine
         .iter()
