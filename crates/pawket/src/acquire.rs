@@ -187,6 +187,7 @@ impl Agent {
                 "end_ms must be after start_ms.",
             ));
         }
+        check_time(end_ms)?;
         let source = self.resolve_file(file)?;
         let reservation = self.budget.reserve(&self.policy)?;
         let facts = self.source_facts(&source).await;
@@ -223,6 +224,7 @@ impl Agent {
 
     /// Save the picture at one moment of a saved video as a JPEG.
     pub async fn frame(&self, file: &str, at_ms: u64) -> Result<Artifact, ToolError> {
+        check_time(at_ms)?;
         let source = self.resolve_file(file)?;
         let reservation = self.budget.reserve(&self.policy)?;
         let facts = self.source_facts(&source).await;
@@ -253,7 +255,6 @@ impl Agent {
         kind: MediaKind,
         derived: Derivation,
     ) -> Result<Artifact, ToolError> {
-        // Nothing is downloaded, so only the file counts against the budget.
         let saved = match made {
             Ok(saved) => saved,
             Err(error) => {
@@ -261,7 +262,8 @@ impl Agent {
                 return Err(error.into());
             }
         };
-        reservation.finish(true, 0);
+        // A new file counts against the megabytes too: clips can be large.
+        reservation.finish(true, saved.bytes);
         let (sha256, measured) = self.describe_file(&saved).await?;
         Ok(artifact::build_derived(
             saved, sha256, measured, kind, derived,
@@ -293,7 +295,13 @@ impl Agent {
         match self.engine.measure_file(source).await {
             Some(facts) => SourceFacts {
                 has_picture: facts.width.is_some(),
-                is_image: still || (facts.width.is_some() && facts.duration_ms.is_none()),
+                // A missing length doesn't make a picture: recordings often
+                // have none. The codec says what it is.
+                is_image: still
+                    || facts
+                        .video_codec
+                        .as_deref()
+                        .is_some_and(|codec| IMAGE_CODECS.contains(&codec)),
                 duration_ms: facts.duration_ms,
             },
             None => SourceFacts {
@@ -315,11 +323,7 @@ impl Agent {
                 ),
             )
         };
-        let plain = !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains(['/', '\\', '\0'])
-            && Path::new(name).file_name().is_some_and(|only| only == name);
-        if !plain {
+        if !is_plain_name(name) {
             return Err(refuse());
         }
         let path = self
@@ -328,7 +332,12 @@ impl Agent {
             .canonicalize()
             .map_err(|_| refuse())?;
         let inside = path.parent() == Some(self.output.as_path());
-        if inside && path.is_file() {
+        // A link inside the folder must not lead to a hidden or partial file.
+        let visible = path
+            .file_name()
+            .and_then(|real| real.to_str())
+            .is_some_and(is_plain_name);
+        if inside && visible && path.is_file() {
             Ok(path)
         } else {
             Err(refuse())
@@ -376,6 +385,41 @@ impl Agent {
             results,
         })
     }
+}
+
+/// Codecs of still pictures, as ffprobe names them.
+const IMAGE_CODECS: [&str; 6] = ["mjpeg", "png", "gif", "webp", "bmp", "tiff"];
+/// No saved media is this long: a week, in milliseconds.
+const MAX_TIME_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Names Windows reserves for devices, with or without an extension.
+const WINDOWS_DEVICES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A plain, visible file name that means the same on every system.
+fn is_plain_name(name: &str) -> bool {
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', '\0', ':'])
+        && !WINDOWS_DEVICES.contains(&device.as_str())
+        && Path::new(name).file_name().is_some_and(|only| only == name)
+}
+
+fn check_time(ms: u64) -> Result<(), ToolError> {
+    if ms > MAX_TIME_MS {
+        return Err(ToolError::new(
+            "invalid_request",
+            format!("{ms} ms is longer than any saved file can be."),
+        ));
+    }
+    Ok(())
 }
 
 struct SourceFacts {
@@ -501,6 +545,12 @@ mod tests {
             folder.path().join("link.mp4"),
         )
         .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            folder.path().join(".pawket-part-1"),
+            folder.path().join("hidden.mp4"),
+        )
+        .unwrap();
         let agent = agent_in(folder.path(), Policy::default());
         assert!(agent
             .resolve_file("clip.mp4")
@@ -516,6 +566,13 @@ mod tests {
             ".pawket-part-1",
             "missing.mp4",
             "link.mp4",
+            "clip.mp4:stream",
+            "CON",
+            "con.mp4",
+            "Lpt1.txt",
+            "clip.mp4.",
+            "clip.mp4 ",
+            "hidden.mp4",
             "/etc/passwd",
             "clip.mp4\0",
             "..\\clip.mp4",
@@ -540,6 +597,10 @@ mod tests {
             agent.clip("../x.mp4", 0, 1000).await.unwrap_err().code,
             "file_not_found"
         );
+        let too_long = agent.clip("clip.mp4", 0, u64::MAX).await.unwrap_err();
+        assert_eq!(too_long.code, "invalid_request");
+        let too_late = agent.frame("clip.mp4", u64::MAX).await.unwrap_err();
+        assert_eq!(too_late.code, "invalid_request");
         let read_only = agent_in(
             folder.path(),
             Policy::new(&[], true, None, None, None).unwrap(),
@@ -609,5 +670,69 @@ mod tests {
             .unwrap_err()
             .message
             .contains("\"nope\""));
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use std::process::Stdio;
+
+    /// A WebM written to a pipe, as browser recorders make them: it has no
+    /// stated length.
+    async fn recording(ffmpeg: &Path, folder: &Path) -> PathBuf {
+        let path = folder.join("recording.webm");
+        let output = std::fs::File::create(&path).unwrap();
+        let made = tokio::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=3",
+            ])
+            .args(["-c:v", "libvpx-vp9", "-f", "webm", "-"])
+            .stdout(Stdio::from(output))
+            .status()
+            .await
+            .unwrap();
+        assert!(made.success());
+        path
+    }
+
+    #[tokio::test]
+    async fn a_recording_without_a_stated_length_is_still_a_video() {
+        let Some(ffmpeg) = ["/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        recording(&ffmpeg, folder.path()).await;
+        let agent = Agent {
+            engine: Engine::new().unwrap().with_ffmpeg(ffmpeg).await.unwrap(),
+            output: folder.path().canonicalize().unwrap(),
+            policy: Policy::default(),
+            budget: Budget::default(),
+        };
+        let facts = agent
+            .engine
+            .measure_file(&agent.output.join("recording.webm"))
+            .await
+            .unwrap();
+        assert_eq!(
+            facts.duration_ms, None,
+            "the sample should have no stated length"
+        );
+        let frame = agent.frame("recording.webm", 1000).await.unwrap();
+        assert_eq!(frame.kind, MediaKind::Image);
+        let clip = agent.clip("recording.webm", 0, 2000).await.unwrap();
+        assert_eq!(
+            (clip.kind, clip.extension.as_str()),
+            (MediaKind::Video, "mp4")
+        );
     }
 }

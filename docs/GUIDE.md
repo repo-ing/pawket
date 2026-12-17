@@ -228,7 +228,8 @@ A batch returns `saved`, `failed` and `results`. Results are in the order given,
 - **Thumbnails:** `pawket_thumbnail {"url": "…"}` saves the picture the site itself shows: a YouTube still, an X post's image or video still, or a page's preview picture. It downloads no video. A link with no such picture gets `no_thumbnail`; save the video and use `pawket_frame` instead.
 - **What you get back:** each tool returns an artifact. A clip or frame has `derived_from` (the source file and the times) instead of `source`.
 - **Requirements:** frames and clips need FFmpeg. As with conversions, FFmpeg only gets opened files, never paths or links.
-- **Limits:** each new file counts as a save against `--max-saves`, and `--read-only` refuses all three tools. A thumbnail's download also counts toward `--max-session-mb`.
+- **Limits:** each new file counts as a save against `--max-saves` and by its size against `--max-session-mb`, and `--read-only` refuses all three tools.
+- **File names:** names that mean something special on Windows, such as `CON`, or that contain `:`, are refused on every system.
 
 ### Limits for the agent
 
@@ -239,10 +240,10 @@ Whoever starts `pawket mcp` can limit what the agent may do. The agent can read 
 | `--allow-site youtube.com` | Only links on these sites and their subdomains; repeat for more | `site_not_allowed` |
 | `--read-only` | Inspect only; every save is refused | `read_only` |
 | `--max-saves 20` | Files this session may save. A save that keeps no file doesn't count. | `budget_exhausted` |
-| `--max-session-mb 500` | Megabytes this session may download, including downloads that failed | `budget_exhausted` |
+| `--max-session-mb 500` | Megabytes this session may download or create (clips, frames), including downloads that failed | `budget_exhausted` |
 | `--max-batch 5` | Links per batch: 10 by default, 50 at most | `batch_too_large` |
 
-- **Allowed sites:** the link, and the page it ends up on after any redirect, must be on an allowed site. The media files themselves can come from the site's own file servers on other domains, such as YouTube's `googlevideo.com`, since nearly every site serves media that way. List a site's main domain: `wikimedia.org` covers both `commons.wikimedia.org` and the `upload.wikimedia.org` its file links redirect to. `youtu.be` is a different site from `youtube.com`. Unicode names work. A value that isn't a plain domain name, such as `*.` or `https://x.com`, stops `pawket mcp` from starting, so a typo can never allow every site.
+- **Allowed sites:** the link, and the page it ends up on after any redirect, must be on an allowed site. The media files and thumbnails themselves can come from the site's own file servers on other domains, such as YouTube's `googlevideo.com`, since nearly every site serves media that way. List a site's main domain: `wikimedia.org` covers both `commons.wikimedia.org` and the `upload.wikimedia.org` its file links redirect to. `youtu.be` is a different site from `youtube.com`. Unicode names work. A value that isn't a plain domain name, such as `*.` or `https://x.com`, stops `pawket mcp` from starting, so a typo can never allow every site.
 - **Refusals:** read-only, an allowed-site miss on the link itself, and a used-up budget are refused before Pawket makes any network request.
 - **Megabytes:** before a save starts, the size the site states is set aside, so saves running at the same time can't together pass the limit. A file whose size the site doesn't state can take the session past the limit, and the next save is then refused.
 - **Running at once:** up to three tool calls, and each batch saves three of its links at a time.
