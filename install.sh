@@ -88,10 +88,11 @@ managed_link() {
 }
 
 if exists "$install_dir"; then
-  [ -d "$install_dir" ] && [ ! -L "$install_dir" ] &&
+  if ! { [ -d "$install_dir" ] && [ ! -L "$install_dir" ] &&
     [ -f "$install_dir/pawket" ] && [ ! -L "$install_dir/pawket" ] &&
-    [ -x "$install_dir/pawket" ] && [ -f "$install_dir/START.md" ] ||
+    [ -x "$install_dir/pawket" ] && [ -f "$install_dir/START.md" ]; }; then
     fail "$install_dir exists and isn't a Pawket install. Set PAWKET_INSTALL_DIR to another folder."
+  fi
   [ ! -L "$install_dir/.pawket-install" ] || fail "the install marker is a symbolic link; nothing was replaced."
   # Accept old installer versions, which had no marker, only with their link.
   if [ ! -f "$install_dir/.pawket-install" ] ||
@@ -124,13 +125,17 @@ else
     need shasum
     actual=$(shasum -a 256 "$tmp/$zip" | awk '{ print $1 }')
   fi
-  [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "the download didn't match its checksum, so nothing was installed."
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    fail "the download didn't match its checksum, so nothing was installed."
+  fi
 fi
 
 unzip -q "$tmp/$zip" -d "$tmp/unpacked" || fail "couldn't unpack the ZIP; your current install is unchanged."
 package="$tmp/unpacked/Pawket"
-[ -f "$package/pawket" ] && [ ! -L "$package/pawket" ] &&
-  [ -x "$package/pawket" ] && [ -f "$package/START.md" ] || fail "the ZIP doesn't contain a complete Pawket program."
+if ! { [ -f "$package/pawket" ] && [ ! -L "$package/pawket" ] &&
+  [ -x "$package/pawket" ] && [ -f "$package/START.md" ]; }; then
+  fail "the ZIP doesn't contain a complete Pawket program."
+fi
 [ -z "$(find "$package" -type l -print)" ] || fail "the ZIP contains unexpected symbolic links."
 
 # Stage beside the destination so both renames stay on the same filesystem.
