@@ -294,6 +294,7 @@ pub(crate) fn parse_post(source: &Url, post_id: &str, post: Post) -> Result<Medi
         provider: "x".into(),
         unsupported,
         thumbnail_url: thumbnail.map(String::from),
+        captions: Vec::new(),
     })
 }
 
