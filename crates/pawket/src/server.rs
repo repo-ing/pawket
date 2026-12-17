@@ -103,7 +103,7 @@ pub fn capabilities(engine: &Engine) -> Value {
     let providers: Vec<&str> = pawket_core::PROVIDERS
         .iter()
         .copied()
-        .chain(ytdlp.map(|_| "ytdlp"))
+        .chain(ytdlp.as_ref().map(|_| "ytdlp"))
         .collect();
     let unsupported: &[&str] = match (ytdlp.is_some(), youtube_preview) {
         (true, _) => &[],
