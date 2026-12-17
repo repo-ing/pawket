@@ -295,29 +295,17 @@ impl Tally {
     }
 }
 
-pub(crate) async fn download(
-    backend: &Backend,
-    ffmpeg: Option<&Path>,
-    info: &MediaInfo,
-    format: &MediaFormat,
-    directory: &Path,
-    progress: &Progress,
-) -> Result<DownloadResult> {
-    if matches!(
+/// The quick audio choices, whose engine-level routing picks between the
+/// direct-audio client and yt-dlp's full set of clients.
+pub(crate) fn is_quick_audio(format: &MediaFormat) -> bool {
+    matches!(
         format.id.as_str(),
         "ytdlp-quick-mp3" | "ytdlp-quick-original"
-    ) && backend.cookies().is_none()
-    {
-        match download_with_options(backend, ffmpeg, info, format, directory, progress, true).await
-        {
-            Err(PawketError::FormatUnavailable) => {}
-            other => return other,
-        }
-    }
-    download_with_options(backend, ffmpeg, info, format, directory, progress, false).await
+    )
 }
 
-async fn download_with_options(
+/// Save with one route: `direct_audio` uses the quick direct-audio client.
+pub(crate) async fn download_with_options(
     backend: &Backend,
     ffmpeg: Option<&Path>,
     info: &MediaInfo,
@@ -653,13 +641,14 @@ mod tests {
         // A literal %(...)s in the folder name must not be expanded.
         let directory = parent.path().join("100%(id)s");
         let progress = Progress::default();
-        let saved = download(
+        let saved = download_with_options(
             &backend,
             ffmpeg.as_deref(),
             &info,
             format,
             &directory,
             &progress,
+            false,
         )
         .await
         .unwrap();

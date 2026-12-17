@@ -32,7 +32,7 @@ Before labeling any platform supported, verify representative live inputs agains
 
 ## Next work
 
-X support, yt-dlp stream handling, persistent job recovery, cancellation, manual retry and extension right-click actions are implemented. Desktop packages, the Windows installer and the Apple silicon Mac app are available. Further work should follow actual usage:
+X support, yt-dlp stream handling, persistent job recovery, cancellation, manual retry and extension right-click actions are implemented. Desktop packages, the Windows installer and the Apple silicon Mac app are available. Routes adapt without changing results: answers are still taken in a fixed order of preference, and the engine learns per network, site and task when to start a later route early because the ones ahead of it usually fail there (see [How Pawket picks a route](GUIDE.md#how-pawket-picks-a-route)). Further work should follow actual usage:
 
 1. Background completion notifications and checks with the installed extension's real browser permissions.
 2. Broader live provider and signed-in-media verification. Public links are now checked weekly and the results are published in [Reliability](RELIABILITY.md); signed-in media is not covered yet.

@@ -8,6 +8,8 @@ mod convert;
 mod network;
 mod parse;
 mod providers;
+mod routed;
+mod routing;
 mod sniff;
 mod storage;
 mod x;
@@ -15,6 +17,7 @@ mod youtube;
 mod ytdlp;
 
 pub use choice::{AudioFormat, Choice};
+pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
 pub use ytdlp::CookieSource;
 
 use futures_util::StreamExt;
@@ -237,6 +240,7 @@ pub struct Engine {
     encoders: convert::Encoders,
     youtube_preview: bool,
     ytdlp: ytdlp::Slot,
+    routes: routing::Memory,
 }
 
 impl Engine {
@@ -246,7 +250,20 @@ impl Engine {
             encoders: convert::Encoders::default(),
             youtube_preview: false,
             ytdlp: ytdlp::Slot::default(),
+            routes: routing::Memory::default(),
         })
+    }
+
+    /// Keep what the engine learns about routes in this JSON file, so it
+    /// survives restarts. Without it, learning lasts until the process exits.
+    pub async fn with_route_memory(mut self, path: PathBuf) -> Self {
+        self.routes = routing::Memory::load(path).await;
+        self
+    }
+
+    /// Which routes the engine prefers for each site on this network.
+    pub fn route_summary(&self) -> RouteSummary {
+        self.routes.summary()
     }
 
     pub async fn with_ffmpeg(mut self, executable: PathBuf) -> Result<Self> {
@@ -412,7 +429,7 @@ impl Engine {
         Ok(info)
     }
 
-    fn abilities(&self) -> ytdlp::Abilities {
+    pub(crate) fn abilities(&self) -> ytdlp::Abilities {
         ytdlp::Abilities {
             merge: self.can_convert(),
             opus: self.can_convert() && self.encoders.opus,
@@ -426,57 +443,17 @@ impl Engine {
 
     async fn inspect_originals(&self, input: &str) -> Result<MediaInfo> {
         let source = network::validate_url(input)?;
-        let backend = self.ytdlp.get();
-        if let Some(post_id) = x::post_id(&source) {
-            let native = x::inspect(&source, &post_id).await;
-            return match (&native, &backend) {
-                (Err(_), Some(backend)) => ytdlp::inspect(backend, &source, self.abilities())
-                    .await
-                    .map(|(info, _)| info)
-                    .or(native),
-                _ => native,
-            };
+        if let Some(backend) = self.ytdlp.get() {
+            return self.inspect_routed(source, &backend).await;
         }
-        let Some(backend) = &backend else {
-            return self.inspect_native(source).await;
-        };
-        if backend.cookies().is_none() {
-            // A media extension is a hint. Let the native fetch confirm the
-            // response before starting the general-purpose extractor.
-            if parse::direct_format(&source, "", None).is_some() {
-                if let Ok(info) = self.inspect_native(source.clone()).await {
-                    if info.provider == "direct_https" {
-                        return Ok(info);
-                    }
-                }
-            }
-            if let Some(id) = youtube::video_id(&source) {
-                if let Ok(Some(info)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    youtube::inspect_catalog(&source, &id, self.abilities()),
-                )
-                .await
-                {
-                    return Ok(info);
-                }
-            }
-        }
-        let backend_error = match ytdlp::inspect(backend, &source, self.abilities()).await {
-            Ok((info, false)) => return Ok(info),
-            // Generic page scans: Pawket's own result keeps exact bytes and
-            // its conversion choices, so it wins when it finds anything.
-            Ok((info, true)) => return Ok(self.inspect_native(source).await.unwrap_or(info)),
-            Err(error) => error,
-        };
-        match self.inspect_native(source).await {
-            Ok(info) => Ok(info),
-            // Prefer yt-dlp's reason unless it simply didn't recognise the link.
-            Err(native) if matches!(backend_error, PawketError::Unsupported) => Err(native),
-            Err(_) => Err(backend_error),
+        // Without yt-dlp each link has one route; there is nothing to learn.
+        match x::post_id(&source) {
+            Some(post_id) => x::inspect(&source, &post_id).await,
+            None => self.inspect_native(source).await,
         }
     }
 
-    async fn inspect_native(&self, source: Url) -> Result<MediaInfo> {
+    pub(crate) async fn inspect_native(&self, source: Url) -> Result<MediaInfo> {
         if self.youtube_preview {
             if let Some(video_id) = youtube::video_id(&source) {
                 return youtube::inspect(&source, &video_id, self.can_convert()).await;
@@ -544,13 +521,19 @@ impl Engine {
     ) -> Result<DownloadResult> {
         if info.provider == ytdlp::PROVIDER {
             let backend = self.ytdlp.get().ok_or(PawketError::FormatUnavailable)?;
-            return ytdlp::download(
+            if ytdlp::is_quick_audio(format) && backend.cookies().is_none() {
+                return self
+                    .save_audio_routed(&backend, info, format, directory, progress)
+                    .await;
+            }
+            return ytdlp::download_with_options(
                 &backend,
                 self.ffmpeg.as_deref(),
                 info,
                 format,
                 directory,
                 progress,
+                false,
             )
             .await;
         }

@@ -145,6 +145,18 @@ Requires `X-Pawket-Token`. Returns the newest 50 downloads the engine prepared, 
 
 Requires `X-Pawket-Token`. Empties the history and returns `{"entries":[]}`.
 
+## GET /v1/routes
+
+Requires `X-Pawket-Token`, because it names sites you have used. Returns what the engine has learned about how often each route works on this network:
+
+```json
+{"network":"2ec409dd","entries":[{"key":"2ec409dd|commons.wikimedia.org|inspect","routes":[
+  {"route":"direct_native","success_rate":0.24,"mean_seconds":0.61,"successes":0.0,"failures":4.0},
+  {"route":"ytdlp","success_rate":0.97,"mean_seconds":0.8,"successes":4.0,"failures":0.0}]}]}
+```
+
+`network` is a short local hash of this computer's network (see [How Pawket picks a route](GUIDE.md#how-pawket-picks-a-route)). Each entry covers one network, site and task (`inspect` or `save_audio`). `success_rate` starts from Pawket's built-in expectation and moves with each attempt. Counts fade over time, so they are not whole numbers. When the routes ahead of a route are at least 50% likely to all fail, that route starts alongside them. Learning never changes which answer is used. Routes are `x_native`, `youtube_catalog`, `direct_native`, `page_native`, `ytdlp`, `direct_audio` and `full_audio`. The data is kept in `routes.json` in the engine's state folder, capped at 256 entries.
+
 ## GET /v1/files/{id}?ticket=...
 
 Retrieves a prepared file as `application/octet-stream` with an attachment filename. The ticket is a bearer capability. Keep it local and do not include it in analytics or shared logs. Links are session-scoped and expire after 30 minutes or when transfer copies are pruned or the process exits. Retention is capped at 20 files. Graceful shutdown removes only the server’s own temporary session directory.

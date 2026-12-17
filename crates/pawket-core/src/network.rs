@@ -80,7 +80,7 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => public_v6(ip),
@@ -104,7 +104,7 @@ async fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
     if addresses.is_empty() {
         return Err(PawketError::Network("No address found".into()));
     }
-    if addresses.iter().any(|a| !public_ip(a.ip())) {
+    if addresses.iter().any(|a| !is_public_ip(a.ip())) {
         return Err(PawketError::BlockedAddress);
     }
     Ok(addresses)
@@ -271,7 +271,7 @@ mod tests {
             "64:ff9b::7f00:1",
             "3fff::1",
         ] {
-            assert!(!public_ip(addr.parse().unwrap()), "accepted {addr}");
+            assert!(!is_public_ip(addr.parse().unwrap()), "accepted {addr}");
         }
     }
 }

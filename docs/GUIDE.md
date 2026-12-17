@@ -53,6 +53,20 @@ The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public em
 - **Right-click.** With the extension installed, right-click any page, link, video or image and choose **Save with Pawket**. A small Pawket window opens with the link already looked up.
 - **Background downloads with progress.** **Save file** hands the download to the engine and shows a progress bar under the link bar. You can look up another link, or close the page or popup, while it runs. Desktop saves go to your Pawket folder even if you close the page and leave the engine running. The Chrome extension uses browser Downloads. Up to three downloads run at once; the rest wait their turn.
 
+### How Pawket picks a route
+
+There is often more than one way to read a link. Pawket has its own reader for X posts, direct files and ordinary pages. It can read YouTube's public format list without starting yt-dlp. With yt-dlp installed, it can use yt-dlp for all of them.
+
+Pawket ranks these routes in a fixed order. It uses the first answer in that order that works, so the files you are offered for a link don't depend on what Pawket has learned. What it learns is which routes usually fail on your network and for each site. When the routes ahead of one usually fail, Pawket starts that route at the same time instead of waiting for them to fail first. If an earlier route answers after all, its answer is used and the other is stopped.
+
+- **Example.** Wikimedia file pages end in `.ogg` or `.webm`, but they are web pages, so Pawket's attempt to fetch them as files always fails. After a couple of tries, Pawket starts yt-dlp at the same time, and each lookup gets faster.
+- **Quick MP3.** yt-dlp has a fast audio-only client and its full set of clients. Both make the same 128 kbps MP3. Where the fast client keeps failing, a quick MP3 goes straight to the full one. Original audio always tries the fast client first, because the two can pick different original files.
+- **Second chances.** What Pawket learned fades over a few days, so a site that recovers soon goes back to one route at a time.
+- **Home and office learn separately, mostly.** The network is a short hash of your computer's address range: the IPv6 /64 when it has one, otherwise the IPv4 /24. Networks that share a common private range, such as many home routers' 192.168.1.x, share what they learn. The hash and the site names stay in `routes.json` in Pawket's state folder, which only your user account can read. Nothing is sent anywhere. Delete the file to start fresh.
+- **Command line and MCP** learn while they run, but only `pawket serve` keeps the file.
+
+The local API's `GET /v1/routes` shows what has been learned.
+
 ### Cancel, retry and restart
 
 Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** when another attempt is available. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find media** to choose again.

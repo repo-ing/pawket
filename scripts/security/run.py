@@ -89,6 +89,8 @@ CHECKS = [
                                                    headers={"X-Pawket-Token": "0" * 32}), 401, "pairing_required"),
     Check("Job list without pairing code", lambda app: answer(app, "/v1/jobs", headers={"X-Pawket-Token": None}),
           401, "pairing_required"),
+    Check("Learned routes without pairing code", lambda app: answer(app, "/v1/routes", headers={"X-Pawket-Token": None}),
+          401, "pairing_required"),
     Check("Foreign Host header (DNS rebinding)", lambda app: answer(
         app, "/v1/inspect", {"url": "https://example.org/a.mp4"},
         headers={"Host": "evil.example:" + app.base.rsplit(":", 1)[1]}), 403, "invalid_host"),
