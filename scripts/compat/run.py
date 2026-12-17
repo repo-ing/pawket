@@ -95,11 +95,28 @@ def save(app: PawketApp, case: dict[str, Any], format_id: str, directory: Path, 
     return path
 
 
+# Enough of a file's start to tell media from an error page.
+FILE_HEAD_BYTES = 64
+
+class UnreadableFile(Exception):
+    """ffprobe could not read a saved file; the message says what was saved."""
+
+
+def describe_unreadable(path: Path, stderr: bytes) -> str:
+    size = path.stat().st_size if path.exists() else 0
+    head = path.read_bytes()[:FILE_HEAD_BYTES] if size else b""
+    reason = stderr.decode(errors="replace").strip()[-400:] or "no error output"
+    return f"ffprobe could not read the saved file ({size} bytes, starts {head!r}): {reason}"
+
+
 def probe(path: Path, args: argparse.Namespace) -> dict[str, Any]:
-    data = json.loads(subprocess.check_output(
+    probed = subprocess.run(
         [args.ffprobe, "-v", "error", "-show_entries",
          "format=format_name,duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic",
-         "-of", "json", str(path)], stderr=subprocess.PIPE, timeout=60))
+         "-of", "json", str(path)], capture_output=True, timeout=60, check=False)
+    if probed.returncode != 0:
+        raise UnreadableFile(describe_unreadable(path, probed.stderr))
+    data = json.loads(probed.stdout)
     if not args.no_decode and args.ffmpeg:
         decoded = subprocess.run([args.ffmpeg, "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"],
                                  capture_output=True, timeout=300, check=False)

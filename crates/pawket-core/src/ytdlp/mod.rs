@@ -439,6 +439,8 @@ async fn download_with_options(
     };
     let (file, extension, bytes, _converted) = match (plan.post, ffmpeg) {
         (None, _) => {
+            // yt-dlp can exit cleanly after saving a site's refusal as the file.
+            crate::sniff::require_media(&file).await?;
             let extension = file
                 .extension()
                 .and_then(|ext| ext.to_str())

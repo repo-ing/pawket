@@ -88,6 +88,13 @@ The first run, on 17 December 2026, found three real problems:
 - **Some Vimeo videos are now DRM-protected.** Vimeo lists the formats of video 76979871, then encrypts every stream, and yt-dlp only finds out when it saves. Pawket already explains that the video is DRM-protected when you save. The row now checks that refusal and its wording, and a different public Vimeo video checks that ordinary Vimeo saves still work.
 - **Some audio files were offered as video.** yt-dlp's Wikimedia reader reports a height of 0 and no codec for audio files, and Pawket took any height as a picture. It offered "Best quality" video and a "no sound" version of a sound file. Fixed: a zero height no longer means video, and a file with no stated codec in an audio container (MP3, M4A, Ogg, Opus, FLAC, WAV and so on) is audio.
 
+### Found by the first run on GitHub
+
+The first weekly run, from a GitHub server, found two more:
+
+- **The run couldn't start.** Ubuntu 22.04's FFmpeg 4.4 lacks the `fd` protocol Pawket needs, so Pawket refused to start, and the error only said "see pawket.log", which wasn't kept. The run now uses Ubuntu 24.04 (FFmpeg 6.1) and checks for the protocol first. A startup failure now shows the end of the log, and the log is kept with the results.
+- **Pawket kept a site's refusal as a video.** TikTok answers GitHub's servers with 20 bytes of filler. yt-dlp saved them and exited normally, and Pawket reported a successful save. Fixed for every provider: a file saved without conversion must start like a known video, audio or image container, or the save fails with `not_media`. Converted files were already safe, because FFmpeg rejects junk. On GitHub the TikTok row now fails with that error. The matrix can't tell a site refusing a data centre from Pawket wrongly refusing a real file, so it shows Failed rather than Blocked.
+
 ## Security checks
 
 [`scripts/security/run.py`](../scripts/security/run.py) starts a real `pawket serve` and sends it requests that must be refused. They cover the pairing code, the Host and Origin checks, body limits, plan and file guessing, and every way we know of to point Pawket at this computer or a private network: loopback, private, cloud-metadata and shared address ranges, decimal and hex IP spellings, IPv6 forms that embed IPv4, local-only names, non-standard ports, and a public DNS name that resolves to 127.0.0.1. It also checks that Pawket refuses to serve on a non-loopback address. Nothing leaves the computer except that one DNS lookup.

@@ -15,7 +15,8 @@ permissions:
 jobs:
   matrix:
     name: Live provider matrix
-    runs-on: ubuntu-22.04
+    # 24.04 for FFmpeg 6.1: Pawket needs FFmpeg's fd protocol, new in 6.0.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +31,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -y -q ffmpeg
+          ffmpeg -hide_banner -protocols | grep -qw fd || { echo 'FFmpeg lacks the fd protocol Pawket needs' >&2; exit 1; }
           tools="$RUNNER_TEMP/media-tools"
           mkdir -p "$tools"
           # yt-dlp: today's release, checked against that release's own checksums.
@@ -57,5 +59,6 @@ jobs:
           path: |
             ${{ runner.temp }}/compat/results.json
             ${{ runner.temp }}/compat/matrix.md
+            ${{ runner.temp }}/compat/pawket.log
           retention-days: 90
           if-no-files-found: ignore
