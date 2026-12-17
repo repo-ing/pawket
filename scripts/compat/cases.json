@@ -1,0 +1,511 @@
+{
+  "schema_version": 1,
+  "note": "Live provider cases. Every expectation states what a correct Pawket does, not what one run happened to do. Add a case whenever a provider breaks, so the break stays covered.",
+  "cases": [
+    {
+      "id": "x-video-sound",
+      "provider": "X",
+      "situation": "Video with sound",
+      "url": "https://x.com/elonmusk/status/1585341984679469056",
+      "expect": {
+        "route": [
+          "x"
+        ],
+        "kinds": [
+          "video"
+        ],
+        "min_formats": 3
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          9,
+          10
+        ]
+      }
+    },
+    {
+      "id": "x-video-silent",
+      "provider": "X",
+      "situation": "Video without sound",
+      "url": "https://twitter.com/NASAUniverse/status/1505976485538111504/video/1",
+      "expect": {
+        "route": [
+          "x"
+        ],
+        "kinds": [
+          "video"
+        ],
+        "has_audio": false
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video"
+        ],
+        "seconds": [
+          59,
+          61
+        ]
+      }
+    },
+    {
+      "id": "x-gif",
+      "provider": "X",
+      "situation": "GIF",
+      "url": "https://x.com/morecats4/status/2088592754830184499",
+      "expect": {
+        "route": [
+          "x"
+        ],
+        "kinds": [
+          "video"
+        ],
+        "has_audio": false
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "video"
+        ],
+        "seconds": [
+          0.3,
+          0.5
+        ]
+      }
+    },
+    {
+      "id": "x-photo",
+      "provider": "X",
+      "situation": "Photo",
+      "url": "https://x.com/NASAWebb/status/1546621080298835970",
+      "expect": {
+        "route": [
+          "x"
+        ],
+        "kinds": [
+          "image"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "image"
+        ]
+      }
+    },
+    {
+      "id": "x-protected",
+      "provider": "X",
+      "situation": "Protected account",
+      "url": "https://x.com/Support/status/479307198901026816",
+      "expect": {
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "signed in"
+      }
+    },
+    {
+      "id": "x-missing",
+      "provider": "X",
+      "situation": "Deleted or missing post",
+      "url": "https://x.com/a/status/1",
+      "expect": {
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "doesn.t exist|deleted"
+      }
+    },
+    {
+      "id": "x-text-only",
+      "provider": "X",
+      "situation": "Post with no media",
+      "url": "https://x.com/jack/status/20",
+      "expect": {
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "no video, GIF or photo"
+      }
+    },
+    {
+      "id": "youtube-video",
+      "provider": "YouTube",
+      "situation": "Video with sound, several qualities",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ],
+        "kinds": [
+          "video",
+          "audio"
+        ],
+        "min_heights": 2
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          18,
+          20
+        ]
+      },
+      "note": "Uploaded 2005; YouTube offers 144p and 240p only."
+    },
+    {
+      "id": "youtube-short-mp3",
+      "provider": "YouTube",
+      "situation": "Short, saved as MP3",
+      "url": "https://www.youtube.com/shorts/18NGQq7p3LY",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ]
+      },
+      "save": {
+        "pick": "quick-mp3",
+        "streams": [
+          "audio"
+        ],
+        "codec": "mp3",
+        "seconds": [
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "id": "youtube-audio-original",
+      "provider": "YouTube",
+      "situation": "Audio only, original track",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ]
+      },
+      "save": {
+        "pick": "quick-original",
+        "streams": [
+          "audio"
+        ],
+        "seconds": [
+          18,
+          20
+        ]
+      }
+    },
+    {
+      "id": "youtube-missing",
+      "provider": "YouTube",
+      "situation": "Missing video",
+      "url": "https://www.youtube.com/watch?v=xxxxxxxxxxx",
+      "requires": [
+        "yt-dlp"
+      ],
+      "expect": {
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "unavailable"
+      }
+    },
+    {
+      "id": "vimeo-public",
+      "provider": "Vimeo",
+      "situation": "Public video through the player",
+      "url": "https://vimeo.com/22444573",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ],
+        "kinds": [
+          "video"
+        ],
+        "min_heights": 2
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          34,
+          37
+        ]
+      }
+    },
+    {
+      "id": "vimeo-drm",
+      "provider": "Vimeo",
+      "situation": "DRM-protected video",
+      "url": "https://vimeo.com/76979871",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "note": "Vimeo lists formats, then encrypts every stream; yt-dlp only learns this when saving.",
+      "expect": {
+        "route": [
+          "ytdlp"
+        ]
+      },
+      "save": {
+        "pick": "smallest",
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "DRM"
+      }
+    },
+    {
+      "id": "soundcloud-track",
+      "provider": "SoundCloud",
+      "situation": "Audio track",
+      "url": "https://soundcloud.com/ethmusic/lostin-powers-she-so-heavy",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ],
+        "kinds": [
+          "audio"
+        ]
+      },
+      "save": {
+        "pick": "quick-original",
+        "streams": [
+          "audio"
+        ],
+        "seconds": [
+          142,
+          145
+        ]
+      }
+    },
+    {
+      "id": "tiktok-video",
+      "provider": "TikTok",
+      "situation": "Video with sound",
+      "url": "https://www.tiktok.com/@scout2015/video/6718335390845095173",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ],
+        "kinds": [
+          "video"
+        ]
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          10,
+          11
+        ]
+      }
+    },
+    {
+      "id": "dailymotion-video",
+      "provider": "Dailymotion",
+      "situation": "Video with sound",
+      "url": "https://www.dailymotion.com/video/x5kesuj",
+      "requires": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "ytdlp"
+        ],
+        "kinds": [
+          "video"
+        ]
+      },
+      "save": {
+        "pick": "smallest",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          185,
+          189
+        ]
+      }
+    },
+    {
+      "id": "direct-mp4",
+      "provider": "Direct file",
+      "situation": "MP4 link",
+      "url": "https://www.w3schools.com/html/mov_bbb.mp4",
+      "expect": {
+        "route": [
+          "direct_https"
+        ],
+        "kinds": [
+          "video"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          9.5,
+          10.5
+        ]
+      }
+    },
+    {
+      "id": "direct-mp3",
+      "provider": "Direct file",
+      "situation": "MP3 link",
+      "url": "https://www.w3schools.com/html/horse.mp3",
+      "expect": {
+        "route": [
+          "direct_https"
+        ],
+        "kinds": [
+          "audio"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "audio"
+        ],
+        "codec": "mp3",
+        "seconds": [
+          1.4,
+          1.7
+        ]
+      }
+    },
+    {
+      "id": "direct-redirect",
+      "provider": "Direct file",
+      "situation": "Link that redirects to the file",
+      "url": "https://commons.wikimedia.org/wiki/Special:FilePath/Example.ogg",
+      "expect": {
+        "route": [
+          "direct_https"
+        ],
+        "kinds": [
+          "audio"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "audio"
+        ],
+        "seconds": [
+          5.9,
+          6.3
+        ]
+      }
+    },
+    {
+      "id": "direct-missing",
+      "provider": "Direct file",
+      "situation": "File that does not exist",
+      "url": "https://www.w3schools.com/html/pawket-missing-file.mp4",
+      "expect": {
+        "error": [
+          "http_error",
+          "unsupported_source"
+        ],
+        "message": "404"
+      }
+    },
+    {
+      "id": "html-page-media",
+      "provider": "Web page",
+      "situation": "Page with several video files",
+      "url": "https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_4K.webm",
+      "expect": {
+        "route": [
+          "html_media",
+          "ytdlp"
+        ],
+        "kinds": [
+          "video"
+        ],
+        "min_formats": 2
+      }
+    },
+    {
+      "id": "html-page-audio",
+      "provider": "Web page",
+      "situation": "Page with an audio file",
+      "url": "https://commons.wikimedia.org/wiki/File:Example.ogg",
+      "expect": {
+        "kinds": [
+          "audio"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "audio"
+        ],
+        "seconds": [
+          5.9,
+          6.3
+        ]
+      }
+    },
+    {
+      "id": "html-no-media",
+      "provider": "Web page",
+      "situation": "Page with no media",
+      "url": "https://www.iana.org/help/example-domains",
+      "expect": {
+        "error": [
+          "unsupported_source"
+        ],
+        "message": "No files found"
+      }
+    }
+  ]
+}

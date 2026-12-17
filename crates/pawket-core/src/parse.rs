@@ -62,12 +62,14 @@ pub fn direct_format(url: &Url, mime: &str, size_bytes: Option<u64>) -> Option<M
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let effective_mime =
-        if mime.is_empty() || mime == "application/octet-stream" || mime == "binary/octet-stream" {
-            mime_by_extension(&extension)?
-        } else {
-            mime
-        };
+    let effective_mime = match mime {
+        "" | "application/octet-stream" | "binary/octet-stream" => mime_by_extension(&extension)?,
+        // The registered Ogg type says nothing about the tracks; only a
+        // `.ogv` link is video. Wikimedia serves every `.ogg` this way.
+        "application/ogg" if extension == "ogv" => "video/ogg",
+        "application/ogg" => "audio/ogg",
+        mime => mime,
+    };
     let (kind, extension) = type_by_mime(effective_mime)?;
     Some(MediaFormat {
         id: "original".into(),
@@ -293,6 +295,26 @@ mod tests {
         assert_eq!(format.kind, MediaKind::Audio);
         assert_eq!(format.extension, "m4a");
         assert!(direct_format(&url, "application/octet-stream", None).is_none());
+    }
+
+    #[test]
+    fn application_ogg_is_audio_unless_the_link_names_ogg_video() {
+        // Wikimedia serves every .ogg as application/ogg, the registered type.
+        let audio = Url::parse("https://upload.wikimedia.org/a/Example.ogg?utm_source=x").unwrap();
+        let format = direct_format(&audio, "application/ogg", Some(104_793)).unwrap();
+        assert_eq!(
+            (format.kind, format.extension.as_str()),
+            (MediaKind::Audio, "ogg")
+        );
+        assert_eq!(format.mime_type, "audio/ogg");
+        let video = Url::parse("https://upload.wikimedia.org/a/Clip.ogv").unwrap();
+        let format = direct_format(&video, "application/ogg", None).unwrap();
+        assert_eq!(
+            (format.kind, format.extension.as_str()),
+            (MediaKind::Video, "ogv")
+        );
+        // The declared type still decides; an HTML page named .ogg is not audio.
+        assert!(direct_format(&audio, "text/html", None).is_none());
     }
 
     #[test]

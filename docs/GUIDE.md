@@ -40,6 +40,8 @@ Deno lets yt-dlp handle YouTube's player checks. Releases are not code-signed ye
 | DRM-protected video, live streams | No | No |
 | Files over 256 MiB | Yes | Yes |
 
+Real links for X, direct files, web pages, YouTube, Vimeo, SoundCloud, TikTok and Dailymotion are saved and checked every week; see [Reliability](RELIABILITY.md). Playlists, Instagram, signed-in media, live streams and files over 256 MiB are not checked there yet.
+
 ### How X works
 
 The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public embed endpoint, `cdn.syndication.twimg.com/tweet-result`. This is the same unauthenticated JSON that powers embedded posts on other websites. It needs no login, cookies, API key or third-party service. Media URLs on `video.twimg.com` and `pbs.twimg.com` go through the same HTTPS, public-address, redirect and size checks as every other download. X can change or rate-limit this endpoint at any time. When X rate-limits it, Pawket reports `rate_limited` rather than retrying silently.
