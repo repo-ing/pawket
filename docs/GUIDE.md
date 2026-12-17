@@ -4,14 +4,22 @@ For the Windows installer or Apple silicon Mac app, see [Download Pawket](../REA
 
 ## Install
 
-**macOS and Linux:**
+**macOS and Linux** (Apple silicon and Intel Macs; x64 and ARM64 Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/repo-ing/pawket/main/install.sh | sh
 pawket serve --open
 ```
 
-**Windows:** download `pawket-windows-x64.zip` from [Releases](https://github.com/repo-ing/pawket/releases/latest), extract it and double-click **Start Pawket.cmd**.
+**Windows** (PowerShell): installs `pawket.exe` into `%LOCALAPPDATA%\Programs\pawket-cli` and adds that folder to your PATH.
+
+```powershell
+irm https://raw.githubusercontent.com/repo-ing/pawket/main/install.ps1 | iex
+```
+
+Both installers check the download against the release's `SHA256SUMS` before installing it. Or download `pawket-windows-x64.zip` from [Releases](https://github.com/repo-ing/pawket/releases/latest), extract it and double-click **Start Pawket.cmd**.
+
+**Homebrew** (macOS and Linux) installs FFmpeg and yt-dlp with it: `brew install repo-ing/tap/pawket`. **Scoop** (Windows) does the same: `scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawket.json`.
 
 Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find media**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
 
@@ -97,9 +105,9 @@ On Linux and macOS, cancellation stops yt-dlp's process group, including FFmpeg 
 
 ## Releases
 
-Each release has ZIPs for macOS (Apple silicon and Intel), Linux and Windows, plus `SHA256SUMS`. A ZIP contains the `pawket` program, a double-click launcher, `START.md` and the Chrome extension. `install.sh` downloads the right ZIP, checks it against `SHA256SUMS` and links `pawket` into `~/.local/bin`.
+Each release has ZIPs for macOS (Apple silicon and Intel), Linux (x64 and ARM64, static builds that run on any distribution) and Windows, plus `SHA256SUMS` (also as `SHA256SUMS.txt`). A ZIP contains the `pawket` program, a double-click launcher, `START.md` and the Chrome extension. `install.sh` downloads the right ZIP, checks it against `SHA256SUMS` and links `pawket` into `~/.local/bin`; `install.ps1` does the same on Windows. Each release also carries `pawket.rb` (Homebrew) and `pawket.json` (Scoop), written by `scripts/release/package_managers.py`.
 
-Maintainers publish a release by pushing a version tag (`git tag v0.3.0 && git push origin v0.3.0`). The `Pawket builds` workflow builds and tests the four ZIPs and attaches them to a new GitHub Release. Every push also runs the `CI` workflow (tests and lint).
+Maintainers publish a release by pushing a version tag (`git tag v0.3.0 && git push origin v0.3.0`). The `Pawket builds` workflow (`.github/workflows/release.yml`) builds the five ZIPs, smoke-tests each one, installs it with `install.sh` or `install.ps1`, and attaches everything to a new GitHub Release with generated notes. It then pushes the formula to [repo-ing/homebrew-tap](https://github.com/repo-ing/homebrew-tap) when the `HOMEBREW_TAP_TOKEN` secret is set, and opens a pull request that updates `Formula/pawket.rb` and `scoop/pawket.json` here. Every push also runs the `CI` workflow (tests, lint, and the benchmark harness against local fixtures).
 
 ## Build from source
 
@@ -122,7 +130,7 @@ cargo run --locked -p pawket -- get 'https://x.com/elonmusk/status/1585341984679
 cargo run --locked -p pawket -- get 'https://www.w3schools.com/html/mov_bbb.mp4' --output ./downloads
 ```
 
-`inspect` returns JSON. Copy a returned `formats[].id` into `get --format <id>`. Without `--format`, `get` takes the first format, which for X is the highest quality. CLI and MCP format IDs are stable (`x-1-1920x1080`, `x-1-gif`, `x-1-photo`, `source-2`, `original`). HTTP API IDs are opaque, per-inspection `plan_…` IDs. Originals preserve source bytes. Pawket never overwrites an existing file.
+`inspect` returns JSON. Copy a returned `formats[].id` into `get --format <id>`. Without `--format`, `get` takes the first format, which for X is the highest quality. `get --format mp3` saves a quick 128 kbps MP3 from any link without choosing first. With yt-dlp configured, a yt-dlp format ID that names its choice (`ytdlp-1080p`, `ytdlp-mp3-128`, `ytdlp-audio-m4a` and the like) goes straight to yt-dlp without a look-up first, so `pawket get URL --format ytdlp-1080p` starts the download at once. CLI and MCP format IDs are stable (`x-1-1920x1080`, `x-1-gif`, `x-1-photo`, `source-2`, `original`). HTTP API IDs are opaque, per-inspection `plan_…` IDs. Originals preserve source bytes. Pawket never overwrites an existing file.
 For a standalone executable:
 
 ```sh
@@ -168,7 +176,7 @@ Sites change often, and an old yt-dlp stops working with them. When Pawket finds
 - **What:** the newest release from [yt-dlp's GitHub releases](https://github.com/yt-dlp/yt-dlp/releases), only when it's newer than the copy in use. The download must match the `SHA2-256SUMS` file published with that release, and must answer `--version` before Pawket uses it. A running Pawket switches to the new copy for the next save; saves already running finish on the old one.
 - **Where:** `~/Library/Application Support/Pawket/yt-dlp` on macOS, `%LOCALAPPDATA%\Pawket\yt-dlp` on Windows, `~/.local/share/pawket/yt-dlp` on Linux. Each version gets its own folder and `state.json` names the current one, so an interrupted update never replaces a working copy. The current and previous versions are kept.
 - **Fallback:** the copy Pawket found is never changed. If the updated copy won't run, Pawket uses the found one again and fetches a fresh update.
-- **Quick starts:** before using a yt-dlp, Pawket asks it for its version, which takes about a sixth of a second. One-off commands (`inspect`, `get`, `capabilities`) remember the answer for a day in `checks.json` in the same folder, for that exact file: a changed, replaced or re-permissioned yt-dlp is asked again, and so is the one in use after a command fails or a check fails. The server and the agent tool always ask at start. Without `--no-detect`, this happens even with an explicit `--yt-dlp`. With `--no-detect`, nothing is remembered unless `--yt-dlp-dir` (or `PAWKET_YTDLP_DIR`) names a folder.
+- **Quick starts:** before using a yt-dlp, Pawket asks it for its version, which takes about a sixth of a second, and checks FFmpeg's protocols and encoders, about 40 ms. One-off commands (`inspect`, `get`, `capabilities`) remember both answers for a day in `checks.json` in the same folder, for that exact file: a changed, replaced or re-permissioned program is checked again, and so are the ones in use after a command fails or a check fails. The server and the agent tool always ask at start. Without `--no-detect`, this happens even with an explicit `--yt-dlp`. With `--no-detect`, nothing is remembered unless `--yt-dlp-dir` (or `PAWKET_YTDLP_DIR`) names a folder.
 - **Turn it off:** pass `--no-yt-dlp-update` or set `PAWKET_NO_YTDLP_UPDATE=true`. An explicit `--yt-dlp` path or `--no-detect` is always used as given and never updated, and Pawket never downloads yt-dlp on a computer where it found none.
 
 ## Chrome extension

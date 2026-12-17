@@ -90,6 +90,8 @@ enum Command {
         url: String,
         #[arg(short, long, default_value = "downloads")]
         output: PathBuf,
+        /// A format ID from `inspect` (such as ytdlp-1080p), or `mp3` for a
+        /// quick 128 kbps MP3. Without it, the first format inspect lists.
         #[arg(long)]
         format: Option<String>,
     },
@@ -139,11 +141,23 @@ async fn main() -> anyhow::Result<()> {
     let engine = Engine::new()?.with_youtube_preview(cli.youtube_preview);
     let detect = |name: &str| (!cli.no_detect).then(|| tools::find(name)).flatten();
     let mut setup = Vec::new();
+    // Pawket's own folder remembers FFmpeg and yt-dlp checks, unless
+    // --no-detect asks it to use only what it's given and no folder is named.
+    let checks = cli
+        .ytdlp_dir
+        .clone()
+        .or_else(|| (!cli.no_detect).then(ytdlp_update::default_dir).flatten())
+        .map(Checks::new);
+    let one_shot = cli.command.is_one_shot();
+    let check_use = CheckUse {
+        store: checks.as_ref(),
+        reuse: one_shot,
+    };
     // An explicit path must work. A program found on PATH is used only if
     // it passes the same checks; otherwise Pawket carries on without it.
     let engine = match (cli.ffmpeg.clone(), detect("ffmpeg")) {
-        (Some(executable), _) => engine.with_ffmpeg(executable).await?,
-        (None, Some(found)) => match engine.clone().with_ffmpeg(found.clone()).await {
+        (Some(executable), _) => use_ffmpeg(engine, executable, check_use).await?,
+        (None, Some(found)) => match use_ffmpeg(engine.clone(), found.clone(), check_use).await {
             Ok(engine) => {
                 setup.push(format!("FFmpeg: {}", found.display()));
                 engine
@@ -169,18 +183,6 @@ async fn main() -> anyhow::Result<()> {
             })
         })
         .flatten();
-    // Pawket's own folder remembers yt-dlp checks, unless --no-detect asks
-    // it to use only what it's given and no folder is named.
-    let checks = cli
-        .ytdlp_dir
-        .clone()
-        .or_else(|| (!cli.no_detect).then(ytdlp_update::default_dir).flatten())
-        .map(Checks::new);
-    let one_shot = cli.command.is_one_shot();
-    let check_use = CheckUse {
-        store: checks.as_ref(),
-        reuse: one_shot,
-    };
     let found = detect("yt-dlp");
     let updated = updater.as_ref().and_then(Updater::installed);
     // Only keep yt-dlp current where the computer has one to begin with.
@@ -199,9 +201,14 @@ async fn main() -> anyhow::Result<()> {
     };
     let outcome = run(cli.command, engine.clone(), setup, updater).await;
     if outcome.is_err() && one_shot {
-        // The failure may be yt-dlp's: ask it again next time.
-        if let (Some(checks), Some(path)) = (&checks, engine.ytdlp_executable()) {
-            checks.forget(&path);
+        // The failure may be yt-dlp's or FFmpeg's: ask them again next time.
+        if let Some(checks) = &checks {
+            for path in [engine.ytdlp_executable(), engine.ffmpeg_executable()]
+                .into_iter()
+                .flatten()
+            {
+                checks.forget(&path);
+            }
         }
     }
     outcome
@@ -351,6 +358,63 @@ async fn use_ytdlp(
                 (check_use.store, file, engine.ytdlp_version())
             {
                 store.remember(file, &version);
+            }
+            Ok(engine)
+        }
+        Err(error) => {
+            if let Some(store) = check_use.store {
+                store.forget(&target);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// What a passed FFmpeg check is remembered as: it has what Pawket needs,
+/// and whether it also has libopus. Stored beside yt-dlp's checks.
+const FFMPEG_CHECKED: &str = "ffmpeg";
+const FFMPEG_CHECKED_OPUS: &str = "ffmpeg+opus";
+
+/// Set up FFmpeg. Checking it starts it twice, about 40 ms in all, so a
+/// one-off command reuses an earlier check of the same, unchanged file, as
+/// for yt-dlp; otherwise it's checked and the answer remembered. A failed
+/// check forgets any earlier one.
+async fn use_ffmpeg(
+    engine: Engine,
+    executable: PathBuf,
+    check_use: CheckUse<'_>,
+) -> pawket_core::Result<Engine> {
+    let file = check_use.store.and_then(|_| Fingerprint::of(&executable));
+    let target = file
+        .as_ref()
+        .map_or_else(|| executable.clone(), |file| file.path().to_path_buf());
+    let known = check_use
+        .store
+        .filter(|_| check_use.reuse)
+        .zip(file.as_ref())
+        .and_then(|(store, file)| store.known(file));
+    let opus = match known.as_deref() {
+        Some(FFMPEG_CHECKED) => Some(false),
+        Some(FFMPEG_CHECKED_OPUS) => Some(true),
+        _ => None,
+    };
+    if let Some(opus) = opus {
+        if let Ok(engine) = engine.clone().with_ffmpeg_known(target.clone(), opus).await {
+            return Ok(engine);
+        }
+    }
+    match engine.with_ffmpeg(target.clone()).await {
+        Ok(engine) => {
+            if let (Some(store), Some(file)) = (check_use.store, file) {
+                let opus = engine.optional_encoders().contains(&"opus");
+                store.remember(
+                    file,
+                    if opus {
+                        FFMPEG_CHECKED_OPUS
+                    } else {
+                        FFMPEG_CHECKED
+                    },
+                );
             }
             Ok(engine)
         }

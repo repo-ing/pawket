@@ -10,7 +10,7 @@ set -eu
 repo="${PAWKET_REPO:-repo-ing/pawket}"
 install_dir="${PAWKET_INSTALL_DIR:-$HOME/.local/share/pawket}"
 bin_dir="${PAWKET_BIN_DIR:-$HOME/.local/bin}"
-tmp= stage= link_stage= lock=
+tmp='' stage='' link_stage='' lock=''
 had_install=0 had_link=0 switching=0 complete=0
 
 fail() { printf 'Pawket install: %s\n' "$1" >&2; exit 1; }
@@ -57,6 +57,7 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) platform=macos-arm64 ;;
   Darwin-x86_64) platform=macos-x64 ;;
   Linux-x86_64 | Linux-amd64) platform=linux-x64 ;;
+  Linux-aarch64 | Linux-arm64) platform=linux-arm64 ;;
   *) fail "there's no ready-made build for $(uname -s) $(uname -m) yet. Build from source: https://github.com/$repo#build-from-source" ;;
 esac
 need unzip
@@ -68,9 +69,9 @@ case "$bin_dir" in /*) ;; *) bin_dir="$(pwd -P)/$bin_dir" ;; esac
 while [ "${install_dir%/}" != "$install_dir" ]; do install_dir=${install_dir%/}; done
 case "${install_dir##*/}" in '' | . | ..) fail "choose a dedicated PAWKET_INSTALL_DIR folder." ;; esac
 mkdir -p "$(dirname "$install_dir")" "$bin_dir"
-install_parent=$(CDPATH= cd -P "$(dirname "$install_dir")" && pwd -P)
+install_parent=$(CDPATH='' cd -P "$(dirname "$install_dir")" && pwd -P)
 install_dir="$install_parent/${install_dir##*/}"
-bin_dir=$(CDPATH= cd -P "$bin_dir" && pwd -P)
+bin_dir=$(CDPATH='' cd -P "$bin_dir" && pwd -P)
 case "$bin_dir/" in "$install_dir/"*) fail "PAWKET_BIN_DIR must be outside PAWKET_INSTALL_DIR." ;; esac
 
 lock_path="$install_parent/.${install_dir##*/}.install-lock"
@@ -82,15 +83,16 @@ managed_link() {
   [ -L "$bin_dir/pawket" ] || return 1
   target=$(readlink "$bin_dir/pawket") || return 1
   case "$target" in /*) ;; *) target="$bin_dir/$target" ;; esac
-  target_parent=$(CDPATH= cd -P "$(dirname "$target")" 2>/dev/null && pwd -P) || return 1
+  target_parent=$(CDPATH='' cd -P "$(dirname "$target")" 2>/dev/null && pwd -P) || return 1
   [ "$target_parent/${target##*/}" = "$install_dir/pawket" ]
 }
 
 if exists "$install_dir"; then
-  [ -d "$install_dir" ] && [ ! -L "$install_dir" ] &&
+  if ! { [ -d "$install_dir" ] && [ ! -L "$install_dir" ] &&
     [ -f "$install_dir/pawket" ] && [ ! -L "$install_dir/pawket" ] &&
-    [ -x "$install_dir/pawket" ] && [ -f "$install_dir/START.md" ] ||
+    [ -x "$install_dir/pawket" ] && [ -f "$install_dir/START.md" ]; }; then
     fail "$install_dir exists and isn't a Pawket install. Set PAWKET_INSTALL_DIR to another folder."
+  fi
   [ ! -L "$install_dir/.pawket-install" ] || fail "the install marker is a symbolic link; nothing was replaced."
   # Accept old installer versions, which had no marker, only with their link.
   if [ ! -f "$install_dir/.pawket-install" ] ||
@@ -100,8 +102,9 @@ if exists "$install_dir"; then
   had_install=1
 fi
 if exists "$bin_dir/pawket"; then
-  [ "$had_install" = 1 ] && managed_link ||
+  if [ "$had_install" != 1 ] || ! managed_link; then
     fail "$bin_dir/pawket already exists and isn't this Pawket install's link. Set PAWKET_BIN_DIR to another folder."
+  fi
   had_link=1
 fi
 
@@ -122,13 +125,17 @@ else
     need shasum
     actual=$(shasum -a 256 "$tmp/$zip" | awk '{ print $1 }')
   fi
-  [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "the download didn't match its checksum, so nothing was installed."
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    fail "the download didn't match its checksum, so nothing was installed."
+  fi
 fi
 
 unzip -q "$tmp/$zip" -d "$tmp/unpacked" || fail "couldn't unpack the ZIP; your current install is unchanged."
 package="$tmp/unpacked/Pawket"
-[ -f "$package/pawket" ] && [ ! -L "$package/pawket" ] &&
-  [ -x "$package/pawket" ] && [ -f "$package/START.md" ] || fail "the ZIP doesn't contain a complete Pawket program."
+if ! { [ -f "$package/pawket" ] && [ ! -L "$package/pawket" ] &&
+  [ -x "$package/pawket" ] && [ -f "$package/START.md" ]; }; then
+  fail "the ZIP doesn't contain a complete Pawket program."
+fi
 [ -z "$(find "$package" -type l -print)" ] || fail "the ZIP contains unexpected symbolic links."
 
 # Stage beside the destination so both renames stay on the same filesystem.
@@ -179,6 +186,7 @@ mv -f "$link_stage/pawket" "$bin_dir/pawket" || fail "couldn't install the comma
 complete=1
 
 printf '\nPawket is installed: %s\n' "$bin_dir/pawket"
+# shellcheck disable=SC2016 # The hint prints $PATH for the user's shell to expand.
 case ":${PATH:-}:" in
   *":$bin_dir:"*) ;;
   *) printf 'Add it to your PATH:  export PATH='; quote "$bin_dir"; printf ':"$PATH"\n' ;;

@@ -404,10 +404,12 @@ pub(crate) const QUICK_VIDEO: &str = "ytdlp-quick-video";
 pub(crate) const LIVE: &str =
     "This is a live or upcoming stream. Pawket can save it once it has ended.";
 
-/// A shortcut saved without a look-up. The title comes from yt-dlp's file,
-/// and yt-dlp itself must skip live streams, as there was no look-up to.
-fn skips_look_up(format: &MediaFormat) -> bool {
-    is_quick_audio(format) || format.id == QUICK_VIDEO
+/// A save without a look-up: a shortcut, or a format ID that names its own
+/// selection, whose info has no title (a looked-up title is never empty).
+/// The title comes from yt-dlp's file, and yt-dlp itself must skip live
+/// streams, as there was no look-up to.
+fn skips_look_up(format: &MediaFormat, info: &MediaInfo) -> bool {
+    is_quick_audio(format) || format.id == QUICK_VIDEO || info.title.is_empty()
 }
 
 /// The quick audio choices, whose engine-level routing picks between the
@@ -481,7 +483,7 @@ pub(crate) async fn download_with_options(
         if let Some(ffmpeg) = ffmpeg {
             command.arg("--ffmpeg-location").arg(ffmpeg);
         }
-        if skips_look_up(format) {
+        if skips_look_up(format, info) {
             command.args([
                 "--match-filter",
                 "live_status!=?is_live & live_status!=?is_upcoming",
@@ -527,12 +529,12 @@ pub(crate) async fn download_with_options(
     .await;
     let (file, bytes) = match saved {
         // A clean exit with nothing saved is yt-dlp skipping a live stream.
-        Err(PawketError::SourceUnavailable(_)) if skips_look_up(format) && !used_worker => {
+        Err(PawketError::SourceUnavailable(_)) if skips_look_up(format, info) && !used_worker => {
             return Err(PawketError::SourceUnavailable(LIVE.into()));
         }
         saved => saved?,
     };
-    let title = if skips_look_up(format) || select::is_item(&format.id) {
+    let title = if skips_look_up(format, info) || select::is_item(&format.id) {
         file.file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(&info.title)
@@ -590,6 +592,14 @@ pub(crate) async fn download_with_options(
     })
 }
 
+/// Whether a format ID spells out its own yt-dlp selection (such as
+/// `ytdlp-1080p` or `ytdlp-mp3-128`), so a save can hand the link straight
+/// to yt-dlp, which finds the streams as it saves, without reading the link
+/// once more beforehand to list them. Playlist item IDs need that listing.
+pub(crate) fn names_selection(id: &str, can_merge: bool) -> bool {
+    !select::is_item(id) && select::plan(id, can_merge).is_some()
+}
+
 /// Follow yt-dlp's progress lines.
 async fn watch_progress(stdout: tokio::process::ChildStdout, progress: &Progress) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
@@ -632,6 +642,59 @@ async fn finished_file(work: &Path) -> Result<(PathBuf, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_that_spell_out_a_selection_skip_the_look_up() {
+        for id in [
+            "ytdlp-1080p",
+            "ytdlp-720p-mute",
+            "ytdlp-mp3-128",
+            "ytdlp-audio-m4a",
+            "ytdlp-best",
+            "ytdlp-quick-mp3",
+        ] {
+            assert!(names_selection(id, true), "{id}");
+        }
+        // Conversions need FFmpeg; other providers' IDs and items need a listing.
+        assert!(!names_selection("ytdlp-mp3-128", false));
+        assert!(names_selection("ytdlp-audio-m4a", false));
+        for id in [
+            "original",
+            "original-as-mp3-128",
+            "x-1-1280x720",
+            "mp3",
+            "ytdlp-",
+            "ytdlp-99999p",
+        ] {
+            assert!(!names_selection(id, true), "{id}");
+        }
+        assert!(!names_selection(
+            &format!("{}2-best", offer::ITEM_PREFIX),
+            true
+        ));
+    }
+
+    #[test]
+    fn saves_that_skipped_the_look_up_are_told_apart() {
+        let listed = MediaInfo {
+            title: "Listed title".into(),
+            ..Default::default()
+        };
+        let skipped = MediaInfo::default();
+        let named = MediaFormat {
+            id: "ytdlp-1080p".into(),
+            ..Default::default()
+        };
+        assert!(!skips_look_up(&named, &listed));
+        assert!(skips_look_up(&named, &skipped));
+        for id in [QUICK_VIDEO, "ytdlp-quick-mp3", "ytdlp-quick-original"] {
+            let quick = MediaFormat {
+                id: id.into(),
+                ..Default::default()
+            };
+            assert!(skips_look_up(&quick, &listed), "{id}");
+        }
+    }
 
     #[test]
     fn tally_adds_up_separate_tracks() {

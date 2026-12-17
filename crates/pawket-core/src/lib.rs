@@ -8,6 +8,8 @@ mod choice;
 mod convert;
 mod edit;
 mod facts;
+#[cfg(feature = "bench-fixtures")]
+mod fixture;
 mod network;
 mod parse;
 mod providers;
@@ -38,6 +40,8 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 
 pub const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
+/// The `download` selection for a quick 128 kbps MP3 of any supported link.
+pub const QUICK_MP3: &str = "mp3";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -287,6 +291,24 @@ impl Engine {
         Ok(self)
     }
 
+    /// Use an FFmpeg that an earlier `with_ffmpeg` check accepted, without
+    /// starting it again; `opus` is whether that check found libopus. The
+    /// caller vouches that the file is unchanged since that check. If it no
+    /// longer works, the first conversion reports the error.
+    pub async fn with_ffmpeg_known(mut self, executable: PathBuf, opus: bool) -> Result<Self> {
+        let executable = tokio::fs::canonicalize(executable)
+            .await
+            .map_err(|_| PawketError::ConverterUnavailable)?;
+        self.ffmpeg = Some(executable);
+        self.encoders = convert::Encoders { opus };
+        Ok(self)
+    }
+
+    /// The configured FFmpeg executable, when one is configured.
+    pub fn ffmpeg_executable(&self) -> Option<PathBuf> {
+        self.ffmpeg.clone()
+    }
+
     pub fn can_convert(&self) -> bool {
         self.ffmpeg.is_some()
     }
@@ -526,16 +548,29 @@ impl Engine {
 
     /// Download an inspected format, converting only when explicitly selected.
     /// Files are streamed and committed without replacing existing files.
+    ///
+    /// `selection` is a format ID from `inspect`, or [`QUICK_MP3`] for the
+    /// 128 kbps MP3 the app's Save MP3 button makes. A yt-dlp ID that spells
+    /// out its selection, such as `ytdlp-1080p`, goes straight to yt-dlp
+    /// without listing the link's formats first.
     pub async fn download(
         &self,
         input: &str,
         directory: &Path,
         selection: Option<&str>,
     ) -> Result<DownloadResult> {
-        if selection.is_none() {
-            if let Some((info, format)) = self.quick_video(input)? {
-                return self.download_format(&info, &format, directory).await;
-            }
+        if selection == Some(QUICK_MP3) {
+            let (info, format) = self.mp3_selection(input).await?;
+            return self.download_format(&info, &format, directory).await;
+        }
+        // Some saves need nothing a look-up would tell, so yt-dlp finds the
+        // link's streams as it saves instead of reading the link twice.
+        let shortcut = match selection {
+            None => self.quick_video(input)?,
+            Some(id) => self.ytdlp_selection(input, id)?,
+        };
+        if let Some((info, format)) = shortcut {
+            return self.download_format(&info, &format, directory).await;
         }
         let info = self.inspect(input).await?;
         let format = match selection {
@@ -571,6 +606,30 @@ impl Engine {
             unsupported: vec![],
             thumbnail_url: None,
             captions: Vec::new(),
+        };
+        Ok(Some((info, format)))
+    }
+
+    /// A save of yt-dlp format `id` without a look-up first, when `id`
+    /// spells out its own selection and yt-dlp is configured. yt-dlp then
+    /// reads the link once, as it saves, instead of once to list formats
+    /// and again to save. The empty title marks the skipped look-up: yt-dlp
+    /// refuses a live stream, and its file name supplies the title.
+    fn ytdlp_selection(&self, input: &str, id: &str) -> Result<Option<(MediaInfo, MediaFormat)>> {
+        if self.ytdlp.get().is_none() || !ytdlp::names_selection(id, self.can_convert()) {
+            return Ok(None);
+        }
+        let source = network::validate_url(input)?;
+        let format = MediaFormat {
+            id: id.into(),
+            url: source.to_string(),
+            ..Default::default()
+        };
+        let info = MediaInfo {
+            source_url: source.to_string(),
+            provider: ytdlp::PROVIDER.into(),
+            formats: vec![format.clone()],
+            ..Default::default()
         };
         Ok(Some((info, format)))
     }
@@ -754,6 +813,57 @@ fn normalized_mime(response: &reqwest::Response) -> String {
 /// DNS names are additionally resolved, validated and pinned before fetching.
 pub fn validate_public_url(input: &str) -> Result<Url> {
     network::validate_url(input)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    async fn with_ytdlp() -> Engine {
+        // Any existing file stands in for yt-dlp; nothing here runs it.
+        let stand_in = std::env::current_exe().unwrap();
+        Engine::new()
+            .unwrap()
+            .with_ytdlp_known(stand_in, "2026.12.12".into())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_spelled_out_ytdlp_id_skips_the_look_up() {
+        let engine = with_ytdlp().await;
+        let url = "https://www.youtube.com/watch?v=SkVqJ1SGeL0";
+        let (info, format) = engine.ytdlp_selection(url, "ytdlp-1080p").unwrap().unwrap();
+        assert_eq!(
+            (info.provider.as_str(), info.title.as_str()),
+            (ytdlp::PROVIDER, "")
+        );
+        assert_eq!(
+            (format.id.as_str(), format.url.as_str()),
+            ("ytdlp-1080p", url)
+        );
+        // Conversions need FFmpeg, which this engine lacks: list first, as before.
+        assert!(engine
+            .ytdlp_selection(url, "ytdlp-mp3-128")
+            .unwrap()
+            .is_none());
+        assert!(engine.ytdlp_selection(url, "original").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_short_cut_keeps_the_network_rules_and_needs_yt_dlp() {
+        let engine = with_ytdlp().await;
+        assert!(matches!(
+            engine.ytdlp_selection("https://127.0.0.1/a.mp4", "ytdlp-1080p"),
+            Err(PawketError::BlockedAddress)
+        ));
+        let without = Engine::new().unwrap();
+        let url = "https://www.youtube.com/watch?v=SkVqJ1SGeL0";
+        assert!(without
+            .ytdlp_selection(url, "ytdlp-1080p")
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,233 @@
+name: Pawket builds
+
+# Every push packages ZIPs as workflow artifacts and tests the installers on
+# them. A pushed tag such as v0.3.0 also publishes them as a GitHub Release,
+# with SHA256SUMS (and SHA256SUMS.txt) for install.sh and install.ps1, plus a
+# Homebrew formula and Scoop manifest, and updates repo-ing/homebrew-tap
+# when the HOMEBREW_TAP_TOKEN secret is set.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    # Signing secrets live in the "release" environment, which only v* tags
+    # may use, so branch builds never see them and stay unsigned.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
+    env:
+      # Turn on per platform once its account exists (repository variables
+      # PAWKET_REQUIRE_MAC_SIGNING / PAWKET_REQUIRE_WINDOWS_SIGNING = 1). A tag
+      # build then fails instead of publishing that platform unsigned.
+      PAWKET_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && (startsWith(matrix.platform, 'macos') && vars.PAWKET_REQUIRE_MAC_SIGNING || matrix.platform == 'windows-x64' && vars.PAWKET_REQUIRE_WINDOWS_SIGNING) || '' }}
+      PAWKET_MAC_SIGN_IDENTITY: ${{ secrets.PAWKET_MAC_SIGN_IDENTITY }}
+      PAWKET_NOTARY_KEY: ${{ secrets.PAWKET_NOTARY_KEY }}
+      PAWKET_NOTARY_KEY_ID: ${{ secrets.PAWKET_NOTARY_KEY_ID }}
+      PAWKET_NOTARY_ISSUER: ${{ secrets.PAWKET_NOTARY_ISSUER }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      PAWKET_SIGNING_ENDPOINT: ${{ secrets.PAWKET_SIGNING_ENDPOINT }}
+      PAWKET_SIGNING_ACCOUNT: ${{ secrets.PAWKET_SIGNING_ACCOUNT }}
+      PAWKET_SIGNING_PROFILE: ${{ secrets.PAWKET_SIGNING_PROFILE }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux builds are static (musl), so they run on any distribution.
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            binary: target/x86_64-unknown-linux-musl/release/pawket
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: target/aarch64-unknown-linux-musl/release/pawket
+          - platform: macos-arm64
+            runner: macos-15
+            binary: target/release/pawket
+          - platform: macos-x64
+            runner: macos-15-intel
+            binary: target/release/pawket
+          - platform: windows-x64
+            runner: windows-2022
+            binary: target/release/pawket.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Rust where the runner has none
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build Pawket
+        if: matrix.target == ''
+        run: cargo +stable build --release --locked -p pawket
+      - name: Build Pawket as a static Linux program
+        if: matrix.target != ''
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends musl-tools
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          cargo +stable build --release --locked -p pawket --target "${{ matrix.target }}"
+          kind=$(file "${{ matrix.binary }}") && echo "$kind"
+          case "$kind" in *'statically linked'* | *'static-pie linked'*) ;; *) echo 'Expected a static program.'; exit 1 ;; esac
+      - name: Load the Mac signing certificate
+        if: runner.os == 'macOS'
+        env:
+          PAWKET_MAC_CERT_P12: ${{ secrets.PAWKET_MAC_CERT_P12 }}
+          PAWKET_MAC_CERT_PASSWORD: ${{ secrets.PAWKET_MAC_CERT_PASSWORD }}
+        run: python scripts/release/mac_sign.py setup-keychain
+      - name: Sign the engine
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            macOS) python scripts/release/mac_sign.py binary "${{ matrix.binary }}" ;;
+            Windows) python scripts/release/windows/sign.py "${{ matrix.binary }}" ;;
+          esac
+      - name: Package and test the ZIP
+        shell: bash
+        run: |
+          python scripts/release/package.py "${{ matrix.platform }}" "${{ matrix.binary }}" "dist/pawket-${{ matrix.platform }}.zip"
+          python scripts/release/smoke.py "dist/pawket-${{ matrix.platform }}.zip"
+      - name: Install the ZIP with install.sh
+        if: runner.os != 'Windows'
+        env:
+          PAWKET_ZIP: dist/pawket-${{ matrix.platform }}.zip
+          PAWKET_INSTALL_DIR: ${{ runner.temp }}/installed/pawket
+          PAWKET_BIN_DIR: ${{ runner.temp }}/installed/bin
+        run: |
+          sh install.sh
+          sh install.sh
+          "$PAWKET_BIN_DIR/pawket" --version
+      - name: Install the ZIP with install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:PAWKET_ZIP = "dist/pawket-windows-x64.zip"
+          $env:PAWKET_INSTALL_DIR = "$env:RUNNER_TEMP\installed\pawket"
+          # As the one-line install runs it: the script's text, through Invoke-Expression.
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          & "$env:PAWKET_INSTALL_DIR\pawket.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $env:PAWKET_INSTALL_DIR) { throw 'install.ps1 did not add its folder to PATH' }
+      - name: Notarize the Mac engine ZIP
+        if: runner.os == 'macOS'
+        run: python scripts/release/mac_sign.py notarize "dist/pawket-${{ matrix.platform }}.zip"
+      - name: Bundle the Apple silicon app for release
+        if: matrix.platform == 'macos-arm64' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          archive=dist/pawket-macos-arm64.zip
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python scripts/release/mac-app/build.py "$archive" dist/Pawket-for-Mac.zip --sha256 "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" --version "$version"
+      - name: Bundle Windows installer for release
+        if: matrix.platform == 'windows-x64' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          $env:PATH += ";${env:ProgramFiles(x86)}\NSIS"
+          $archive = "dist/pawket-windows-x64.zip"
+          python scripts/release/windows/build.py $archive dist/Pawket-Setup.exe --sha256 ((Get-FileHash $archive).Hash.ToLower())
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/release/windows/test.ps1 -Installer ./dist/Pawket-Setup.exe
+      - name: Remove the Mac signing keychain
+        if: always() && runner.os == 'macOS'
+        run: python scripts/release/mac_sign.py remove-keychain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pawket-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/Pawket-Setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        # SHA256SUMS keeps older installers working; SHA256SUMS.txt is the same list.
+        run: sha256sum -- *.zip Pawket-Setup.exe > SHA256SUMS && cp SHA256SUMS SHA256SUMS.txt && cat SHA256SUMS
+      - name: Homebrew formula and Scoop manifest
+        run: python3 scripts/release/package_managers.py "$GITHUB_REF_NAME" --sums dist/SHA256SUMS --output dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > existing.json; then
+            python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          release = json.loads(Path("existing.json").read_text())
+          expected = {p.name for p in Path("dist").iterdir() if p.is_file()}
+          uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded" and a["size"] > 0}
+          if release["isDraft"] or not expected.issubset(uploaded):
+              raise SystemExit("Existing release is a draft or lacks required assets; inspect before publishing.")
+          print("This version is already published with all required assets.")
+          PYTHON
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/Pawket-Setup.exe dist/SHA256SUMS dist/SHA256SUMS.txt \
+              dist/pawket.rb dist/pawket.json \
+              --repo "$GITHUB_REPOSITORY" --title "Pawket $GITHUB_REF_NAME" --generate-notes
+          fi
+      - name: Update the Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::No HOMEBREW_TAP_TOKEN secret, so repo-ing/homebrew-tap was not updated."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/repo-ing/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/pawket.rb tap/Formula/pawket.rb
+          cd tap
+          git add Formula/pawket.rb
+          if git diff --cached --quiet; then
+            echo "The tap already has this formula."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "pawket ${GITHUB_REF_NAME#v}"
+          git push origin HEAD
+      - name: Propose this release's formula and Scoop manifest for main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/pawket.rb Formula/pawket.rb
+          cp dist/pawket.json scoop/pawket.json
+          if git diff --quiet; then
+            echo "Formula/ and scoop/ already match this release."
+            exit 0
+          fi
+          branch="package-managers/$GITHUB_REF_NAME"
+          git switch -c "$branch"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -am "Package managers: pawket ${GITHUB_REF_NAME#v}"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "Package managers: pawket ${GITHUB_REF_NAME#v}" \
+            --body "The Homebrew formula and Scoop manifest for $GITHUB_REF_NAME, written by the release workflow." ||
+            echo "::warning::Pushed $branch but couldn't open its pull request. Allow GitHub Actions to create pull requests (Settings → Actions → General), or open it by hand."

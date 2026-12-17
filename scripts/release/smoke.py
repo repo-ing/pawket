@@ -60,6 +60,24 @@ def check_app(address):
         raise AssertionError("Expected the paired API to reject a loopback download")
 
 
+def check_release_rules(binary, cwd):
+    """Benchmark builds may fetch one loopback origin; a release never does,
+    whatever PAWKET_BENCH_FIXTURE_ORIGIN says."""
+    origin = "http://127.0.0.1:9"
+    result = subprocess.run(
+        [str(binary), "--no-detect", "inspect", f"{origin}/clip.mp4"],
+        cwd=cwd,
+        env={**os.environ, "PAWKET_BENCH_FIXTURE_ORIGIN": origin},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    # Refused as a link, not tried and then unreachable.
+    refused = result.returncode != 0 and "https://" in result.stderr
+    assert refused, f"A release build must refuse the benchmark fixture origin: {result.stderr}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -78,6 +96,7 @@ def main():
         assert os.access(binary, os.X_OK)
         cwd = root / "separate working directory"
         cwd.mkdir()
+        check_release_rules(binary, cwd)
         log = root / "pawket.log"
         with log.open("w", encoding="utf-8") as stream:
             process = subprocess.Popen(

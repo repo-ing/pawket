@@ -34,7 +34,8 @@ class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pawket installer ")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Resolved, as the installer resolves it: macOS's temporary folder is a link.
+        self.root = Path(self.temp.name).resolve()
         self.install = self.root / "app files" / "Pawket"
         self.bin = self.root / "command files"
         self.link = self.bin / "pawket"
@@ -51,14 +52,15 @@ class InstallerTests(unittest.TestCase):
             "PAWKET_TEST_ARCHIVE": str(self.archive),
             "PAWKET_TEST_FAILURE": str(self.root / "failure-used"),
         }
-        executable(self.mocks / "uname", "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo x86_64;; esac\n")
+        executable(self.mocks / "uname",
+                   "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo \"${PAWKET_TEST_MACHINE:-x86_64}\";; esac\n")
         # Never let a test accidentally contact GitHub, including the download path.
         executable(
             self.mocks / "curl",
             "#!/bin/sh\nset -eu\n"
             "case \"$2\" in\n"
-            "  */pawket-linux-x64.zip) cp \"$PAWKET_TEST_ARCHIVE\" \"$4\";;\n"
-            "  */SHA256SUMS) printf '%s  pawket-linux-x64.zip\\n' \"$PAWKET_TEST_CHECKSUM\" > \"$4\";;\n"
+            "  */pawket-linux-*.zip) cp \"$PAWKET_TEST_ARCHIVE\" \"$4\";;\n"
+            "  */SHA256SUMS) printf '%s  pawket-linux-%s.zip\\n' \"$PAWKET_TEST_CHECKSUM\" \"${PAWKET_TEST_PLATFORM:-x64}\" > \"$4\";;\n"
             "  *) echo 'Unexpected test URL' >&2; exit 99;;\n"
             "esac\n",
         )
@@ -177,6 +179,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, self.last_output)
         self.assert_version("2.0.0")
         self.assert_clean()
+
+    def test_arm_linux_downloads_the_arm_build(self):
+        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        result = self.run_installer(PAWKET_ZIP="", PAWKET_TEST_CHECKSUM=checksum, PAWKET_TEST_MACHINE="aarch64",
+                                    PAWKET_TEST_PLATFORM="arm64")
+        self.assertEqual(result.returncode, 0, self.last_output)
+        self.assertIn("pawket-linux-arm64.zip", self.last_output)
+        self.assert_version("2.0.0")
+        # The x64 checksum line doesn't vouch for the ARM download.
+        self.install_dir_reset()
+        result = self.run_installer(PAWKET_ZIP="", PAWKET_TEST_CHECKSUM=checksum, PAWKET_TEST_MACHINE="aarch64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("didn't match its checksum", self.last_output)
+
+    def install_dir_reset(self):
+        shutil.rmtree(self.install)
+        self.link.unlink()
 
     def test_bad_checksum_preserves_previous_install(self):
         self.old_install()

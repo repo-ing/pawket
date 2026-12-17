@@ -1,0 +1,4 @@
+# Generated media and results; see README.md.
+.fixtures/
+out/
+__pycache__/

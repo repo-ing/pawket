@@ -1,9 +1,19 @@
 [package]
 name = "pawket-core"
 version.workspace = true
-edition = "2021"
-license = "MIT"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Bounded Rust media inspection and downloading for Pawket"
+readme = "README.md"
+keywords = ["media", "download", "video", "audio", "ssrf"]
+categories = ["multimedia", "network-programming"]
+
+[features]
+# Benchmark builds only, never releases: lets `benchmarks/bench.py --local`
+# serve media from 127.0.0.1. See crates/pawket-core/src/fixture.rs.
+bench-fixtures = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

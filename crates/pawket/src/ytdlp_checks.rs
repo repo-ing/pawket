@@ -1,7 +1,7 @@
-//! Remembering which yt-dlp files ran, so one-off commands needn't start
-//! yt-dlp just to ask its version. A check is reused only for the same
-//! file, unchanged, for a day; after that, after any change, or after a
-//! failure, yt-dlp is asked again.
+//! Remembering which yt-dlp and FFmpeg files ran, so one-off commands
+//! needn't start yt-dlp just to ask its version, or FFmpeg to list its
+//! encoders. A check is reused only for the same file, unchanged, for a
+//! day; after that, after any change, or after a failure, it is made again.
 
 use serde::{Deserialize, Serialize};
 use std::{

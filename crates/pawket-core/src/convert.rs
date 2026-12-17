@@ -178,8 +178,12 @@ pub(crate) async fn check_executable(executable: PathBuf) -> Result<(PathBuf, En
     let executable = tokio::fs::canonicalize(executable)
         .await
         .map_err(|_| PawketError::ConverterUnavailable)?;
-    let protocols = list_feature(&executable, "-protocols").await?;
-    let encoders = list_feature(&executable, "-encoders").await?;
+    // Both lists at once: each is a separate FFmpeg start of about 20 ms.
+    let (protocols, encoders) = tokio::join!(
+        list_feature(&executable, "-protocols"),
+        list_feature(&executable, "-encoders")
+    );
+    let (protocols, encoders) = (protocols?, encoders?);
     // FLAC and 16-bit PCM are built into every FFmpeg; these are not.
     let required = ["libmp3lame", "libx264", "aac", "flac", "pcm_s16le"];
     if protocols.lines().filter(|line| line.trim() == "fd").count() < 2
