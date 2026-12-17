@@ -3,6 +3,7 @@
 //! Nothing here runs a process or touches the network, so every rule is
 //! covered by fixture tests.
 
+use super::captions::{caption_tracks, lenient, lenient_tracks, Tracks};
 use super::offer::{self, Abilities, Track};
 use crate::{network, MediaFormat, MediaInfo, PawketError, UnsupportedStream};
 use serde::Deserialize;
@@ -22,8 +23,16 @@ pub(crate) struct Info {
     title: Option<String>,
     #[serde(default)]
     webpage_url: Option<String>,
-    #[serde(default)]
+    // Extras that an odd extractor may give in another shape: a bad one is
+    // dropped rather than failing the whole inspection.
+    #[serde(default, deserialize_with = "lenient")]
     thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "lenient_tracks")]
+    subtitles: Option<Tracks>,
+    #[serde(default, deserialize_with = "lenient_tracks")]
+    automatic_captions: Option<Tracks>,
     #[serde(default)]
     is_live: Option<bool>,
     #[serde(default)]
@@ -167,7 +176,7 @@ fn clean_extension(ext: &str) -> Option<String> {
         .then_some(ext)
 }
 
-fn clean_title(title: Option<&str>, fallback: &str) -> String {
+pub(super) fn clean_title(title: Option<&str>, fallback: &str) -> String {
     let title: String = title
         .unwrap_or_default()
         .trim()
@@ -222,6 +231,11 @@ pub(crate) fn to_media_info(
         formats,
         provider: PROVIDER.into(),
         unsupported,
+        captions: caption_tracks(
+            &info.subtitles,
+            &info.automatic_captions,
+            info.language.as_deref(),
+        ),
         thumbnail_url: info
             .thumbnail
             .as_deref()
@@ -396,6 +410,95 @@ mod tests {
 
     fn source() -> Url {
         Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap()
+    }
+
+    #[test]
+    fn odd_caption_data_never_fails_the_inspection() {
+        let base = r#""title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360"#;
+        let inspect = |extra: &str| {
+            let json = format!("{{{base},{extra}}}");
+            to_media_info(&source(), info(&json), MERGE)
+        };
+        let plain = inspect(r#""extra":1"#).unwrap().formats.len();
+        for odd in [
+            r#""language":5,"thumbnail":["x"]"#,
+            r#""subtitles":"none""#,
+            r#""subtitles":{"en":null,"de":[{"ext":7},{"ext":"vtt","name":{"x":1}}]}"#,
+            r#""automatic_captions":[1,2]"#,
+        ] {
+            let media = inspect(odd).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!(media.formats.len(), plain, "{odd}");
+        }
+        let kept =
+            inspect(r#""subtitles":{"en":null,"de":[{"ext":7},{"ext":"vtt","name":{"x":1}}]}"#)
+                .unwrap();
+        assert_eq!(
+            kept.captions
+                .iter()
+                .map(|t| t.lang.as_str())
+                .collect::<Vec<_>>(),
+            ["de"]
+        );
+    }
+
+    #[test]
+    fn many_uploaded_tracks_leave_room_for_the_automatic_one() {
+        let base = r#""title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360"#;
+        let uploaded: Vec<String> = (0..60)
+            .map(|n| format!(r#""l{n}":[{{"ext":"vtt"}}]"#))
+            .collect();
+        let json = format!(
+            r#"{{{base},"subtitles":{{{}}},"automatic_captions":{{"en-orig":[{{"ext":"vtt"}}]}}}}"#,
+            uploaded.join(",")
+        );
+        let tracks = to_media_info(&source(), info(&json), MERGE)
+            .unwrap()
+            .captions;
+        assert_eq!(tracks.len(), super::super::captions::MAX_CAPTION_TRACKS + 1);
+        assert!(tracks.last().unwrap().automatic);
+    }
+
+    #[test]
+    fn lists_uploaded_tracks_and_only_the_original_automatic_one() {
+        let base = r#""title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360"#;
+        let with = |extra: &str| {
+            let json = format!("{{{base},{extra}}}");
+            to_media_info(&source(), info(&json), MERGE)
+                .unwrap()
+                .captions
+        };
+        let tracks = with(
+            r#""subtitles":{"en":[{"ext":"json3"},{"ext":"vtt","name":"English"}],"de":[{"ext":"srt"}],"x.*":[{"ext":"vtt"}],"ja":[{"ext":"ttml"}],"live_chat":[{"ext":"vtt"}]},
+               "automatic_captions":{"en-orig":[{"ext":"vtt","name":"English (Original)"}],"fr":[{"ext":"vtt"}],"es":[{"ext":"vtt"}]}"#,
+        );
+        let names: Vec<_> = tracks
+            .iter()
+            .map(|t| (t.lang.as_str(), t.automatic))
+            .collect();
+        // English is spoken (its automatic original), so it comes first.
+        assert_eq!(names, [("en", false), ("de", false), ("en-orig", true)]);
+        assert_eq!(tracks[0].label.as_deref(), Some("English"));
+        let stated =
+            with(r#""language":"ja","subtitles":{"ar":[{"ext":"vtt"}],"ja-x1":[{"ext":"vtt"}]}"#);
+        assert_eq!(stated[0].lang, "ja-x1");
+        // Without a marked original, a short automatic list is kept and a long
+        // one (translations) narrows to the video's language.
+        assert_eq!(
+            with(r#""automatic_captions":{"en":[{"ext":"vtt"}],"de":[{"ext":"vtt"}]}"#).len(),
+            2
+        );
+        let many: Vec<String> = (0..30)
+            .map(|n| format!(r#""l{n}":[{{"ext":"vtt"}}]"#))
+            .collect();
+        let long = with(&format!(
+            r#""language":"l7","automatic_captions":{{{}}}"#,
+            many.join(",")
+        ));
+        assert_eq!(
+            long.iter().map(|t| t.lang.as_str()).collect::<Vec<_>>(),
+            ["l7"]
+        );
+        assert!(with(r#""subtitles":{}"#).is_empty());
     }
 
     #[test]

@@ -143,6 +143,7 @@ fn catalog(
         formats,
         unsupported: Vec::new(),
         thumbnail_url: video_id(source).map(|id| thumbnail_for(&id)),
+        captions: Vec::new(),
     })
 }
 
@@ -335,6 +336,7 @@ fn parse_player(source: &Url, id: &str, player: Player, can_mux: bool) -> Result
         formats,
         provider: "youtube".into(),
         thumbnail_url: Some(thumbnail_for(id)),
+        captions: Vec::new(),
         unsupported,
     })
 }

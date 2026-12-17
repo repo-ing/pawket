@@ -36,7 +36,9 @@ NO_MEDIA = "https://www.iana.org/help/example-domains"
 # Redirects to upload.wikimedia.org, which isn't commons.wikimedia.org.
 REDIRECT = "https://commons.wikimedia.org/wiki/Special:FilePath/Example.ogg"
 TOOLS = ["pawket_capabilities", "pawket_clip", "pawket_download", "pawket_download_batch",
-         "pawket_frame", "pawket_inspect", "pawket_thumbnail"]
+         "pawket_frame", "pawket_inspect", "pawket_thumbnail", "pawket_transcript"]
+# "Me at the zoo": uploaded English and German captions.
+CAPTIONED = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 CALL_TIMEOUT = 180.0
 
 
@@ -169,7 +171,7 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     checks = Checks()
     session = McpSession([*base, "mcp", "--output", str(output / "open")])
     try:
-        open_checks(checks, session, args.ffprobe)
+        open_checks(checks, session, args.ffprobe, bool(args.yt_dlp))
     finally:
         session.close()
     limits = ["--allow-site", "x.com", "--allow-site", "w3schools.com", "--allow-site", "commons.wikimedia.org",
@@ -186,6 +188,9 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
             read_only, "pawket_download", {"url": DIRECT_AUDIO}, "read_only"))
         checks.check("Read-only server still inspects", lambda: [] if not read_only.call(
             "pawket_inspect", {"url": DIRECT_AUDIO})[0] else ["inspect failed"])
+        if args.yt_dlp:
+            checks.check("Read-only server still reads transcripts", lambda: [] if not read_only.call(
+                "pawket_transcript", {"url": CAPTIONED})[0] else ["transcript failed"])
     finally:
         read_only.close()
     return checks
@@ -199,7 +204,7 @@ def bad_site_stops(base: list[str], output: Path) -> list[str]:
     return []
 
 
-def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
+def open_checks(checks: Checks, session: McpSession, ffprobe: str, has_ytdlp: bool) -> None:
     def tools() -> list[str]:
         names = sorted(tool["name"] for tool in session.request("tools/list", {})["tools"])
         return [] if names == TOOLS else [f"tools are {names}"]
@@ -243,7 +248,7 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
         saves = report.get("limits", {}).get("used", {}).get("saves")
         return [] if saves == 5 else [f"used saves is {saves}, expected 5"]
 
-    checks.check("Seven tools are listed", tools)
+    checks.check("Eight tools are listed", tools)
     checks.check("Capabilities report the default limits", capabilities)
     checks.check("want=video on an X post saves a measured video with sound", lambda: want(VIDEO, "video"))
     checks.check("want=image on an X post saves the photo", lambda: want(PHOTO, "image"))
@@ -251,6 +256,52 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
     checks.check("A batch saves in order and reports the bad link", batch)
     checks.check("Capabilities count the session's saves", used)
     edit_checks(checks, session, ffprobe, saved)
+    if has_ytdlp:
+        transcript_checks(checks, session)
+
+
+def transcript_checks(checks: Checks, session: McpSession) -> None:
+    def english() -> list[str]:
+        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "lang": "en", "timed": True})
+        if is_error:
+            return [f"transcript failed: {content}"]
+        problems = []
+        if "elephants" not in content.get("text", "") or "really long trunks" not in content.get("text", ""):
+            problems.append(f"unexpected text: {content.get('text', '')[:120]!r}")
+        if len(content.get("segments", [])) < 4 or content.get("automatic") is not False:
+            problems.append(f"{len(content.get('segments', []))} segments, automatic={content.get('automatic')}")
+        if not {"en", "de"} <= {track.get("lang") for track in content.get("available", [])}:
+            problems.append(f"available is {content.get('available')}")
+        first = (content.get("segments") or [{}])[0]
+        if first.get("start_ms") != 1200:
+            problems.append(f"first segment starts at {first.get('start_ms')}, expected 1200")
+        return problems
+
+    def later_page() -> list[str]:
+        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "from_ms": 7000, "timed": True})
+        if is_error:
+            return [f"transcript failed: {content}"]
+        starts = [segment["start_ms"] for segment in content.get("segments", [])]
+        problems = [] if starts and min(starts) >= 7000 else [f"segments start at {starts[:3]}"]
+        if "elephants" in content.get("text", ""):
+            problems.append("text from before 7000 ms came back")
+        plain, _ = session.call("pawket_transcript", {"url": CAPTIONED})[1], None
+        if "segments" in plain:
+            problems.append("segments came back without timed")
+        return problems
+
+    def missing_language() -> list[str]:
+        is_error, content = session.call("pawket_transcript", {"url": CAPTIONED, "lang": "ja"})
+        message = content.get("error", {}).get("message", "")
+        if not is_error or content["error"].get("code") != "no_captions" or "en" not in message:
+            return [f"expected no_captions naming the available languages, got {content}"]
+        return []
+
+    checks.check("A YouTube transcript has the uploaded English captions", english)
+    checks.check("A transcript can start later and leaves out timings unless asked", later_page)
+    checks.check("A missing language lists the available ones", missing_language)
+    checks.check("A file without captions says so", lambda: expect_error(
+        session, "pawket_transcript", {"url": DIRECT_AUDIO}, "no_captions"))
 
 
 def edit_checks(checks: Checks, session: McpSession, ffprobe: str, saved: dict[str, dict[str, Any]]) -> None:

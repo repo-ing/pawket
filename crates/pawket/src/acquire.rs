@@ -64,7 +64,7 @@ impl From<Refusal> for ToolError {
 }
 
 impl ToolError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_string(),
             message: message.into(),

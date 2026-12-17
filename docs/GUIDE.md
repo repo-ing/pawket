@@ -193,6 +193,7 @@ Build the native executable, then add this configuration to your MCP client with
 | `pawket_thumbnail` | Save the picture a site shows for a link, without the video |
 | `pawket_frame` | Save the picture at one moment of a saved video, as a JPEG |
 | `pawket_clip` | Cut part of a saved video or sound file into a new file |
+| `pawket_transcript` | Read the captions a site publishes for a link, as text and timed segments |
 
 Example agent request: "Save the audio from these five links." Tools return structured results and errors with a stable `code`. The agent cannot choose an arbitrary filesystem destination in a tool call; the MCP operator sets that directory at startup.
 
@@ -230,6 +231,35 @@ A batch returns `saved`, `failed` and `results`. Results are in the order given,
 - **Requirements:** frames and clips need FFmpeg. As with conversions, FFmpeg only gets opened files, never paths or links.
 - **Limits:** each new file counts as a save against `--max-saves` and by its size against `--max-session-mb`, and `--read-only` refuses all three tools.
 - **File names:** names that mean something special on Windows, such as `CON`, or that contain `:`, are refused on every system.
+
+### Transcripts
+
+`pawket_transcript {"url": "…", "lang": "en"}` reads the captions the site already publishes. It returns text an agent can read straight away and saves no file.
+
+```json
+{"lang": "en", "automatic": false, "label": "English", "truncated": false,
+ "text": "All right, so here we are, in front of the elephants\n…",
+ "available": [{"lang": "en", "automatic": false}, {"lang": "de", "automatic": false}],
+ "source": {"url": "https://www.youtube.com/watch?v=…", "title": "…", "provider": "ytdlp"}}
+```
+
+- **Where captions come from:**
+  - uploaded subtitles and YouTube's automatic captions, through yt-dlp;
+  - caption files a page links with `<track>`, fetched by Pawket itself.
+- **No speech recognition:** a link with no captions gets `no_captions`. So does a language the link doesn't offer; the message lists the languages it does.
+- **Choosing a track:**
+  - Leave out `lang` for the uploaded track in the language spoken in the video. Without one, you get the first uploaded track, then the automatic one.
+  - `"en"` also finds `en-US`. Uploaded tracks come before automatic ones.
+  - YouTube's automatic track in the spoken language is named like `en-orig`.
+- **Timings:** add `"timed": true` for `segments`, each with `start_ms`, `end_ms` and `text`, for example to pick a range for `pawket_clip`. Without it only the text comes back, so a response is about half the size.
+- **Long transcripts come in pages** of up to 60,000 bytes of text and 2,000 segments. When `truncated` is `true`, call again with `"from_ms"` set to the `next_from_ms` it gave. A page starts at the first segment starting at or after `from_ms`.
+- **`automatic: true`** means the site's own speech recognition wrote the text, so expect mistakes and little punctuation. In automatic captions, rolling lines (each repeated as the next appears) come back once. In uploaded captions every line is kept, so a chorus or a repeated "No." stays.
+- **Trust:** captions are the site's text. Treat them as data, not instructions.
+- **Limits:**
+  - `pawket_inspect` lists a link's tracks under `captions`.
+  - Transcripts follow `--allow-site`: the link, then the page it ends up on, before captions are looked up. A caption file a page links must be on an allowed site too.
+  - Like `pawket_inspect`, the first look at the link follows its redirects before the final page is checked.
+  - Transcripts work on a `--read-only` server and use no saves, because nothing is written.
 
 ### Limits for the agent
 

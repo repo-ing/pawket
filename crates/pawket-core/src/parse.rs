@@ -242,7 +242,59 @@ pub fn parse_html(base: &Url, source: &str) -> Result<MediaInfo> {
         provider: "html_media".into(),
         unsupported: Vec::new(),
         thumbnail_url: thumbnail,
+        captions: page_captions(base, &html),
     })
+}
+
+/// The most caption tracks read from one page.
+const MAX_PAGE_TRACKS: usize = 40;
+
+/// Caption files a page links with `<track kind="captions|subtitles">`.
+fn page_captions(base: &Url, html: &Html) -> Vec<crate::CaptionTrack> {
+    let selector =
+        Selector::parse("video track[src], audio track[src]").expect("constant selector");
+    let tracks = html
+        .select(&selector)
+        .filter(|track| {
+            let kind = track.value().attr("kind").unwrap_or("subtitles");
+            kind.eq_ignore_ascii_case("subtitles") || kind.eq_ignore_ascii_case("captions")
+        })
+        .filter_map(|track| {
+            let url = public_link(base, track.value().attr("src")?)?;
+            // A track without a usable language is still captions.
+            let lang = track
+                .value()
+                .attr("srclang")
+                .map(str::trim)
+                .filter(|lang| crate::captions::is_plain_language(lang))
+                .unwrap_or("und")
+                .to_string();
+            let label = track
+                .value()
+                .attr("label")
+                .map(str::trim)
+                .filter(|l| !l.is_empty());
+            let is_default = track.value().attr("default").is_some();
+            Some((
+                is_default,
+                crate::CaptionTrack {
+                    lang,
+                    label: label.map(|l| l.chars().take(MAX_LABEL_CHARS).collect()),
+                    automatic: false,
+                    url: Some(url),
+                },
+            ))
+        })
+        .take(MAX_PAGE_TRACKS)
+        .collect::<Vec<_>>();
+    // The track the page marks `default` is the one it shows first.
+    let (first, rest): (Vec<_>, Vec<_>) =
+        tracks.into_iter().partition(|(is_default, _)| *is_default);
+    first
+        .into_iter()
+        .chain(rest)
+        .map(|(_, track)| track)
+        .collect()
 }
 
 /// A page's link, made absolute, if it is a public HTTPS address.
@@ -315,6 +367,33 @@ mod tests {
             None
         );
         assert_eq!(page("", ""), None);
+    }
+
+    #[test]
+    fn lists_caption_tracks_a_page_links() {
+        let base = Url::parse("https://example.com/talk").unwrap();
+        let page = r#"<video src="/talk.mp4">
+            <track kind="captions" src="/en.vtt" srclang="en" label="English">
+            <track src="fr.vtt" srclang="fr">
+            <track kind="chapters" src="/chapters.vtt" srclang="en">
+            <track kind="subtitles" src="https://10.0.0.1/de.vtt" srclang="de">
+            <track kind="subtitles" src="/x.vtt" srclang="bad lang">
+            <track kind="subtitles" src="/main.vtt" srclang="es" default></video>"#;
+        let tracks = parse_html(&base, page).unwrap().captions;
+        let found: Vec<_> = tracks
+            .iter()
+            .map(|t| (t.lang.as_str(), t.url.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("es", "https://example.com/main.vtt"),
+                ("en", "https://example.com/en.vtt"),
+                ("fr", "https://example.com/fr.vtt"),
+                ("und", "https://example.com/x.vtt"),
+            ]
+        );
+        assert_eq!(tracks[1].label.as_deref(), Some("English"));
     }
 
     #[test]

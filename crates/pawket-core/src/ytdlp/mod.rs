@@ -4,6 +4,7 @@
 //! connection yt-dlp makes goes through a loopback proxy that applies the
 //! same public-HTTPS rules as native downloads (see `proxy`). Files are committed through Pawket’s no-overwrite storage.
 
+mod captions;
 mod cookies;
 mod offer;
 mod parse;
@@ -17,6 +18,7 @@ pub use cookies::CookieSource;
 pub(crate) use offer::{single, Abilities, Track};
 pub(crate) use parse::{MAX_ENTRIES, PROVIDER};
 
+use crate::captions::MAX_CAPTION_BYTES;
 use crate::{
     convert, network, storage, DownloadResult, MediaFormat, MediaInfo, PawketError, Progress,
     Result,
@@ -256,6 +258,88 @@ pub(crate) async fn inspect(
     })?;
     let generic = info.is_generic();
     parse::to_media_info(&url, info, abilities).map(|media| (media, generic))
+}
+
+/// Fetch one caption track as WebVTT or SRT text, without the video. Like
+/// every yt-dlp run, all connections go through the guard proxy.
+pub(crate) async fn caption_text(
+    backend: &Backend,
+    source: &Url,
+    lang: &str,
+    automatic: bool,
+) -> Result<String> {
+    // yt-dlp reads --sub-langs as a pattern; only plain names reach it.
+    if !crate::captions::is_plain_language(lang) {
+        return Err(PawketError::FormatUnavailable);
+    }
+    let (url, route_args) = routed_link(source.as_str()).await?;
+    let work = tempfile::Builder::new()
+        .prefix("pawket-captions-")
+        .tempdir()?;
+    let proxy = GuardProxy::start().await?;
+    let mut command = backend.command(&proxy);
+    command
+        // Captions don't need a downloadable format, and only the one
+        // video counts even if the site answers with a playlist.
+        .args([
+            "--skip-download",
+            "--ignore-no-formats-error",
+            "--playlist-end",
+            "1",
+        ])
+        .arg(if automatic {
+            "--write-auto-subs"
+        } else {
+            "--write-subs"
+        })
+        .arg("--sub-langs")
+        .arg(format!("^{lang}$"))
+        .args(["--sub-format", "vtt/srt", "-P"])
+        .arg(work.path())
+        .args(["-o", "captions.%(ext)s"])
+        .args(&route_args)
+        .arg("--")
+        .arg(url.as_str());
+    let mut run = Run::spawn(command)?;
+    let (stdout, stderr) = (run.stdout()?, run.stderr()?);
+    let read = async {
+        tokio::join!(
+            read_capped(stdout, MAX_STDERR_BYTES),
+            read_capped(stderr, MAX_STDERR_BYTES)
+        )
+    };
+    let (_, (errors, _)) = timeout(INSPECT_TIMEOUT, read)
+        .await
+        .map_err(|_| PawketError::Network("yt-dlp took too long to fetch the captions".into()))?;
+    let status = run.finish(EXIT_TIMEOUT).await?;
+    if !status.success() {
+        return Err(backend.error_from(&errors));
+    }
+    read_caption_file(work.path(), lang).await
+}
+
+/// The caption file yt-dlp wrote into `work`: `captions.<lang>.vtt`, or
+/// `.srt` when the site has no WebVTT.
+async fn read_caption_file(work: &Path, lang: &str) -> Result<String> {
+    for ext in ["vtt", "srt"] {
+        let path = work.join(format!("captions.{lang}.{ext}"));
+        let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if metadata.len() > MAX_CAPTION_BYTES {
+            return Err(PawketError::TooLarge {
+                limit: MAX_CAPTION_BYTES,
+            });
+        }
+        let bytes = tokio::fs::read(&path).await?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Err(PawketError::SourceUnavailable(
+        "The site listed captions, but yt-dlp couldn't fetch them.".into(),
+    ))
 }
 
 /// A link that passes Pawket's URL rules and whose host is public now. The
