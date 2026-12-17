@@ -78,7 +78,8 @@ jobs:
 
   benchmark:
     name: Benchmark harness smoke test (offline)
-    runs-on: ubuntu-22.04
+    # Pawket needs FFmpeg's fd protocol (FFmpeg 6+); 22.04 ships FFmpeg 4.4.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +101,13 @@ jobs:
           python3 benchmarks/bench.py --local --smoke --build --no-aria2c \
             --yt-dlp "$RUNNER_TEMP/yt-dlp" --output "$RUNNER_TEMP/bench"
           cat "$RUNNER_TEMP/bench/results.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the harness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: ignore
 
   browser:
     name: Browser jobs (web and extension)
