@@ -34,7 +34,7 @@ Before labeling any platform supported, verify representative live inputs agains
 
 X support, yt-dlp stream handling, persistent job recovery, cancellation, manual retry and extension right-click actions are implemented. Desktop packages, the Windows installer and the Apple silicon Mac app are available. Routes adapt without changing results: answers are still taken in a fixed order of preference, and the engine learns per network, site and task when to start a later route early because the ones ahead of it usually fail there (see [How Pawket picks a route](GUIDE.md#how-pawket-picks-a-route)). Further work should follow actual usage:
 
-1. Background completion notifications and checks with the installed extension's real browser permissions.
+1. Checks with the installed extension's real browser permissions. Completion notifications, drop, paste, share sheets, Services and the Mac shortcut are in place.
 2. Broader live provider and signed-in-media verification. Public links are now checked weekly and the results are published in [Reliability](RELIABILITY.md); signed-in media is not covered yet.
 3. Remote API and streamable HTTP MCP only after deployment/authentication and abuse controls are concrete.
 4. Further native/mobile sharing integrations if daily use demonstrates the need; the current iPhone handoff uses a-Shell mini and SW-DLT.

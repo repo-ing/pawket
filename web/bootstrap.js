@@ -1,7 +1,13 @@
 import init, { start } from "./pkg/pawket_browser.js";
 
 await init();
-start("web", "", false);
+// A share sheet or the desktop app opens "/?url=…" (or puts the link in
+// text or title). Rust finds the link; the address is cleaned so a reload
+// doesn't look it up again.
+const params = new URLSearchParams(location.search);
+const shared = ["url", "text", "title"].map(name => params.get(name) ?? "").join(" ").trim();
+if (shared) history.replaceState(null, "", "/");
+start("web", shared, shared !== "");
 
 const folderName = document.querySelector("#folder-name");
 const folderStatus = document.querySelector("#folder-status");

@@ -34,6 +34,11 @@ use uuid::Uuid;
 
 const INDEX: &str = include_str!("../../../web/index.html");
 const STYLE: &str = include_str!("../../../web/style.css");
+/// Lets a browser install the page as an app, which then appears in the
+/// system share sheet (Windows, Android, ChromeOS) and hands links to "/".
+const MANIFEST: &str = include_str!("../../../web/manifest.webmanifest");
+const ICON_192: &[u8] = include_bytes!("../../../web/icons/pawket-192.png");
+const ICON_512: &[u8] = include_bytes!("../../../web/icons/pawket-512.png");
 const BOOTSTRAP: &str = include_str!("../../../web/bootstrap.js");
 const BROWSER_JS: &str = include_str!("../../../web/pkg/pawket_browser.js");
 const BROWSER_WASM: &[u8] = include_bytes!("../../../web/pkg/pawket_browser_bg.wasm");
@@ -266,6 +271,18 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
     assets
         .route("/", get(index))
         .route("/style.css", get(style))
+        .route(
+            "/manifest.webmanifest",
+            get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], MANIFEST) }),
+        )
+        .route(
+            "/icons/pawket-192.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_192) }),
+        )
+        .route(
+            "/icons/pawket-512.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_512) }),
+        )
         .route("/health", get(|| async { Json(json!({"status":"ok", "version":env!("CARGO_PKG_VERSION"), "providers":pawket_core::PROVIDERS})) }))
         .route("/v1/capabilities", get(|State(state): State<AppState>| async move {
                 Json(capabilities(&state.engine))
@@ -1442,6 +1459,59 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["network"].is_string());
         assert_eq!(body["entries"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_page_can_be_installed_and_receive_shared_links() {
+        let (_directory, _state, router) = fixture().await;
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/manifest.webmanifest",
+                None,
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/manifest+json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest["share_target"]["action"], "/");
+        assert_eq!(manifest["share_target"]["params"]["url"], "url");
+        for icon in manifest["icons"].as_array().unwrap() {
+            let path = icon["src"].as_str().unwrap();
+            let response = router
+                .clone()
+                .oneshot(request(Method::GET, path, None, None, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(bytes.starts_with(b"\x89PNG"), "{path}");
+        }
+        // A shared link arrives as a query on the page itself.
+        let page = router
+            .oneshot(request(
+                Method::GET,
+                "/?url=https%3A%2F%2Fexample.com%2Fv",
+                None,
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
     }
 
     #[tokio::test]

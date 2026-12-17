@@ -23,6 +23,24 @@ def zip_app(app, output):
     # app keeps its signatures in its files, not in attributes.
     run("ditto", "-c", "-k", "--keepParent", "--norsrc", "--noextattr", app, output)
 
+def info_plist(version):
+    """The app's Info.plist: a Services entry for selected links, and
+    pawket://save?url=… links for Shortcuts and share sheet actions."""
+    return dict(
+        CFBundleName="Pawket", CFBundleDisplayName="Pawket", CFBundleExecutable="Pawket",
+        CFBundleIdentifier="app.repoing.pawket.launcher", CFBundlePackageType="APPL",
+        CFBundleIconFile="Pawket", CFBundleShortVersionString=version, CFBundleVersion="1",
+        LSMinimumSystemVersion="14.0", NSHighResolutionCapable=True,
+        CFBundleURLTypes=[dict(CFBundleURLName="Pawket link", CFBundleURLSchemes=["pawket"])],
+        NSServices=[dict(
+            NSMenuItem=dict(default="Save with Pawket"),
+            NSMessage="saveLink",
+            NSPortName="Pawket",
+            NSSendTypes=["public.url", "public.utf8-plain-text"],
+            NSRequiredContext=dict(),
+        )],
+    )
+
 def main(engine_zip, output, expected, version):
     # Fail on a missing or partial signing setup before any downloads.
     signing = mac_sign.from_env(os.environ)
@@ -49,7 +67,8 @@ def main(engine_zip, output, expected, version):
                 shutil.copy2(tool, helpers / tool.name, follow_symlinks=False)
         shutil.copytree(HERE.parent / "licenses", resources / "licenses")
         shutil.copy2(HERE.parent / "media-tools.json", resources / "upstream.json")
-        run("swiftc", "-O", "-target", "arm64-apple-macos14.0", HERE / "main.swift", "-o", macos / "Pawket")
+        run("swiftc", "-O", "-target", "arm64-apple-macos14.0", HERE / "main.swift", HERE / "Links.swift",
+            "-o", macos / "Pawket")
         icons = work / "Pawket.iconset"
         icons.mkdir()
         for size in (16, 32, 128, 256, 512):
@@ -59,11 +78,7 @@ def main(engine_zip, output, expected, version):
                 run("sips", "-z", pixels, pixels, HERE.parents[2] / "assets/brand/pawket-logo.png",
                     "--out", icons / f"icon_{size}x{size}{suffix}.png")
         run("iconutil", "-c", "icns", icons, "-o", resources / "Pawket.icns")
-        (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
-            CFBundleName="Pawket", CFBundleDisplayName="Pawket", CFBundleExecutable="Pawket",
-            CFBundleIdentifier="app.repoing.pawket.launcher", CFBundlePackageType="APPL",
-            CFBundleIconFile="Pawket", CFBundleShortVersionString=version, CFBundleVersion="1",
-            LSMinimumSystemVersion="14.0", NSHighResolutionCapable=True)))
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info_plist(version)))
         mac_sign.sign_app(app, signing)
         zip_app(app, output)
         if signing:
