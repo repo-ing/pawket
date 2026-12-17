@@ -81,18 +81,36 @@ impl Info {
     }
 }
 
+/// Containers that hold sound only. Ogg can hold video, but Ogg video is
+/// published as `.ogv`.
+const AUDIO_CONTAINERS: [&str; 9] = [
+    "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "wav", "weba",
+];
+
 fn codec_present(codec: &Option<String>) -> Option<bool> {
     codec.as_deref().map(|codec| codec != "none")
 }
 
 impl Format {
     fn has_video(&self) -> bool {
-        codec_present(&self.vcodec).unwrap_or(self.height.is_some())
+        // Some extractors report `height: 0` for audio; only a real height
+        // suggests a picture when no codec is stated.
+        codec_present(&self.vcodec).unwrap_or(self.height().is_some()) && !self.is_audio_only()
     }
 
-    /// True only when the source states there is no video track.
+    /// True when the source states there is no video track, or states no
+    /// codec and no height for a file in an audio-only container.
     fn is_audio_only(&self) -> bool {
-        self.vcodec.as_deref() == Some("none")
+        match self.vcodec.as_deref() {
+            Some("none") => true,
+            Some(_) => false,
+            None => {
+                self.height().is_none()
+                    && self.extension().is_some_and(|ext| {
+                        AUDIO_CONTAINERS.contains(&ext.to_ascii_lowercase().as_str())
+                    })
+            }
+        }
     }
 
     fn has_audio(&self) -> Option<bool> {
@@ -453,6 +471,36 @@ mod tests {
             .formats
             .iter()
             .all(|f| f.kind == crate::MediaKind::Audio));
+    }
+
+    #[test]
+    fn audio_files_with_unstated_codecs_and_zero_height_are_audio() {
+        // yt-dlp's Wikimedia extractor for File:Example.ogg (2026.12.12).
+        let json = r#"{"title":"Example","extractor_key":"WikimediaCommons","formats":[
+            {"format_id":"0","ext":"mp3","vcodec":null,"acodec":"mp3","width":0,"height":0},
+            {"format_id":"source","ext":"ogg","vcodec":null,"acodec":null,"width":0,"height":0}]}"#;
+        let media = to_media_info(&source(), info(json), MERGE).unwrap();
+        assert!(!media.formats.is_empty());
+        assert!(
+            media
+                .formats
+                .iter()
+                .all(|f| f.kind == crate::MediaKind::Audio),
+            "{:?}",
+            ids(&media)
+        );
+        assert!(media
+            .formats
+            .iter()
+            .all(|f| f.conversion != Some(crate::Conversion::Mute)));
+    }
+
+    #[test]
+    fn an_unstated_codec_with_a_real_height_is_still_video() {
+        let json = r#"{"title":"clip","formats":[
+            {"format_id":"a","ext":"mp4","vcodec":null,"acodec":null,"height":360}]}"#;
+        let media = to_media_info(&source(), info(json), MERGE).unwrap();
+        assert_eq!(media.formats[0].kind, crate::MediaKind::Video);
     }
 
     #[test]

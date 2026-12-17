@@ -97,7 +97,8 @@ pub(crate) fn plan(id: &str, can_merge: bool) -> Option<Plan> {
     if let Some(ext) = choice.strip_prefix("audio-") {
         let valid =
             !ext.is_empty() && ext.len() <= 5 && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-        return valid.then(|| Plan::download(vec!["-f".into(), format!("ba[ext={ext}]/ba")]));
+        return valid
+            .then(|| Plan::download(vec!["-f".into(), format!("ba[ext={ext}]/ba/b[ext={ext}]")]));
     }
     let (height, variant) = match choice.split_once("p-") {
         Some((height, variant)) => (height, Some(variant)),
@@ -193,9 +194,11 @@ mod tests {
             plan("ytdlp-item-4-audio", false).unwrap().args,
             ["-f", "ba/b"]
         );
+        // The last choice covers audio files whose codec yt-dlp doesn't state,
+        // which its `ba` never selects (Wikimedia's audio pages).
         assert_eq!(
             plan("ytdlp-audio-m4a", false).unwrap().args,
-            ["-f", "ba[ext=m4a]/ba"]
+            ["-f", "ba[ext=m4a]/ba/b[ext=m4a]"]
         );
         assert_eq!(plan("ytdlp-item-7-best", false).unwrap().args, ["-f", "b"]);
     }
