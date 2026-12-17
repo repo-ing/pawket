@@ -19,7 +19,10 @@ jobs:
     # may use, so branch builds never see them and stay unsigned.
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     env:
-      PAWKET_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+      # Turn on per platform once its account exists (repository variables
+      # PAWKET_REQUIRE_MAC_SIGNING / PAWKET_REQUIRE_WINDOWS_SIGNING = 1). A tag
+      # build then fails instead of publishing that platform unsigned.
+      PAWKET_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && (startsWith(matrix.platform, 'macos') && vars.PAWKET_REQUIRE_MAC_SIGNING || matrix.platform == 'windows-x64' && vars.PAWKET_REQUIRE_WINDOWS_SIGNING) || '' }}
       PAWKET_MAC_SIGN_IDENTITY: ${{ secrets.PAWKET_MAC_SIGN_IDENTITY }}
       PAWKET_NOTARY_KEY: ${{ secrets.PAWKET_NOTARY_KEY }}
       PAWKET_NOTARY_KEY_ID: ${{ secrets.PAWKET_NOTARY_KEY_ID }}

@@ -1,6 +1,8 @@
 # Signing and notarizing releases
 
-Unsigned downloads make macOS and Windows warn people before Pawket opens. A tagged release (`v*`) signs everything it ships and refuses to publish unsigned files. Builds of ordinary branches stay unsigned.
+Unsigned downloads make macOS and Windows warn people before Pawket opens. A tagged release (`v*`) signs everything it ships for each platform whose secrets are set. Builds of ordinary branches stay unsigned.
+
+Once a platform's account is set up, set the repository variable `PAWKET_REQUIRE_MAC_SIGNING` or `PAWKET_REQUIRE_WINDOWS_SIGNING` to `1`. A tag build then fails rather than publish that platform unsigned. Until then, its releases go out unsigned, and the README's [If your computer warns you](../README.md#if-your-computer-warns-you) section explains how to open them.
 
 | Platform | What is signed | Service |
 | --- | --- | --- |
