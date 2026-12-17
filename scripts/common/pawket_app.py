@@ -110,6 +110,18 @@ def identify(executable, version_flag):
     return str(path), {"path": str(path), "version": version, "sha256": digest.hexdigest()}
 
 
+LOG_TAIL_LINES = 20
+
+
+def log_tail(path, lines=LOG_TAIL_LINES):
+    """The last lines of a log, so a failure explains itself where it is shown."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        return f"(could not read {path}: {error})"
+    return "\n".join(text.splitlines()[-lines:]) or "(the log is empty)"
+
+
 class PawketApp:
     """One `pawket serve` process on a free loopback port.
 
@@ -156,7 +168,7 @@ class PawketApp:
         self.process = start_process(command, stdout=self.log, stderr=subprocess.STDOUT, env=env)
         while time.monotonic() - started < self.startup_timeout:
             if self.process.poll() is not None:
-                raise RuntimeError("Pawket exited during startup; see pawket.log")
+                raise RuntimeError(f"Pawket exited during startup:\n{log_tail(log_path)}")
             match = READY_LINE.search(log_path.read_text(encoding="utf-8", errors="replace"))
             if match:
                 self.base = match[1]

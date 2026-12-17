@@ -57,5 +57,6 @@ jobs:
           path: |
             ${{ runner.temp }}/compat/results.json
             ${{ runner.temp }}/compat/matrix.md
+            ${{ runner.temp }}/compat/pawket.log
           retention-days: 90
           if-no-files-found: ignore
