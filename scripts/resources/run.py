@@ -171,7 +171,8 @@ def summarise_all(collected: dict[str, dict[str, list[measure.JobResult]]]) -> S
             for job, by_tool in collected.items()}
 
 
-def idle_server(tools: Tools, seconds: int, work: Path) -> dict[str, Any]:
+def idle_server(tools: Tools, seconds: int, work: Path,
+                settle_s: float = IDLE_SETTLE_S) -> dict[str, Any]:
     """Start `pawket serve` as the desktop app does, wait until it is
     ready, then watch it do nothing."""
     output = Path(tempfile.mkdtemp(prefix="idle-", dir=work))
@@ -183,7 +184,7 @@ def idle_server(tools: Tools, seconds: int, work: Path) -> dict[str, Any]:
                                   start_new_session=True)
     try:
         ready_s = wait_until_ready(server, log, started)
-        time.sleep(IDLE_SETTLE_S)
+        time.sleep(settle_s)
         # The server and what it keeps running, such as its warm yt-dlp.
         idle = family.watch(lambda _: {server.pid}, seconds).idle()
         return {"ready_s": round(ready_s, 3), **idle.to_json()}

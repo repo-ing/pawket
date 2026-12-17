@@ -6,7 +6,7 @@ from __future__ import annotations
 import platform
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 import measure
@@ -75,30 +75,45 @@ def idle(first: Table, last: Table, pids: set[int], seconds: float,
                         largest_rss_bytes=max((process.rss_bytes for process in present), default=0))
 
 
-def power_by_process(report: str, pids: set[int]) -> dict[int, float] | None:
-    """Each of `pids`' energy impact, from the second of two
-    `top -l 2 -stats pid,power` samples. The first sample has no interval
-    behind it and always reads 0.0, so a report without a readable second
-    sample gives None, never zeros."""
-    samples: list[dict[int, str]] = []
+@dataclass(frozen=True)
+class Reading:
+    """One process in `top`'s second sample: energy impact, and physical
+    footprint (memory Activity Monitor shows, not counting shared pages)."""
+    power: float
+    footprint_bytes: int
+
+
+SIZE_UNITS = {"B": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+
+
+def parse_size(text: str) -> int:
+    """A `top` size such as 1808K or 23M+; the sign marks a change since
+    the last sample."""
+    value = text.rstrip("+-")
+    if not value or value[-1] not in SIZE_UNITS:
+        raise ValueError(f"not a size: {text!r}")
+    return int(float(value[:-1]) * SIZE_UNITS[value[-1]])
+
+
+def parse_top(report: str, pids: set[int]) -> dict[int, Reading] | None:
+    """Each of `pids`' reading from the second of two
+    `top -l 2 -stats pid,mem,power` samples. The first sample has no
+    interval behind it and always reads 0.0, so a report without a
+    readable second sample gives None, never zeros."""
+    samples: list[dict[int, list[str]]] = []
     for line in report.splitlines():
         fields = line.split()
         if fields[:1] == ["PID"]:
             samples.append({})
-        elif samples and len(fields) == 2 and fields[0].isdigit() and int(fields[0]) in pids:
-            samples[-1][int(fields[0])] = fields[1]
+        elif samples and len(fields) == 3 and fields[0].isdigit() and int(fields[0]) in pids:
+            samples[-1][int(fields[0])] = fields[1:]
     if len(samples) != 2 or not samples[1]:
         return None
     try:
-        return {pid: float(value) for pid, value in samples[1].items()}
+        return {pid: Reading(float(power), parse_size(mem))
+                for pid, (mem, power) in samples[1].items()}
     except ValueError:
         return None
-
-
-def energy(report: str, pids: set[int]) -> float | None:
-    """The energy impact of `pids` added up; see `power_by_process`."""
-    power = power_by_process(report, pids)
-    return None if power is None else sum(power.values())
 
 
 def new_system_helpers(before: Table, now: Table) -> set[int]:
@@ -112,19 +127,22 @@ def new_system_helpers(before: Table, now: Table) -> set[int]:
 
 @dataclass(frozen=True)
 class Watched:
-    """Two samples of a program and what it runs, and their energy impact."""
+    """Two samples of a program and what it runs, with `top`'s readings."""
     first: Table
     last: Table
-    pids: set[int]
+    pids: frozenset[int]
     seconds: float
-    power: dict[int, float] | None
+    readings: dict[int, Reading] | None
 
     def idle(self, leave_out: frozenset[int] | set[int] = frozenset()) -> measure.Idle:
         pids = self.pids - leave_out
-        impact = None
-        if self.power is not None and pids & self.power.keys():
-            impact = sum(value for pid, value in self.power.items() if pid in pids)
-        return idle(self.first, self.last, pids, self.seconds, impact)
+        read = [reading for pid, reading in (self.readings or {}).items() if pid in pids]
+        base = idle(self.first, self.last, set(pids), self.seconds)
+        if not read:
+            return base
+        return replace(base, energy_impact=sum(reading.power for reading in read),
+                       footprint_bytes=sum(reading.footprint_bytes for reading in read),
+                       largest_footprint_bytes=max(reading.footprint_bytes for reading in read))
 
 
 def snapshot() -> Table:
@@ -133,13 +151,13 @@ def snapshot() -> Table:
     return parse_table(done.stdout)
 
 
-def watch_energy(pids: set[int], seconds: int) -> dict[int, float] | None:
+def watch_top(pids: set[int], seconds: int) -> dict[int, Reading] | None:
     """Wait `seconds`; on macOS, read each of `pids`' energy impact over that
-    time, the figure Activity Monitor shows. Elsewhere there's no such figure."""
+    time and its footprint at the end. Elsewhere there are no such figures."""
     if platform.system() != "Darwin" or not pids:
         time.sleep(seconds)
         return None
-    command = ["top", "-l", "2", "-s", str(seconds), "-stats", "pid,power"]
+    command = ["top", "-l", "2", "-s", str(seconds), "-stats", "pid,mem,power"]
     for pid in sorted(pids):
         command += ["-pid", str(pid)]
     try:
@@ -147,7 +165,7 @@ def watch_energy(pids: set[int], seconds: int) -> dict[int, float] | None:
                               timeout=seconds + 60)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    return power_by_process(done.stdout, pids) if done.returncode == 0 else None
+    return parse_top(done.stdout, pids) if done.returncode == 0 else None
 
 
 def watch(roots: Callable[[Table], set[int]], seconds: int) -> Watched:
@@ -157,6 +175,7 @@ def watch(roots: Callable[[Table], set[int]], seconds: int) -> Watched:
     if not pids:
         raise RuntimeError("nothing to watch: the program isn't running")
     started = time.monotonic()
-    power = watch_energy(pids, seconds)
+    readings = watch_top(pids, seconds)
     last = snapshot()
-    return Watched(first, last, family(last, roots(last)), time.monotonic() - started, power)
+    return Watched(first, last, frozenset(family(last, roots(last))),
+                   time.monotonic() - started, readings)

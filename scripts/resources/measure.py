@@ -102,6 +102,8 @@ class Idle:
     energy_impact: float | None = None
     processes: int = 1
     largest_rss_bytes: int | None = None
+    footprint_bytes: int | None = None
+    largest_footprint_bytes: int | None = None
 
     @property
     def cpu_percent(self) -> float:
