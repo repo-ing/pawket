@@ -6,7 +6,7 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use url::Url;
+use url::{Host, Url};
 
 /// Links in one batch when the operator doesn't say.
 pub const DEFAULT_MAX_BATCH: usize = 10;
@@ -14,20 +14,33 @@ pub const DEFAULT_MAX_BATCH: usize = 10;
 pub const MAX_BATCH_LIMIT: usize = 50;
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Policy {
-    /// Sites the agent may use, each with its subdomains. Empty means any
-    /// public site.
+    /// Sites the agent may use, each with its subdomains, in ASCII form.
+    /// Empty means any public site.
     pub allowed_sites: Vec<String>,
     /// Inspect only: every save is refused.
     pub read_only: bool,
-    /// Saves allowed in this session.
+    /// Files this session may save.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_saves: Option<u32>,
-    /// Megabytes the session may save in all.
+    /// Megabytes this session may download in all, failed saves included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_session_mb: Option<u64>,
     pub max_batch: usize,
+}
+
+/// No limits beyond the default batch size.
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            allowed_sites: Vec::new(),
+            read_only: false,
+            max_saves: None,
+            max_session_mb: None,
+            max_batch: DEFAULT_MAX_BATCH,
+        }
+    }
 }
 
 /// Why a request was refused, with an error code for agents.
@@ -47,25 +60,20 @@ impl Refusal {
 }
 
 impl Policy {
-    /// The policy from command-line values, cleaned: site names lowercased
-    /// without a leading `*.` or `www.`, and the batch size capped.
+    /// The policy from command-line values. Fails on a site that isn't a
+    /// plain domain name, so a typo can never quietly allow every site.
     pub fn new(
         allowed_sites: &[String],
         read_only: bool,
         max_saves: Option<u32>,
         max_session_mb: Option<u64>,
         max_batch: Option<usize>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let allowed_sites = allowed_sites
             .iter()
-            .map(|site| {
-                let site = site.trim().trim_end_matches('.').to_ascii_lowercase();
-                let site = site.strip_prefix("*.").unwrap_or(&site);
-                site.strip_prefix("www.").unwrap_or(site).to_string()
-            })
-            .filter(|site| !site.is_empty())
-            .collect();
-        Self {
+            .map(|site| site_name(site))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             allowed_sites,
             read_only,
             max_saves,
@@ -73,7 +81,7 @@ impl Policy {
             max_batch: max_batch
                 .unwrap_or(DEFAULT_MAX_BATCH)
                 .clamp(1, MAX_BATCH_LIMIT),
-        }
+        })
     }
 
     /// Refuse a link outside the allowed sites. Links that don't parse are
@@ -84,7 +92,7 @@ impl Policy {
         }
         let Some(host) = Url::parse(link.trim())
             .ok()
-            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .and_then(|url| url.host_str().map(str::to_string))
         else {
             return Ok(());
         };
@@ -105,68 +113,62 @@ impl Policy {
             ))
         }
     }
+
+    pub fn session_byte_limit(&self) -> Option<u64> {
+        self.max_session_mb
+            .map(|mb| mb.saturating_mul(BYTES_PER_MB))
+    }
+}
+
+/// A site as the URL parser writes hosts: lowercase ASCII, Unicode names in
+/// punycode, without a leading `*.` or `www.`.
+fn site_name(input: &str) -> Result<String, String> {
+    let trimmed = input.trim().trim_end_matches('.');
+    let trimmed = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    let refuse = || format!("--allow-site {input:?} is not a site name such as youtube.com.");
+    if trimmed.is_empty() || trimmed.contains(['/', ':', '@', '?', '#', '*', ' ']) {
+        return Err(refuse());
+    }
+    match Host::parse(trimmed).map_err(|_| refuse())? {
+        Host::Domain(domain) if domain.contains('.') => {
+            Ok(domain.strip_prefix("www.").unwrap_or(&domain).to_string())
+        }
+        _ => Err(refuse()),
+    }
 }
 
 /// What this session has used of its limits. Clones share the counts.
 #[derive(Clone, Debug, Default)]
 pub struct Budget {
+    /// Files saved, plus saves under way.
     saves: Arc<AtomicU32>,
+    /// Bytes downloaded, failed saves included.
     bytes: Arc<AtomicU64>,
+    /// Bytes that saves under way said they would download.
+    pending: Arc<AtomicU64>,
 }
 
-/// A save that has been allowed to start. Its count is returned if the save
-/// fails, so failures don't use up the session's saves.
+/// A save allowed to start. Dropped without `finish`, it gives back its
+/// place and its claimed bytes; that is only for saves that never downloaded.
 pub struct Reservation {
     budget: Budget,
-    kept: bool,
-}
-
-impl Reservation {
-    /// The save finished: keep its count and add its size.
-    pub fn keep(mut self, bytes: u64) {
-        self.budget.bytes.fetch_add(bytes, Ordering::SeqCst);
-        self.kept = true;
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if !self.kept {
-            self.budget.saves.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
+    claimed: u64,
+    finished: bool,
 }
 
 impl Budget {
-    /// Allow one save to start, if the policy has room. `stated_bytes` is the
-    /// size the site gave, when it gave one. A save that starts within the
-    /// limit is kept even if it ends past it; the next one is refused.
-    pub fn reserve(
-        &self,
-        policy: &Policy,
-        stated_bytes: Option<u64>,
-    ) -> Result<Reservation, Refusal> {
+    /// Allow one save to start, if the policy has room. Checked before any
+    /// network request.
+    pub fn reserve(&self, policy: &Policy) -> Result<Reservation, Refusal> {
         if policy.read_only {
             return Err(Refusal::new(
                 "read_only",
                 "This Pawket can inspect links but not save them. The person running it chose that.",
             ));
         }
-        if let Some(limit) = policy
-            .max_session_mb
-            .map(|mb| mb.saturating_mul(BYTES_PER_MB))
-        {
-            let used = self.bytes.load(Ordering::SeqCst);
-            let needed = used.saturating_add(stated_bytes.unwrap_or(0));
-            if used >= limit || needed > limit {
-                return Err(Refusal::new(
-                    "budget_exhausted",
-                    format!(
-                        "This session may save {} MB in all and has {} MB left.",
-                        policy.max_session_mb.unwrap_or(0),
-                        limit.saturating_sub(used) / BYTES_PER_MB
-                    ),
-                ));
+        if let Some(limit) = policy.session_byte_limit() {
+            if self.committed() >= limit {
+                return Err(mb_refusal(policy, limit, self.committed()));
             }
         }
         let limit = policy.max_saves.unwrap_or(u32::MAX);
@@ -177,13 +179,21 @@ impl Budget {
             .map_err(|_| {
                 Refusal::new(
                     "budget_exhausted",
-                    format!("This session may save {limit} files and has saved them all."),
+                    format!("This session may save {limit} files and has used them all."),
                 )
             })?;
         Ok(Reservation {
             budget: self.clone(),
-            kept: false,
+            claimed: 0,
+            finished: false,
         })
+    }
+
+    /// Bytes downloaded plus bytes that saves under way expect.
+    fn committed(&self) -> u64 {
+        self.bytes
+            .load(Ordering::SeqCst)
+            .saturating_add(self.pending.load(Ordering::SeqCst))
     }
 
     /// What the session has used, for capabilities.
@@ -195,19 +205,78 @@ impl Budget {
     }
 }
 
+fn mb_refusal(policy: &Policy, limit: u64, committed: u64) -> Refusal {
+    Refusal::new(
+        "budget_exhausted",
+        format!(
+            "This session may download {} MB in all and has {} MB left.",
+            policy.max_session_mb.unwrap_or(0),
+            limit.saturating_sub(committed) / BYTES_PER_MB
+        ),
+    )
+}
+
+impl Reservation {
+    /// Claim the size the site states for this save, so saves running at
+    /// the same time can't together pass the megabyte limit.
+    pub fn claim(&mut self, policy: &Policy, stated_bytes: Option<u64>) -> Result<(), Refusal> {
+        let (Some(limit), Some(stated)) = (policy.session_byte_limit(), stated_bytes) else {
+            return Ok(());
+        };
+        let bytes = self.budget.bytes.load(Ordering::SeqCst);
+        self.budget
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+                let total = bytes.saturating_add(pending).saturating_add(stated);
+                (total <= limit).then_some(pending + stated)
+            })
+            .map_err(|pending| mb_refusal(policy, limit, bytes.saturating_add(pending)))?;
+        self.claimed = stated;
+        Ok(())
+    }
+
+    /// The download ended: charge the bytes received, and keep the save's
+    /// place only if a file was kept.
+    pub fn finish(mut self, kept_file: bool, received: u64) {
+        self.budget.bytes.fetch_add(received, Ordering::SeqCst);
+        if !kept_file {
+            self.budget.saves.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget
+            .pending
+            .fetch_sub(self.claimed, Ordering::SeqCst);
+        if !self.finished {
+            self.budget.saves.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sites(names: &[&str]) -> Policy {
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
-        Policy::new(&names, false, None, None, None)
+        Policy::new(&names, false, None, None, None).unwrap()
+    }
+
+    fn limits(max_saves: Option<u32>, max_session_mb: Option<u64>) -> Policy {
+        Policy::new(&[], false, max_saves, max_session_mb, None).unwrap()
     }
 
     #[test]
     fn allowed_sites_include_their_subdomains_and_nothing_else() {
-        let policy = sites(&["YouTube.com", "*.vimeo.com", "www.x.com"]);
-        assert_eq!(policy.allowed_sites, ["youtube.com", "vimeo.com", "x.com"]);
+        let policy = sites(&["YouTube.com", "*.vimeo.com", "www.x.com", "münchen.de"]);
+        assert_eq!(
+            policy.allowed_sites,
+            ["youtube.com", "vimeo.com", "x.com", "xn--mnchen-3ya.de"]
+        );
         for allowed in [
             "https://www.youtube.com/watch?v=a",
             "https://m.youtube.com/a",
@@ -215,6 +284,7 @@ mod tests {
             "https://player.vimeo.com/1",
             "https://x.com/a/status/1",
             "https://YOUTUBE.COM./a",
+            "https://münchen.de/video",
         ] {
             assert_eq!(policy.check_site(allowed), Ok(()), "{allowed}");
         }
@@ -222,6 +292,7 @@ mod tests {
             "https://youtu.be/a",
             "https://notyoutube.com/a",
             "https://youtube.com.evil.example/a",
+            "https://x.com@evil.example/a",
             "https://twitter.com/a",
         ] {
             assert_eq!(
@@ -233,70 +304,117 @@ mod tests {
     }
 
     #[test]
+    fn a_site_that_is_not_a_plain_domain_stops_startup_instead_of_allowing_everything() {
+        for bad in [
+            "",
+            "www.",
+            "*.",
+            ".",
+            "https://x.com",
+            "x.com/path",
+            "x.com:443",
+            "1.2.3.4",
+            "localhost",
+            "a b.com",
+        ] {
+            let result = Policy::new(&[bad.to_string()], false, None, None, None);
+            assert!(result.is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
     fn no_list_means_any_site_and_bad_links_are_left_to_the_engine() {
         assert_eq!(sites(&[]).check_site("https://example.com/a.mp4"), Ok(()));
         assert_eq!(sites(&["x.com"]).check_site("not a link"), Ok(()));
     }
 
     #[test]
-    fn batch_size_is_bounded() {
+    fn the_default_policy_limits_nothing_but_batch_size() {
         assert_eq!(
-            Policy::new(&[], false, None, None, None).max_batch,
-            DEFAULT_MAX_BATCH
+            Policy::default(),
+            Policy::new(&[], false, None, None, None).unwrap()
         );
-        assert_eq!(Policy::new(&[], false, None, None, Some(0)).max_batch, 1);
+    }
+
+    #[test]
+    fn batch_size_is_bounded() {
+        let batch = |n| Policy::new(&[], false, None, None, n).unwrap().max_batch;
         assert_eq!(
-            Policy::new(&[], false, None, None, Some(999)).max_batch,
-            MAX_BATCH_LIMIT
+            (batch(None), batch(Some(0)), batch(Some(999))),
+            (DEFAULT_MAX_BATCH, 1, MAX_BATCH_LIMIT)
         );
     }
 
     #[test]
     fn read_only_refuses_every_save() {
-        let policy = Policy::new(&[], true, None, None, None);
+        let policy = Policy::new(&[], true, None, None, None).unwrap();
         assert_eq!(
-            Budget::default().reserve(&policy, None).err().unwrap().code,
+            Budget::default().reserve(&policy).err().unwrap().code,
             "read_only"
         );
     }
 
     #[test]
-    fn save_count_is_used_by_kept_saves_only() {
-        let policy = Policy::new(&[], false, Some(2), None, None);
+    fn only_kept_files_use_up_saves() {
+        let policy = limits(Some(2), None);
         let budget = Budget::default();
-        // A failed save gives its place back.
-        drop(budget.reserve(&policy, None).unwrap());
-        budget.reserve(&policy, None).unwrap().keep(10);
-        let second = budget.reserve(&policy, None).unwrap();
+        drop(budget.reserve(&policy).unwrap());
+        budget.reserve(&policy).unwrap().finish(false, 0);
+        budget.reserve(&policy).unwrap().finish(true, 10);
+        let second = budget.reserve(&policy).unwrap();
         assert_eq!(
-            budget.reserve(&policy, None).err().unwrap().code,
+            budget.reserve(&policy).err().unwrap().code,
             "budget_exhausted"
         );
-        second.keep(10);
+        second.finish(true, 10);
         assert_eq!(budget.used(), (2, 20));
     }
 
     #[test]
-    fn megabytes_are_checked_against_stated_and_saved_sizes() {
-        let policy = Policy::new(&[], false, None, Some(10), None);
+    fn failed_downloads_still_cost_their_bytes() {
+        let policy = limits(None, Some(10));
         let budget = Budget::default();
-        let too_big = 11 * BYTES_PER_MB;
+        for _ in 0..2 {
+            budget
+                .reserve(&policy)
+                .unwrap()
+                .finish(false, 5 * BYTES_PER_MB);
+        }
+        assert_eq!(budget.used(), (0, 10 * BYTES_PER_MB));
         assert_eq!(
-            budget.reserve(&policy, Some(too_big)).err().unwrap().code,
+            budget.reserve(&policy).err().unwrap().code,
             "budget_exhausted"
         );
-        budget
-            .reserve(&policy, None)
-            .unwrap()
-            .keep(9 * BYTES_PER_MB);
-        assert!(budget.reserve(&policy, Some(BYTES_PER_MB)).is_ok());
-        // A save of unstated size that ran past the limit stops the next one.
-        budget
-            .reserve(&policy, None)
-            .unwrap()
-            .keep(5 * BYTES_PER_MB);
-        let refusal = budget.reserve(&policy, None).err().unwrap();
-        assert_eq!(refusal.code, "budget_exhausted");
+    }
+
+    #[test]
+    fn saves_running_at_once_cannot_together_pass_the_megabyte_limit() {
+        let policy = limits(None, Some(10));
+        let budget = Budget::default();
+        let mut first = budget.reserve(&policy).unwrap();
+        let mut second = budget.reserve(&policy).unwrap();
+        first.claim(&policy, Some(6 * BYTES_PER_MB)).unwrap();
+        let refusal = second.claim(&policy, Some(6 * BYTES_PER_MB)).unwrap_err();
+        assert!(refusal.message.contains("4 MB left"), "{}", refusal.message);
+        drop(second);
+        // A claim is released when its save ends, and replaced by what arrived.
+        first.finish(true, 2 * BYTES_PER_MB);
+        let mut third = budget.reserve(&policy).unwrap();
+        assert!(third.claim(&policy, Some(8 * BYTES_PER_MB)).is_ok());
+        // A save under way holds its place until it ends.
+        assert_eq!(budget.used(), (2, 2 * BYTES_PER_MB));
+        drop(third);
+        assert_eq!(budget.used(), (1, 2 * BYTES_PER_MB));
+    }
+
+    #[test]
+    fn an_unstated_size_that_runs_past_the_limit_stops_the_next_save() {
+        let policy = limits(None, Some(10));
+        let budget = Budget::default();
+        let mut save = budget.reserve(&policy).unwrap();
+        save.claim(&policy, None).unwrap();
+        save.finish(true, 14 * BYTES_PER_MB);
+        let refusal = budget.reserve(&policy).err().unwrap();
         assert!(refusal.message.contains("0 MB left"), "{}", refusal.message);
     }
 }

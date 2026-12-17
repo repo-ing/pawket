@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 
-const HASH_CHUNK: usize = 64 * 1024;
+const HASH_CHUNK: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Artifact {
@@ -75,15 +75,21 @@ pub fn build(
         .and_then(|ext| ext.to_str())
         .unwrap_or(&format.extension)
         .to_ascii_lowercase();
-    let mime_type = mime_for(&extension).map_or_else(|| format.mime_type.clone(), str::to_string);
     let is_measured = measured.is_some();
     let facts = measured.unwrap_or_else(|| stated_facts(format));
+    // A file stated as video that turns out to hold no picture is audio.
+    let kind = match saved_kind(format) {
+        MediaKind::Video if is_measured && facts.width.is_none() => MediaKind::Audio,
+        kind => kind,
+    };
+    let mime_type =
+        mime_for(&extension, kind).map_or_else(|| format.mime_type.clone(), str::to_string);
     Artifact {
         path: saved.path,
         filename: saved.filename,
         bytes: saved.bytes,
         sha256,
-        kind: saved_kind(format),
+        kind,
         mime_type,
         extension,
         duration_ms: facts.duration_ms,
@@ -122,8 +128,11 @@ fn stated_facts(format: &MediaFormat) -> FileFacts {
     }
 }
 
-fn mime_for(extension: &str) -> Option<&'static str> {
+fn mime_for(extension: &str, kind: MediaKind) -> Option<&'static str> {
+    let audio = kind == MediaKind::Audio;
     Some(match extension {
+        "mp4" | "m4v" if audio => "audio/mp4",
+        "webm" if audio => "audio/webm",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
@@ -267,6 +276,26 @@ mod tests {
         assert_eq!(
             (artifact.mime_type.as_str(), artifact.has_audio),
             ("video/mp4", None)
+        );
+    }
+
+    #[test]
+    fn a_measured_video_with_no_picture_is_typed_as_audio() {
+        let measured = FileFacts {
+            has_audio: true,
+            audio_codec: Some("aac".into()),
+            ..FileFacts::default()
+        };
+        let artifact = build(
+            &info(),
+            &video_format(),
+            saved("Clip.mp4"),
+            "ab".into(),
+            Some(measured),
+        );
+        assert_eq!(
+            (artifact.kind, artifact.mime_type.as_str()),
+            (MediaKind::Audio, "audio/mp4")
         );
     }
 

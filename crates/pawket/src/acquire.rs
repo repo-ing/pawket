@@ -4,7 +4,7 @@
 use crate::artifact::{self, Artifact};
 use crate::policy::{Budget, Policy, Refusal};
 use futures_util::{stream, StreamExt};
-use pawket_core::{Engine, MediaFormat, MediaInfo, MediaKind, PawketError};
+use pawket_core::{Engine, MediaFormat, MediaInfo, MediaKind, PawketError, Progress};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -97,9 +97,13 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Inspect a link on an allowed site. The page it ends up on, after
+    /// any redirect, must be on an allowed site too.
     pub async fn inspect(&self, url: &str) -> Result<MediaInfo, ToolError> {
         self.policy.check_site(url)?;
-        Ok(self.engine.inspect(url).await?)
+        let info = self.engine.inspect(url).await?;
+        self.policy.check_site(&info.source_url)?;
+        Ok(info)
     }
 
     /// Save one link and describe what was saved.
@@ -110,19 +114,37 @@ impl Agent {
                 "Give a format_id or a want, not both.",
             ));
         }
+        // Limits that need no network are checked before any request.
+        self.policy.check_site(&request.url)?;
+        let mut reservation = self.budget.reserve(&self.policy)?;
         let info = self.inspect(&request.url).await?;
         let format = pick(&info, request.format_id.as_deref(), request.want)?;
-        let reservation = self.budget.reserve(&self.policy, format.size_bytes)?;
-        let saved = self
+        reservation.claim(&self.policy, format.size_bytes)?;
+        let progress = Progress::default();
+        let saved = match self
             .engine
-            .download_format(&info, format, &self.output)
-            .await?;
-        let path = Path::new(&saved.path).to_path_buf();
-        let sha256 = artifact::sha256_file(&path)
+            .download_format_tracked(&info, format, &self.output, &progress)
             .await
-            .map_err(|error| ToolError::from(PawketError::from(error)))?;
+        {
+            Ok(saved) => saved,
+            Err(error) => {
+                // What was downloaded is spent even though nothing was kept.
+                reservation.finish(false, progress.written());
+                return Err(error.into());
+            }
+        };
+        reservation.finish(true, progress.written().max(saved.bytes));
+        let path = Path::new(&saved.path).to_path_buf();
+        let sha256 = artifact::sha256_file(&path).await.map_err(|error| {
+            ToolError::new(
+                "storage_error",
+                format!(
+                    "Saved {}, but couldn't read it back to describe it: {error}",
+                    saved.filename
+                ),
+            )
+        })?;
         let measured = self.engine.measure_file(&path).await;
-        reservation.keep(saved.bytes);
         Ok(artifact::build(&info, format, saved, sha256, measured))
     }
 

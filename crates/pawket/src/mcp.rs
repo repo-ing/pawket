@@ -287,13 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn limits_are_enforced_before_any_network_request() {
-        let sites = limited(Policy::new(
-            &["example.com".into()],
-            false,
-            None,
-            None,
-            None,
-        ));
+        let sites = limited(Policy::new(&["example.com".into()], false, None, None, None).unwrap());
         let outside = sites
             .pawket_inspect(Parameters(InspectInput {
                 url: "https://youtube.com/watch?v=a".into(),
@@ -310,7 +304,7 @@ mod tests {
             .await;
         assert_eq!(error_code(&outside), "site_not_allowed");
 
-        let batch = limited(Policy::new(&[], false, None, None, Some(2)));
+        let batch = limited(Policy::new(&[], false, None, None, Some(2)).unwrap());
         let three = BatchInput {
             items: vec![save("https://a.example/1.mp4"); 3],
         };
@@ -336,13 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_reports_each_link_in_order() {
-        let sites = limited(Policy::new(
-            &["example.com".into()],
-            false,
-            None,
-            None,
-            None,
-        ));
+        let sites = limited(Policy::new(&["example.com".into()], false, None, None, None).unwrap());
         let items = ["https://youtube.com/a", "file:///etc/passwd"]
             .iter()
             .map(|url| SaveRequest {
@@ -367,7 +355,7 @@ mod tests {
 
     #[test]
     fn capabilities_add_this_servers_limits_to_the_shared_report() {
-        let mcp = limited(Policy::new(&["x.com".into()], true, Some(5), None, None));
+        let mcp = limited(Policy::new(&["x.com".into()], true, Some(5), None, None).unwrap());
         let result = mcp.pawket_capabilities();
         assert_eq!(result.is_error, Some(false));
         let mut report = result.structured_content.unwrap();

@@ -230,7 +230,8 @@ async fn main() -> anyhow::Result<()> {
                 max_saves,
                 max_session_mb,
                 max_batch,
-            );
+            )
+            .map_err(anyhow::Error::msg)?;
             mcp::run(engine, output, policy).await?
         }
         Command::Capabilities => println!(

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,8 @@ PHOTO = "https://x.com/NASAWebb/status/1546621080298835970"
 DIRECT_VIDEO = "https://www.w3schools.com/html/mov_bbb.mp4"
 DIRECT_AUDIO = "https://www.w3schools.com/html/horse.mp3"
 NO_MEDIA = "https://www.iana.org/help/example-domains"
+# Redirects to upload.wikimedia.org, which isn't commons.wikimedia.org.
+REDIRECT = "https://commons.wikimedia.org/wiki/Special:FilePath/Example.ogg"
 TOOLS = ["pawket_capabilities", "pawket_download", "pawket_download_batch", "pawket_inspect"]
 CALL_TIMEOUT = 180.0
 
@@ -168,12 +171,14 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
         open_checks(checks, session, args.ffprobe)
     finally:
         session.close()
-    limits = ["--allow-site", "x.com", "--allow-site", "w3schools.com", "--max-saves", "1", "--max-batch", "2"]
+    limits = ["--allow-site", "x.com", "--allow-site", "w3schools.com", "--allow-site", "commons.wikimedia.org",
+              "--max-saves", "1", "--max-batch", "2"]
     limited = McpSession([*base, "mcp", "--output", str(output / "limited"), *limits])
     try:
         limited_checks(checks, limited)
     finally:
         limited.close()
+    checks.check("A site setting that isn't a site name stops startup", lambda: bad_site_stops(base, output))
     read_only = McpSession([*base, "mcp", "--output", str(output / "read-only"), "--read-only"])
     try:
         checks.check("Read-only server refuses saves", lambda: expect_error(
@@ -183,6 +188,14 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     finally:
         read_only.close()
     return checks
+
+
+def bad_site_stops(base: list[str], output: Path) -> list[str]:
+    finished = subprocess.run([*base, "mcp", "--output", str(output / "bad"), "--allow-site", "*."],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    if finished.returncode == 0 or b"not a site name" not in finished.stderr:
+        return [f"exit {finished.returncode}: {finished.stderr.decode(errors='replace')[-200:]}"]
+    return []
 
 
 def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
@@ -238,6 +251,8 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str) -> None:
 def limited_checks(checks: Checks, session: McpSession) -> None:
     checks.check("A site outside the list is refused", lambda: expect_error(
         session, "pawket_inspect", {"url": NO_MEDIA}, "site_not_allowed"))
+    checks.check("A redirect to a site outside the list is refused", lambda: expect_error(
+        session, "pawket_inspect", {"url": REDIRECT}, "site_not_allowed"))
     checks.check("A batch over the limit is refused", lambda: expect_error(
         session, "pawket_download_batch", {"items": [{"url": DIRECT_AUDIO}] * 3}, "batch_too_large"))
 
@@ -257,6 +272,15 @@ def main() -> int:
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--yt-dlp", default="", help="optional; the checks don't need it")
     args = parser.parse_args()
+    # Pawket takes tool paths, not names to look up.
+    for tool in ("pawket", "ffmpeg", "ffprobe", "yt_dlp"):
+        value = getattr(args, tool)
+        if value:
+            found = shutil.which(value)
+            if not found:
+                print(f"The MCP check could not run: {value} was not found", file=sys.stderr)
+                return 2
+            setattr(args, tool, str(Path(found).resolve()))
     try:
         with tempfile.TemporaryDirectory(prefix="pawket-mcp-") as directory:
             checks = run_checks(args, Path(directory))

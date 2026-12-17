@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Reading a file's header is quick; a stuck ffprobe must not hold a save.
@@ -40,19 +42,30 @@ pub(crate) fn ffprobe_beside(ffmpeg: &Path) -> Option<PathBuf> {
 pub(crate) async fn measure(ffprobe: &Path, file: &Path) -> Option<FileFacts> {
     let mut command = Command::new(ffprobe);
     command
-        .args(["-v", "error", "-of", "json", "-show_entries"])
+        // Only the local file: a saved playlist must not send ffprobe online.
+        .args(["-v", "error", "-protocol_whitelist", "file", "-of", "json", "-show_entries"])
         .arg("format=duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic")
         .arg("--")
         .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() || output.stdout.len() > MAX_PROBE_OUTPUT {
-        return None;
-    }
-    parse(&output.stdout)
+    let read = async {
+        let mut child = command.spawn().ok()?;
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(MAX_PROBE_OUTPUT as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        let status = child.wait().await.ok()?;
+        (status.success() && output.len() <= MAX_PROBE_OUTPUT).then_some(output)
+    };
+    let output = tokio::time::timeout(PROBE_TIMEOUT, read).await.ok()??;
+    parse(&output)
 }
 
 #[derive(Deserialize)]
