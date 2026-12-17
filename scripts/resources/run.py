@@ -56,9 +56,14 @@ class Tools:
     pawket: str
     ytdlp: str
     ffmpeg: str
+    # Pawket's own folder, as a normal install has one: it remembers that
+    # yt-dlp ran, so one-off commands needn't ask its version each time.
+    state: str = ""
 
     def pawket_base(self, with_ytdlp: bool = True) -> list[str]:
         base = [self.pawket, "--no-detect", "--no-yt-dlp-update", "--ffmpeg", self.ffmpeg]
+        if self.state:
+            base += ["--yt-dlp-dir", self.state]
         return [*base, "--yt-dlp", self.ytdlp] if with_ytdlp else base
 
     def command(self, tool: str, kind: str, name: str | None, folder: Path) -> list[str]:
@@ -272,16 +277,18 @@ def main() -> None:
     if args.report_only:
         print(report.table(json.loads(results_file.read_text())))
         return
-    tools = Tools(str(Path(args.pawket).resolve()), args.yt_dlp, args.ffmpeg)
     args.output.mkdir(parents=True, exist_ok=True)
     base = {"measured": datetime.date.today().isoformat(), "network": args.network,
-            "runs": args.runs, "tools": tool_details(tools)}
+            "runs": args.runs}
 
     def write(results: dict[str, Any]) -> None:
         results_file.write_text(json.dumps(results, indent=2) + "\n")
 
     with tempfile.TemporaryDirectory(prefix="pawket-resources-") as scratch:
         work = Path(scratch)
+        tools = Tools(str(Path(args.pawket).resolve()), args.yt_dlp, args.ffmpeg,
+                      str(work / "pawket-state"))
+        base = {**base, "tools": tool_details(tools)}
         jobs = measure_runs(tools, args.runs, work, lambda partial: write({**base, "jobs": partial}))
         results = {**base, "jobs": jobs, "idle": idle_server(tools, args.idle_seconds, work)}
     write(results)

@@ -189,17 +189,18 @@ impl Backend {
     }
 }
 
+/// A backend for `executable` whose version is known from an earlier
+/// check, without running it.
+pub(crate) async fn known_executable(executable: PathBuf, version: String) -> Result<Backend> {
+    if !plausible_version(&version) {
+        return Err(PawketError::BackendUnavailable);
+    }
+    let backend = unchecked(executable).await?;
+    Ok(Backend { version, ..backend })
+}
+
 pub(crate) async fn check_executable(executable: PathBuf) -> Result<Backend> {
-    let executable = tokio::fs::canonicalize(executable)
-        .await
-        .map_err(|_| PawketError::BackendUnavailable)?;
-    let backend = Backend {
-        worker: Default::default(),
-        executable,
-        version: String::new(),
-        cookies: None,
-        failures: Default::default(),
-    };
+    let backend = unchecked(executable).await?;
     let mut command = backend.base_command();
     command.arg("--version").kill_on_drop(true);
     let output = timeout(VERSION_TIMEOUT, command.output())
@@ -207,14 +208,31 @@ pub(crate) async fn check_executable(executable: PathBuf) -> Result<Backend> {
         .map_err(|_| PawketError::BackendUnavailable)?
         .map_err(|_| PawketError::BackendUnavailable)?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let plausible = !version.is_empty()
-        && version.len() <= 32
-        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     // Builds too old for --no-plugin-dirs fail here and must be updated.
-    if !output.status.success() || !plausible {
+    if !output.status.success() || !plausible_version(&version) {
         return Err(PawketError::BackendUnavailable);
     }
     Ok(Backend { version, ..backend })
+}
+
+async fn unchecked(executable: PathBuf) -> Result<Backend> {
+    let executable = tokio::fs::canonicalize(executable)
+        .await
+        .map_err(|_| PawketError::BackendUnavailable)?;
+    Ok(Backend {
+        worker: Default::default(),
+        executable,
+        version: String::new(),
+        cookies: None,
+        failures: Default::default(),
+    })
+}
+
+/// What yt-dlp prints for `--version`: a date such as 2026.12.12.
+fn plausible_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 32
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 /// Inspect a link. The flag is true when only yt-dlp's generic page scan
@@ -667,6 +685,40 @@ mod tests {
         std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
         assert!(engine.replace_ytdlp(broken).await.is_err());
         assert_eq!(serving.ytdlp_version().as_deref(), Some("2026.12.12"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_known_version_is_used_without_running_yt_dlp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let path = dir.path().join("yt-dlp");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\ntouch {}\necho 2026.11.23\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = crate::Engine::new()
+            .unwrap()
+            .with_ytdlp_known(path.clone(), "2026.12.12".into())
+            .await
+            .unwrap();
+        assert_eq!(engine.ytdlp_version().as_deref(), Some("2026.12.12"));
+        assert!(!ran.exists(), "yt-dlp ran");
+        // Still refused: a missing file, or a version yt-dlp would never print.
+        let engine = crate::Engine::new().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(engine
+            .clone()
+            .with_ytdlp_known(missing, "2026.12.12".into())
+            .await
+            .is_err());
+        assert!(engine
+            .with_ytdlp_known(path, "v1; rm".into())
+            .await
+            .is_err());
     }
 
     #[cfg(unix)]

@@ -42,6 +42,8 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("--yt-dlp", alone)
         self.assertEqual(alone[-4:], ["get", run.LINKS["direct-mp3"], "-o", "/out"])
         self.assertEqual(tools.command("yt-dlp", "startup", None, folder), ["/y", "--version"])
+        kept = run.Tools("/p", "/y", "/f", "/state").command("pawket", "look-up", "direct-mp3", folder)
+        self.assertEqual(kept[kept.index("--yt-dlp-dir") + 1], "/state")
 
     def test_every_tool_goes_first_equally(self):
         self.assertEqual(run.tools_for("direct-mp3"), ["pawket", "yt-dlp", "pawket-alone"])

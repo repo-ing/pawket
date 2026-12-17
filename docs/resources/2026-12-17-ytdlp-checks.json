@@ -1,0 +1,285 @@
+{
+  "measured": "2026-12-17",
+  "network": "home broadband",
+  "runs": 4,
+  "tools": {
+    "pawket": {
+      "version": "0.3.6",
+      "binary_bytes": 9437600
+    },
+    "yt-dlp": {
+      "version": "2026.12.12",
+      "binary_bytes": 10760704,
+      "kind": "standalone program"
+    },
+    "host": {
+      "system": "Darwin",
+      "machine": "arm64",
+      "release": "25.5.0"
+    }
+  },
+  "jobs": {
+    "startup": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.0,
+          "user_s": 0.0,
+          "sys_s": 0.0,
+          "peak_rss_bytes": 3457024,
+          "instructions": 22429161,
+          "peak_footprint_bytes": 2040168,
+          "cpu_s": 0.0
+        },
+        "output_bytes": 13
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.185,
+          "user_s": 0.155,
+          "sys_s": 0.015,
+          "peak_rss_bytes": 65183744,
+          "instructions": 1957953974,
+          "peak_footprint_bytes": 46441024,
+          "cpu_s": 0.17
+        },
+        "output_bytes": 11
+      }
+    },
+    "look-up:direct-mp3": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.11499999999999999,
+          "user_s": 0.03,
+          "sys_s": 0.005,
+          "peak_rss_bytes": 14098432,
+          "instructions": 48335633,
+          "peak_footprint_bytes": 3432964,
+          "cpu_s": 0.035
+        },
+        "output_bytes": 3151
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.535,
+          "user_s": 0.38,
+          "sys_s": 0.04,
+          "peak_rss_bytes": 85917696,
+          "instructions": 5466076871,
+          "peak_footprint_bytes": 63980120,
+          "cpu_s": 0.42
+        },
+        "output_bytes": 2657
+      },
+      "pawket-alone": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.12,
+          "user_s": 0.03,
+          "sys_s": 0.0,
+          "peak_rss_bytes": 13869056,
+          "instructions": 46636790,
+          "peak_footprint_bytes": 3408364,
+          "cpu_s": 0.03
+        },
+        "output_bytes": 3151
+      }
+    },
+    "save:direct-mp3": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.225,
+          "user_s": 0.03,
+          "sys_s": 0.01,
+          "peak_rss_bytes": 14614528,
+          "instructions": 60351468,
+          "peak_footprint_bytes": 3670520,
+          "cpu_s": 0.04
+        },
+        "output_bytes": 28915
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.645,
+          "user_s": 0.39,
+          "sys_s": 0.04,
+          "peak_rss_bytes": 86032384,
+          "instructions": 5497497416,
+          "peak_footprint_bytes": 64029272,
+          "cpu_s": 0.43
+        },
+        "output_bytes": 28915
+      },
+      "pawket-alone": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.23,
+          "user_s": 0.03,
+          "sys_s": 0.01,
+          "peak_rss_bytes": 14344192,
+          "instructions": 58787433,
+          "peak_footprint_bytes": 3613164,
+          "cpu_s": 0.04
+        },
+        "output_bytes": 28915
+      }
+    },
+    "look-up:x-video": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.43,
+          "user_s": 0.03,
+          "sys_s": 0.01,
+          "peak_rss_bytes": 15081472,
+          "instructions": 57566790,
+          "peak_footprint_bytes": 3785220,
+          "cpu_s": 0.04
+        },
+        "output_bytes": 8307
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.69,
+          "user_s": 0.365,
+          "sys_s": 0.04,
+          "peak_rss_bytes": 85368832,
+          "instructions": 5241105129,
+          "peak_footprint_bytes": 63390296,
+          "cpu_s": 0.405
+        },
+        "output_bytes": 16927
+      }
+    },
+    "save:x-video": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.62,
+          "user_s": 0.03,
+          "sys_s": 0.01,
+          "peak_rss_bytes": 16416768,
+          "instructions": 119921026,
+          "peak_footprint_bytes": 4874792,
+          "cpu_s": 0.04
+        },
+        "output_bytes": 3139253
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 1.065,
+          "user_s": 0.44,
+          "sys_s": 0.07,
+          "peak_rss_bytes": 86302720,
+          "instructions": 5608353753,
+          "peak_footprint_bytes": 64373348,
+          "cpu_s": 0.51
+        },
+        "output_bytes": 3144084
+      }
+    },
+    "look-up:youtube": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 0.7,
+          "user_s": 0.03,
+          "sys_s": 0.01,
+          "peak_rss_bytes": 18948096,
+          "instructions": 97361343,
+          "peak_footprint_bytes": 7725608,
+          "cpu_s": 0.04
+        },
+        "output_bytes": 5273
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 2.6100000000000003,
+          "user_s": 1.185,
+          "sys_s": 0.14500000000000002,
+          "peak_rss_bytes": 380600320,
+          "instructions": 4713032955,
+          "peak_footprint_bytes": 120513172,
+          "cpu_s": 1.33
+        },
+        "output_bytes": 95708
+      }
+    },
+    "save:youtube": {
+      "pawket": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 3.515,
+          "user_s": 1.24,
+          "sys_s": 0.165,
+          "peak_rss_bytes": 387063808,
+          "instructions": 125495978,
+          "peak_footprint_bytes": 7823924,
+          "cpu_s": 1.405
+        },
+        "output_bytes": 629172
+      },
+      "yt-dlp": {
+        "runs": 4,
+        "succeeded": 4,
+        "failures": [],
+        "median": {
+          "wall_s": 2.765,
+          "user_s": 1.255,
+          "sys_s": 0.165,
+          "peak_rss_bytes": 383983616,
+          "instructions": 4894730543,
+          "peak_footprint_bytes": 120103572,
+          "cpu_s": 1.42
+        },
+        "output_bytes": 474478
+      }
+    }
+  },
+  "idle": {
+    "ready_s": 0.261,
+    "rss_bytes": 3178496,
+    "cpu_s": 0.0,
+    "seconds": 30.306176917161793,
+    "energy_impact": 0.0,
+    "cpu_percent": 0.0
+  }
+}
