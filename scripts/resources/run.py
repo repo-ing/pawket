@@ -39,6 +39,10 @@ LINKS = {
     "x-video": "https://x.com/elonmusk/status/1585341984679469056",
     "youtube": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
 }
+# What Pawket saves from YouTube by default (H.264 and AAC in MP4, at the
+# highest resolution); yt-dlp is asked for the same so both save one file.
+SAME_FORMAT = {"youtube": ["-f", "bv*+ba/b", "-S", "res,vcodec:h264,acodec:aac",
+                           "--merge-output-format", "mp4"]}
 STARTUP: tuple[str, str | None] = ("startup", None)
 JOBS: list[tuple[str, str | None]] = [STARTUP, *(
     (kind, name) for name in LINKS for kind in ("look-up", "save"))]
@@ -75,7 +79,8 @@ class Tools:
                     "--ffmpeg-location", self.ffmpeg]
             if kind == "look-up":
                 return [*base, "-J", link]
-            return [*base, "-o", str(folder / "%(title).80B.%(ext)s"), link]
+            return [*base, *SAME_FORMAT.get(name, []),
+                    "-o", str(folder / "%(title).80B.%(ext)s"), link]
         base = self.pawket_base(with_ytdlp=tool == "pawket")
         if kind == "look-up":
             return [*base, "inspect", link]

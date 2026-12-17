@@ -399,6 +399,14 @@ impl Tally {
 
 /// The quick audio choices, whose engine-level routing picks between the
 /// direct-audio client and yt-dlp's full set of clients.
+/// A shortcut saved without a look-up: the title comes from yt-dlp's file.
+fn names_itself(format: &MediaFormat) -> bool {
+    is_quick_audio(format) || format.id == QUICK_VIDEO
+}
+
+/// Save a YouTube video in its best format with no look-up first.
+pub(crate) const QUICK_VIDEO: &str = "ytdlp-quick-video";
+
 pub(crate) fn is_quick_audio(format: &MediaFormat) -> bool {
     matches!(
         format.id.as_str(),
@@ -515,11 +523,7 @@ pub(crate) async fn download_with_options(
         work.path()
     })
     .await?;
-    let title = if matches!(
-        format.id.as_str(),
-        "ytdlp-quick-mp3" | "ytdlp-quick-original"
-    ) || select::is_item(&format.id)
-    {
+    let title = if names_itself(format) || select::is_item(&format.id) {
         file.file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(&info.title)
