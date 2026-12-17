@@ -8,7 +8,7 @@ mod choice;
 mod convert;
 mod edit;
 mod facts;
-#[cfg(feature = "bench-fixtures")]
+#[cfg(any(test, feature = "bench-fixtures"))]
 mod fixture;
 mod network;
 mod parse;
@@ -18,6 +18,8 @@ mod routing;
 mod sniff;
 mod storage;
 mod subtitle;
+#[cfg(test)]
+mod testserver;
 mod x;
 mod youtube;
 mod ytdlp;

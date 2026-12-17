@@ -9,13 +9,31 @@ use url::{Host, Url};
 
 const MAX_REDIRECTS: usize = 5;
 
+/// A connection gets `connect` to open and may then go `idle` without
+/// sending a byte, however long the whole transfer takes, so a large file on
+/// a slow link finishes while a stalled server is dropped.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timeouts {
+    pub connect: Duration,
+    pub idle: Duration,
+}
+
+/// Pages, JSON, playlists and captions are small and capped in size, so a
+/// whole read of one (`read_limited`) also has this overall limit.
+const SMALL_READ_LIMIT: Duration = Duration::from_secs(180);
+
+pub(crate) const TIMEOUTS: Timeouts = Timeouts {
+    connect: Duration::from_secs(15),
+    idle: Duration::from_secs(30),
+};
+
 pub fn validate_url(input: &str) -> Result<Url> {
     if input.len() > 8192 || input.chars().any(|c| c.is_control()) {
         return Err(PawketError::InvalidUrl);
     }
     let mut url = Url::parse(input.trim()).map_err(|_| PawketError::InvalidUrl)?;
     // Benchmark builds only; see `fixture`.
-    #[cfg(feature = "bench-fixtures")]
+    #[cfg(any(test, feature = "bench-fixtures"))]
     if crate::fixture::address_for(&url).is_some() {
         url.set_fragment(None);
         return Ok(url);
@@ -94,7 +112,7 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 async fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
-    #[cfg(feature = "bench-fixtures")]
+    #[cfg(any(test, feature = "bench-fixtures"))]
     if let Some(fixture) = crate::fixture::address_for(url) {
         return Ok(vec![fixture]);
     }
@@ -130,9 +148,14 @@ pub async fn fetch(url: Url) -> Result<(Url, reqwest::Response)> {
 }
 
 /// Apply a provider's provenance rules before every request, including redirects.
-pub async fn fetch_scoped(
+pub async fn fetch_scoped(url: Url, allowed: fn(&Url) -> bool) -> Result<(Url, reqwest::Response)> {
+    fetch_with(url, allowed, TIMEOUTS).await
+}
+
+pub(crate) async fn fetch_with(
     mut url: Url,
     allowed: fn(&Url) -> bool,
+    timeouts: Timeouts,
 ) -> Result<(Url, reqwest::Response)> {
     // Never silently bypass an operator-configured outbound proxy. The
     // direct transport below is safe only when direct egress is permitted.
@@ -164,8 +187,8 @@ pub async fn fetch_scoped(
             .no_proxy()
             .resolve_to_addrs(host, &addresses)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.idle)
             .user_agent(concat!(
                 "Pawket/",
                 env!("CARGO_PKG_VERSION"),
@@ -202,6 +225,12 @@ pub async fn fetch_scoped(
 
 /// Read a whole response body, failing once it exceeds `limit` bytes.
 pub async fn read_limited(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
+    tokio::time::timeout(SMALL_READ_LIMIT, read_capped(response, limit))
+        .await
+        .map_err(|_| PawketError::Network("the site took too long to answer".into()))?
+}
+
+async fn read_capped(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > limit) {
         return Err(PawketError::TooLarge { limit });
     }
@@ -220,6 +249,70 @@ pub async fn read_limited(response: reqwest::Response, limit: u64) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testserver::{pattern, Reply, TestServer};
+    use std::time::Instant;
+
+    const QUICK: Timeouts = Timeouts {
+        connect: Duration::from_secs(2),
+        idle: Duration::from_millis(300),
+    };
+
+    #[tokio::test]
+    async fn a_slow_but_steady_body_is_not_cut_off() {
+        let body = pattern(40 * 1024);
+        let sent = body.clone();
+        // 20 writes 60 ms apart: about four times the idle limit in all.
+        let server = TestServer::start(move |_| Reply {
+            chunk: Some((2048, Duration::from_millis(60))),
+            ..Reply::ok(sent.clone())
+        })
+        .await;
+        let started = Instant::now();
+        let (_, response) = fetch_with(server.url("/slow.mp4"), |_| true, QUICK)
+            .await
+            .unwrap();
+        assert_eq!(read_limited(response, 1 << 20).await.unwrap(), body);
+        assert!(started.elapsed() > QUICK.idle * 3);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stops_arriving_times_out() {
+        let server = TestServer::start(|_| Reply {
+            stall: Some((4096, Duration::from_secs(5))),
+            ..Reply::ok(pattern(64 * 1024))
+        })
+        .await;
+        let started = Instant::now();
+        let (_, response) = fetch_with(server.url("/stall.mp4"), |_| true, QUICK)
+            .await
+            .unwrap();
+        let error = read_limited(response, 1 << 20).await.unwrap_err();
+        assert!(matches!(error, PawketError::Network(_)), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out() {
+        let server = TestServer::start(|_| Reply {
+            silence: Some(Duration::from_secs(5)),
+            ..Reply::default()
+        })
+        .await;
+        let started = Instant::now();
+        let error = fetch_with(server.url("/quiet.mp4"), |_| true, QUICK)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PawketError::Network(_)), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn rejects_untrusted_schemes_credentials_and_ports() {
