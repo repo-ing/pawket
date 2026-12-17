@@ -4,8 +4,7 @@
 //! change them: they come from the command line, never from a tool call.
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use url::{Host, Url};
 
 /// Links in one batch when the operator doesn't say.
@@ -140,12 +139,25 @@ fn site_name(input: &str) -> Result<String, String> {
 /// What this session has used of its limits. Clones share the counts.
 #[derive(Clone, Debug, Default)]
 pub struct Budget {
+    counts: Arc<Mutex<Counts>>,
+}
+
+/// One lock over all three, so every check sees them as one moment.
+#[derive(Debug, Default)]
+struct Counts {
     /// Files saved, plus saves under way.
-    saves: Arc<AtomicU32>,
+    saves: u32,
     /// Bytes downloaded, failed saves included.
-    bytes: Arc<AtomicU64>,
+    bytes: u64,
     /// Bytes that saves under way said they would download.
-    pending: Arc<AtomicU64>,
+    pending: u64,
+}
+
+impl Counts {
+    /// Bytes downloaded plus bytes that saves under way expect.
+    fn committed(&self) -> u64 {
+        self.bytes.saturating_add(self.pending)
+    }
 }
 
 /// A save allowed to start. Dropped without `finish`, it gives back its
@@ -157,6 +169,12 @@ pub struct Reservation {
 }
 
 impl Budget {
+    /// The counts. The lock is never held across an await, and a panic while
+    /// holding it can't leave them half-updated, so a poisoned lock is safe.
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Allow one save to start, if the policy has room. Checked before any
     /// network request.
     pub fn reserve(&self, policy: &Policy) -> Result<Reservation, Refusal> {
@@ -166,22 +184,21 @@ impl Budget {
                 "This Pawket can inspect links but not save them. The person running it chose that.",
             ));
         }
+        let mut counts = self.counts();
         if let Some(limit) = policy.session_byte_limit() {
-            if self.committed() >= limit {
-                return Err(mb_refusal(policy, limit, self.committed()));
+            if counts.committed() >= limit {
+                return Err(mb_refusal(policy, limit, counts.committed()));
             }
         }
         let limit = policy.max_saves.unwrap_or(u32::MAX);
-        self.saves
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |saves| {
-                (saves < limit).then_some(saves + 1)
-            })
-            .map_err(|_| {
-                Refusal::new(
-                    "budget_exhausted",
-                    format!("This session may save {limit} files and has used them all."),
-                )
-            })?;
+        if counts.saves >= limit {
+            return Err(Refusal::new(
+                "budget_exhausted",
+                format!("This session may save {limit} files and has used them all."),
+            ));
+        }
+        counts.saves += 1;
+        drop(counts);
         Ok(Reservation {
             budget: self.clone(),
             claimed: 0,
@@ -189,19 +206,10 @@ impl Budget {
         })
     }
 
-    /// Bytes downloaded plus bytes that saves under way expect.
-    fn committed(&self) -> u64 {
-        self.bytes
-            .load(Ordering::SeqCst)
-            .saturating_add(self.pending.load(Ordering::SeqCst))
-    }
-
     /// What the session has used, for capabilities.
     pub fn used(&self) -> (u32, u64) {
-        (
-            self.saves.load(Ordering::SeqCst),
-            self.bytes.load(Ordering::SeqCst),
-        )
+        let counts = self.counts();
+        (counts.saves, counts.bytes)
     }
 }
 
@@ -223,36 +231,34 @@ impl Reservation {
         let (Some(limit), Some(stated)) = (policy.session_byte_limit(), stated_bytes) else {
             return Ok(());
         };
-        let bytes = self.budget.bytes.load(Ordering::SeqCst);
-        self.budget
-            .pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
-                let total = bytes.saturating_add(pending).saturating_add(stated);
-                (total <= limit).then_some(pending + stated)
-            })
-            .map_err(|pending| mb_refusal(policy, limit, bytes.saturating_add(pending)))?;
-        self.claimed = stated;
+        let mut counts = self.budget.counts();
+        if counts.committed().saturating_add(stated) > limit {
+            return Err(mb_refusal(policy, limit, counts.committed()));
+        }
+        counts.pending += stated;
+        self.claimed += stated;
         Ok(())
     }
 
     /// The download ended: charge the bytes received, and keep the save's
     /// place only if a file was kept.
     pub fn finish(mut self, kept_file: bool, received: u64) {
-        self.budget.bytes.fetch_add(received, Ordering::SeqCst);
+        let mut counts = self.budget.counts();
+        counts.bytes = counts.bytes.saturating_add(received);
         if !kept_file {
-            self.budget.saves.fetch_sub(1, Ordering::SeqCst);
+            counts.saves -= 1;
         }
+        drop(counts);
         self.finished = true;
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget
-            .pending
-            .fetch_sub(self.claimed, Ordering::SeqCst);
+        let mut counts = self.budget.counts();
+        counts.pending -= self.claimed;
         if !self.finished {
-            self.budget.saves.fetch_sub(1, Ordering::SeqCst);
+            counts.saves -= 1;
         }
     }
 }
