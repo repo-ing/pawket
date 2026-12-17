@@ -77,17 +77,44 @@ fn yt_dlp_is_asked_once_then_again_only_when_needed() {
 }
 
 #[test]
+fn a_yt_dlp_that_stops_running_leaves_no_check_behind() {
+    let setup = setup();
+    assert!(pawket(&setup, &["capabilities"]));
+    assert_eq!(remembered(&setup), 1);
+    std::fs::set_permissions(&setup.ytdlp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !pawket(&setup, &["capabilities"]),
+        "an explicit yt-dlp must run"
+    );
+    assert_eq!(remembered(&setup), 0);
+}
+
+#[test]
 fn without_a_named_folder_no_detect_remembers_nothing() {
     let setup = setup();
+    let home = tempfile::tempdir().unwrap();
     for _ in 0..2 {
         let done = Command::new(env!("CARGO_BIN_EXE_pawket"))
             .args(["--no-detect", "--no-yt-dlp-update", "--yt-dlp"])
             .arg(&setup.ytdlp)
             .arg("capabilities")
             .env_remove("PAWKET_YTDLP_DIR")
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
             .output()
             .unwrap();
         assert!(done.status.success());
     }
     assert_eq!(runs(&setup), 2);
+    let written: Vec<_> = std::fs::read_dir(home.path()).unwrap().collect();
+    assert!(written.is_empty(), "wrote {written:?}");
+}
+
+/// How many checks the record holds.
+fn remembered(setup: &Setup) -> usize {
+    let Ok(text) = std::fs::read_to_string(setup.state.join("checks.json")) else {
+        return 0;
+    };
+    let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+    record["checks"].as_array().map_or(0, Vec::len)
 }

@@ -95,10 +95,10 @@ The release build now uses whole-program optimization in a single unit (`lto = "
 
 ### No version check for one-off commands
 
-Before using a yt-dlp, Pawket asks it for its version, to confirm it runs and to choose between the copy it found and the one it keeps updated. One-off commands (`inspect`, `get`, `capabilities`) now remember the answer for a day, for that exact file (path, size and modification time), in `checks.json` in Pawket's yt-dlp folder.
+Before using a yt-dlp, Pawket asks it for its version, to confirm it runs and to choose between the copy it found and the one it keeps updated. One-off commands (`inspect`, `get`, `capabilities`) now remember the answer for a day, for that exact file (path, size and modification time; on Unix also its inode and status-change time), in `checks.json` in Pawket's yt-dlp folder.
 
 - A changed or replaced yt-dlp is asked again.
-- After a command fails, the yt-dlp in use is asked again.
+- After a command or a check fails, that yt-dlp is asked again.
 - The server and the agent tool still ask at start, and keep recovering from yt-dlp failures by updating.
 
 `2026-12-17.json` against `2026-12-17-ytdlp-checks.json`:
