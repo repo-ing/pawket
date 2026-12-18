@@ -3,15 +3,20 @@
 //! A file over one part long, from a server that offers byte ranges and
 //! states the file's length, is fetched as parts of `Plan::part_size`, up to
 //! `Plan::parallel` at once, each written at its own offset in one file sized
-//! up front. The first part comes from the response already open; the rest
-//! are range requests to the same address on their own connections. A part
-//! that fails is tried again on its own, from where it stopped.
+//! up front. The response already open reads the first bytes alone: when it
+//! is fast enough to fill a gigabit link (`Plan::one_stream_rate`), more
+//! connections can't help, and it carries the whole file. Otherwise it goes
+//! on with the first part while the rest are range requests to the same
+//! address on their own connections. A part that fails, or a single stream
+//! that breaks, is tried again from where it stopped.
 //!
 //! When the server names the file's version (ETag or Last-Modified), the
 //! file has a fixed name and a small record of finished parts beside it, so
 //! a save that is interrupted, by the process being stopped or by a part
 //! failing after every retry, fetches only the missing parts next time. A
-//! different version, length or part size starts again from zero.
+//! different version, length or part size starts again from zero. Parts are
+//! recorded at checkpoints (`Plan::checkpoint`), once synced to disk, and
+//! when a save stops on an error worth retrying.
 //!
 //! Anything else is one stream, as before: no `Accept-Ranges`, no length, a
 //! file of one part or less, or a server that answers a range request with
@@ -21,6 +26,7 @@
 
 use crate::network::{redirect_target, Connections, Fetched};
 use crate::{storage, PawketError, Progress, Result};
+use futures_util::Stream;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
@@ -30,9 +36,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempPath;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use url::Url;
@@ -43,6 +50,18 @@ pub(crate) struct Plan {
     /// Further tries for a part that fails, each `backoff` times 1, 2, 4…
     pub retries: u32,
     pub backoff: Duration,
+    /// How long the opening stream runs alone, from when its response
+    /// arrived, before choosing between one stream and parts; or how much of
+    /// it, if that comes first.
+    pub probe_time: Duration,
+    pub probe_bytes: u64,
+    /// An opening stream at least this fast, in bytes a second, carries the
+    /// whole file: more connections can't speed up a link it already fills.
+    pub one_stream_rate: u64,
+    /// How often finished parts are synced to disk and recorded for resuming:
+    /// after this long, or once `parallel` parts are waiting, whichever is
+    /// first. A stopped save loses at most that many finished parts.
+    pub checkpoint: Duration,
 }
 
 pub(crate) const PLAN: Plan = Plan {
@@ -50,6 +69,13 @@ pub(crate) const PLAN: Plan = Plan {
     parallel: 8,
     retries: 3,
     backoff: Duration::from_millis(500),
+    // Long enough that a server's opening burst and what waited in socket
+    // buffers don't pass for speed.
+    probe_time: Duration::from_millis(100),
+    probe_bytes: 32 * 1024 * 1024,
+    // About a gigabit link's line rate.
+    one_stream_rate: 100 * 1024 * 1024,
+    checkpoint: Duration::from_secs(1),
 };
 
 /// Resume files untouched for this long belong to saves nobody finished.
@@ -88,8 +114,11 @@ pub(crate) async fn save(job: &Job<'_>, fetched: Fetched) -> Result<(TempPath, u
             Ok((path, written))
         }
         Err(error) => {
-            // Kept only when trying again later can help.
-            store.keep = store.resumable() && worth_retrying(&error);
+            // Kept only when trying again later can help, with every part
+            // finished so far recorded.
+            if store.resumable() && worth_retrying(&error) {
+                store.keep = store.checkpoint().await.is_ok();
+            }
             Err(error)
         }
     }
@@ -205,16 +234,28 @@ impl Record {
 struct Store {
     path: PathBuf,
     /// The locked resume record, when this save can be resumed.
-    record: Option<Mutex<(std::fs::File, PathBuf, Record)>>,
+    record: Option<Arc<Mutex<(std::fs::File, PathBuf, Record)>>>,
     /// Parts already in the file from an earlier try.
     done: BTreeSet<u64>,
+    /// Parts finished since the last checkpoint, and when that was.
+    pending: Arc<Mutex<(BTreeSet<u64>, Instant)>>,
+    /// The checkpoint running in the background, if any.
+    syncing: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    every: Duration,
+    batch: usize,
     keep: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Store {
     async fn open(directory: &Path, url: &Url, offer: &Offer, plan: &Plan) -> Result<Self> {
         if offer.etag.is_none() && offer.last_modified.is_none() {
-            return Self::plain(directory, offer).await;
+            return Self::plain(directory, offer, plan).await;
         }
         tokio::fs::create_dir_all(directory).await?;
         sweep_abandoned(directory);
@@ -230,7 +271,7 @@ impl Store {
         if sidecar.try_lock().is_err() {
             // The same file is being saved here already; save this copy
             // on its own, without a record.
-            return Self::plain(directory, offer).await;
+            return Self::plain(directory, offer, plan).await;
         }
         let wanted = Record {
             version: 1,
@@ -265,14 +306,18 @@ impl Store {
         write_record(&mut sidecar, &record)?;
         Ok(Self {
             path: part,
-            record: Some(Mutex::new((sidecar, sidecar_path, record))),
+            record: Some(Arc::new(Mutex::new((sidecar, sidecar_path, record)))),
             done,
+            pending: Arc::new(Mutex::new((BTreeSet::new(), Instant::now()))),
+            syncing: Mutex::new(None),
+            every: plan.checkpoint,
+            batch: plan.parallel.max(1),
             keep: false,
         })
     }
 
     /// An ordinary temporary file of the full size, with no record.
-    async fn plain(directory: &Path, offer: &Offer) -> Result<Self> {
+    async fn plain(directory: &Path, offer: &Offer, plan: &Plan) -> Result<Self> {
         let (file, temp) = storage::create_temporary(directory).await?;
         file.set_len(offer.length).await?;
         Ok(Self {
@@ -281,6 +326,10 @@ impl Store {
                 .map_err(|error| PawketError::Storage(error.to_string()))?,
             record: None,
             done: BTreeSet::new(),
+            pending: Arc::new(Mutex::new((BTreeSet::new(), Instant::now()))),
+            syncing: Mutex::new(None),
+            every: plan.checkpoint,
+            batch: plan.parallel.max(1),
             keep: false,
         })
     }
@@ -289,48 +338,103 @@ impl Store {
         self.record.is_some()
     }
 
-    /// Notes a part as finished. Its bytes must already be on disk.
-    fn mark_done(&self, index: u64) -> Result<()> {
+    /// Notes a finished part whose bytes have been handed to the file. It
+    /// is recorded at the next checkpoint, which runs in the background so
+    /// the download doesn't wait for the disk.
+    fn finished(&self, index: u64) {
         let Some(record) = &self.record else {
-            return Ok(());
+            return;
         };
-        let mut guard = record
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (file, _, record) = &mut *guard;
-        record.done.insert(index);
-        let snapshot = record.clone();
-        write_record(file, &snapshot)
+        {
+            let mut pending = lock(&self.pending);
+            pending.0.insert(index);
+            if pending.1.elapsed() < self.every && pending.0.len() < self.batch {
+                return;
+            }
+            pending.1 = Instant::now();
+        }
+        let mut syncing = lock(&self.syncing);
+        if syncing.as_ref().is_some_and(|task| !task.is_finished()) {
+            return; // A later part starts the next one.
+        }
+        let (path, record, pending) = (self.path.clone(), record.clone(), self.pending.clone());
+        *syncing = Some(tokio::spawn(async move {
+            let _ = checkpoint(&path, &record, &pending).await;
+        }));
+    }
+
+    /// Waits for a background checkpoint, then records every part still
+    /// waiting.
+    async fn checkpoint(&self) -> Result<()> {
+        let running = lock(&self.syncing).take();
+        if let Some(task) = running {
+            let _ = task.await;
+        }
+        match &self.record {
+            Some(record) => checkpoint(&self.path, record, &self.pending).await,
+            None => Ok(()),
+        }
     }
 
     /// The finished file, removed once the caller is done with it.
     fn finish(&mut self) -> Result<TempPath> {
+        self.stop_syncing();
         if let Some(record) = self.record.take() {
-            let (file, path, _) = record
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(file);
-            std::fs::remove_file(path)?;
+            std::fs::remove_file(&lock(&record).1)?;
         }
         self.keep = true;
         Ok(TempPath::try_from_path(std::mem::take(&mut self.path))?)
     }
 }
 
+impl Store {
+    fn stop_syncing(&self) {
+        if let Some(task) = lock(&self.syncing).take() {
+            task.abort();
+        }
+    }
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
+        self.stop_syncing();
         if self.keep {
             return;
         }
         let _ = std::fs::remove_file(&self.path);
         if let Some(record) = self.record.take() {
-            let (file, path, _) = record
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(file);
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&lock(&record).1);
         }
     }
+}
+
+/// Syncs the file at `path` to disk, then records every part that was
+/// waiting before the sync: a part is never recorded before its bytes are
+/// on disk.
+async fn checkpoint(
+    path: &Path,
+    record: &Mutex<(std::fs::File, PathBuf, Record)>,
+    pending: &Mutex<(BTreeSet<u64>, Instant)>,
+) -> Result<()> {
+    let parts = lock(pending).0.clone();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await?
+        .sync_data()
+        .await?;
+    {
+        let mut guard = lock(record);
+        let (file, _, record) = &mut *guard;
+        record.done.extend(parts.iter().copied());
+        let snapshot = record.clone();
+        write_record(file, &snapshot)?;
+    }
+    lock(pending).0.retain(|part| !parts.contains(part));
+    Ok(())
 }
 
 fn write_record(file: &mut std::fs::File, record: &Record) -> Result<()> {
@@ -403,6 +507,9 @@ struct Shared<'a> {
     written: AtomicU64,
 }
 
+/// A response body, from the opening response or a part's.
+type Body = Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
+
 async fn in_parts(job: &Job<'_>, fetched: Fetched, store: &Store, offer: &Offer) -> Result<Parts> {
     let size = job.plan.part_size;
     let parts: Vec<Part> = (0..offer.length.div_ceil(size))
@@ -426,17 +533,31 @@ async fn in_parts(job: &Job<'_>, fetched: Fetched, store: &Store, offer: &Offer)
         offer,
         written: AtomicU64::new(already),
     };
-    let mut opening = (!store.done.contains(&0)).then_some(fetched.response);
+    let opening: Option<Body> =
+        (!store.done.contains(&0)).then(|| Box::pin(fetched.response.bytes_stream()) as Body);
+    // Everything before `at` is in the file; `rest` is the opening stream,
+    // to carry on in the part `at` falls in.
+    let (at, mut rest) = match opening {
+        Some(body) if store.done.is_empty() => {
+            let lead = lead(&shared, body, fetched.arrived).await?;
+            if lead.at == offer.length {
+                return finish(store).await;
+            }
+            (lead.at, lead.rest)
+        }
+        opening => (0, opening),
+    };
+    let from = at / size;
     let missing = parts
         .into_iter()
-        .filter(|part| !store.done.contains(&part.index));
+        .filter(|part| part.index >= from && !store.done.contains(&part.index));
     let mut running = futures_util::stream::iter(missing.map(|part| {
-        let response = if part.index == 0 {
-            opening.take()
+        let (body, start) = if part.index == from {
+            (rest.take(), at - part.first)
         } else {
-            None
+            (None, 0)
         };
-        fetch_part(&shared, part, response)
+        fetch_part(&shared, part, body, start)
     }))
     .buffer_unordered(job.plan.parallel.max(1));
     while let Some(outcome) = running.next().await {
@@ -445,6 +566,10 @@ async fn in_parts(job: &Job<'_>, fetched: Fetched, store: &Store, offer: &Offer)
         }
     }
     drop(running);
+    finish(store).await
+}
+
+async fn finish(store: &Store) -> Result<Parts> {
     tokio::fs::OpenOptions::new()
         .write(true)
         .open(&store.path)
@@ -454,31 +579,111 @@ async fn in_parts(job: &Job<'_>, fetched: Fetched, store: &Store, offer: &Offer)
     Ok(Parts::Done)
 }
 
-/// Fetches and writes one part, trying again from where a failed try
-/// stopped. `false` means the server refused ranges.
+/// Where the opening stream stopped: every byte before `at` is in the file.
+struct Lead {
+    at: u64,
+    /// The rest of the stream, when it stopped to make way for parts.
+    rest: Option<Body>,
+}
+
+/// Reads the opening stream alone, writing it from the start of the file.
+/// After `Plan::probe_time` from `arrived`, or `Plan::probe_bytes`, a stream
+/// at least `Plan::one_stream_rate` fast goes on to the end of the file; a
+/// slower one stops for parts. A stream that breaks stops where it broke, so
+/// parts can fetch the rest. The parts it finishes are noted for resuming as
+/// it goes.
+async fn lead(shared: &Shared<'_>, mut body: Body, arrived: Instant) -> Result<Lead> {
+    let plan = shared.job.plan;
+    let length = shared.offer.length;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared.store.path)
+        .await?;
+    let started = arrived;
+    let (mut at, mut finished_parts, mut alone) = (0u64, 0u64, false);
+    while at < length {
+        if !alone && (at >= plan.probe_bytes || started.elapsed() >= plan.probe_time) {
+            let rate = at as f64 / started.elapsed().as_secs_f64().max(1e-6);
+            if rate < plan.one_stream_rate as f64 {
+                file.flush().await?;
+                return Ok(Lead {
+                    at,
+                    rest: Some(body),
+                });
+            }
+            alone = true;
+        }
+        let next = if alone {
+            body.next().await
+        } else {
+            let left = plan.probe_time.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, body.next()).await {
+                Ok(next) => next,
+                Err(_) => continue, // The probe is over: decide.
+            }
+        };
+        let chunk = match next {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(error)) => {
+                let error = PawketError::from(error);
+                if !worth_retrying(&error) {
+                    return Err(error);
+                }
+                break;
+            }
+            None => break,
+        };
+        let take = (chunk.len() as u64).min(length - at) as usize;
+        file.write_all(&chunk[..take]).await?;
+        at += take as u64;
+        let total = shared.written.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
+        shared.job.progress.set_written(shared.job.already + total);
+        let complete = if at == length {
+            length.div_ceil(plan.part_size)
+        } else {
+            at / plan.part_size
+        };
+        if complete > finished_parts {
+            file.flush().await?;
+            for index in finished_parts..complete {
+                shared.store.finished(index);
+            }
+            finished_parts = complete;
+        }
+    }
+    file.flush().await?;
+    Ok(Lead { at, rest: None })
+}
+
+/// Fetches and writes one part from byte `start` of it, trying again from
+/// where a failed try stopped. `opening` is the opening stream, positioned
+/// there. `false` means the server refused ranges.
 async fn fetch_part(
     shared: &Shared<'_>,
     part: Part,
-    mut opening: Option<reqwest::Response>,
+    mut opening: Option<Body>,
+    start: u64,
 ) -> Result<bool> {
     let plan = shared.job.plan;
-    let mut done: u64 = 0;
+    let mut done: u64 = start;
     let mut tries: u32 = 0;
     loop {
         let attempt = async {
-            let response = match opening.take() {
-                Some(response) => response,
+            // The opening stream is the whole file: only this part of it is
+            // kept. A range response must not run past its part.
+            let (body, whole_file) = match opening.take() {
+                Some(body) => (body, true),
                 None => match request_part(shared, part, done).await? {
-                    Some(response) => response,
+                    Some(response) => (Box::pin(response.bytes_stream()) as Body, false),
                     None => return Ok(false),
                 },
             };
-            write_part(shared, part, &mut done, response).await?;
+            write_part(shared, part, &mut done, body, whole_file).await?;
             Ok(true)
         };
         match attempt.await {
             Ok(true) => {
-                shared.store.mark_done(part.index)?;
+                shared.store.finished(part.index);
                 return Ok(true);
             }
             Ok(false) => return Ok(false),
@@ -549,27 +754,24 @@ fn content_range(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Writes `response` into the part from byte `done` on, advancing `done`
-/// only past bytes that reached the file.
+/// Writes `body` into the part from byte `done` on, advancing `done` only
+/// past bytes that reached the file.
 async fn write_part(
     shared: &Shared<'_>,
     part: Part,
     done: &mut u64,
-    response: reqwest::Response,
+    mut body: Body,
+    whole_file: bool,
 ) -> Result<()> {
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&shared.store.path)
         .await?;
     file.seek(SeekFrom::Start(part.first + *done)).await?;
-    // The opening response is the whole file: only this part of it is kept.
-    // A range response must not run past its part into the next one.
-    let whole_file = response.status() == StatusCode::OK;
-    let mut stream = response.bytes_stream();
     let mut pending: u64 = 0;
     let received = async {
         while *done + pending < part.length() {
-            let Some(next) = stream.next().await else {
+            let Some(next) = body.next().await else {
                 break;
             };
             let chunk = next?;
@@ -596,9 +798,6 @@ async fn write_part(
     // Whatever happened, the bytes handed to the file must be in it before
     // they count: a retry carries on after them.
     file.flush().await?;
-    if shared.store.resumable() && received.is_ok() {
-        file.sync_data().await?;
-    }
     *done += pending;
     received
 }
@@ -611,11 +810,29 @@ mod tests {
     use std::time::Duration;
 
     const PART: u64 = 64 * 1024;
+    /// Always in parts: no stream is fast enough to carry the whole file.
     const SMALL: Plan = Plan {
         part_size: PART,
         parallel: 4,
         retries: 3,
         backoff: Duration::from_millis(5),
+        probe_time: Duration::from_secs(1),
+        probe_bytes: 16 * 1024,
+        one_stream_rate: u64::MAX,
+        // Only the record written when a save stops.
+        checkpoint: Duration::from_secs(3600),
+    };
+    /// Always one stream, unless it breaks.
+    const FAST: Plan = Plan {
+        one_stream_rate: 0,
+        ..SMALL
+    };
+    /// One stream when the first 100 ms come at 5 MB/s or more.
+    const RATED: Plan = Plan {
+        probe_time: Duration::from_millis(100),
+        probe_bytes: u64::MAX,
+        one_stream_rate: 5_000_000,
+        ..SMALL
     };
 
     fn connections() -> Connections {
@@ -629,13 +846,19 @@ mod tests {
     struct Run {
         folder: tempfile::TempDir,
         connections: Connections,
+        plan: &'static Plan,
     }
 
     impl Run {
         fn new() -> Self {
+            Self::with(&SMALL)
+        }
+
+        fn with(plan: &'static Plan) -> Self {
             Self {
                 folder: tempfile::tempdir().unwrap(),
                 connections: connections(),
+                plan,
             }
         }
 
@@ -647,7 +870,7 @@ mod tests {
                 directory: self.folder.path(),
                 progress: &progress,
                 already: 0,
-                plan: &SMALL,
+                plan: self.plan,
             };
             let fetched = self.connections.fetch(url, job.allowed).await?;
             let (path, written) = save(&job, fetched).await?;
@@ -1035,8 +1258,13 @@ mod tests {
                 new,
                 "{header}"
             );
-            let again = server.ranges()[before..].iter().flatten().count();
-            assert_eq!(again, 3, "{header}: every part fetched again");
+            // Nothing from the old version is asked for again.
+            assert!(
+                server.requests()[before..]
+                    .iter()
+                    .all(|request| request.header("if-range").is_none_or(|tag| tag == "second")),
+                "{header}"
+            );
             assert!(run.leftovers().is_empty(), "{:?}", run.leftovers());
         }
     }
@@ -1074,5 +1302,144 @@ mod tests {
         assert_eq!(first.unwrap(), data);
         assert_eq!(second.unwrap(), data);
         assert!(run.leftovers().is_empty(), "{:?}", run.leftovers());
+    }
+
+    #[tokio::test]
+    async fn a_fast_stream_carries_the_whole_file_on_one_connection() {
+        let data = pattern((PART * 5 + 99) as usize);
+        let served = data.clone();
+        let server =
+            TestServer::start(move |request| Reply::file(request, &served, "\"v1\"")).await;
+        let run = Run::with(&FAST);
+        assert_eq!(run.save(server.url("/fast.mp4")).await.unwrap(), data);
+        assert_eq!(server.ranges(), vec![None]);
+        assert_eq!(server.connections(), 1);
+        assert!(run.leftovers().is_empty(), "{:?}", run.leftovers());
+    }
+
+    #[tokio::test]
+    async fn the_first_bytes_choose_between_one_stream_and_parts() {
+        let data = pattern((PART * 4) as usize);
+        for (paced, split) in [(false, false), (true, true)] {
+            let served = data.clone();
+            let server = TestServer::start(move |request: &Request| Reply {
+                // 16 KiB every 20 ms: under 1 MB/s.
+                chunk: paced.then_some((16 * 1024, Duration::from_millis(20))),
+                ..Reply::file(request, &served, "\"v1\"")
+            })
+            .await;
+            let run = Run::with(&RATED);
+            assert_eq!(run.save(server.url("/rated.mp4")).await.unwrap(), data);
+            let ranges = range_requests(&server);
+            assert_eq!(!ranges.is_empty(), split, "paced {paced}: {ranges:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_breaks_hands_the_rest_to_parts_from_where_it_stopped() {
+        let data = pattern((PART * 5) as usize);
+        let served = data.clone();
+        let server = TestServer::start(move |request: &Request| {
+            let reply = Reply::file(request, &served, "\"v1\"");
+            if request.header("range").is_none() {
+                Reply {
+                    cut_after: Some((2 * PART + 1000) as usize),
+                    ..reply
+                }
+            } else {
+                reply
+            }
+        })
+        .await;
+        let run = Run::with(&FAST);
+        assert_eq!(run.save(server.url("/broken.mp4")).await.unwrap(), data);
+        let mut expected = vec![
+            format!("bytes={}-{}", 2 * PART + 1000, 3 * PART - 1),
+            format!("bytes={}-{}", 3 * PART, 4 * PART - 1),
+            format!("bytes={}-{}", 4 * PART, 5 * PART - 1),
+        ];
+        expected.sort();
+        assert_eq!(range_requests(&server), expected);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_single_stream_resumes_from_the_parts_it_finished() {
+        let data = pattern((PART * 5) as usize);
+        let served = data.clone();
+        let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fails = failing.clone();
+        let server = TestServer::start(move |request: &Request| {
+            let reply = Reply::file(request, &served, "\"v1\"");
+            match request.header("range") {
+                None if fails.load(Ordering::SeqCst) => Reply {
+                    cut_after: Some((2 * PART + 1000) as usize),
+                    ..reply
+                },
+                Some(_) if fails.load(Ordering::SeqCst) => Reply::status(503),
+                _ => reply,
+            }
+        })
+        .await;
+        let run = Run::with(&FAST);
+        assert!(run.save(server.url("/single.mp4")).await.is_err());
+        assert_eq!(done_parts(&run), vec![0, 1]);
+        failing.store(false, Ordering::SeqCst);
+        let before = server.requests().len();
+        assert_eq!(run.save(server.url("/single.mp4")).await.unwrap(), data);
+        let mut again: Vec<String> = server.ranges()[before..]
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        again.sort();
+        let mut expected: Vec<String> = (2..5)
+            .map(|part| format!("bytes={}-{}", part * PART, (part + 1) * PART - 1))
+            .collect();
+        expected.sort();
+        assert_eq!(again, expected);
+        assert!(run.leftovers().is_empty(), "{:?}", run.leftovers());
+    }
+
+    #[tokio::test]
+    async fn finished_parts_are_recorded_once_a_round_of_them_is_waiting() {
+        let folder = tempfile::tempdir().unwrap();
+        let offer = Offer {
+            length: PART * 10,
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let url = Url::parse("https://example.com/round.mp4").unwrap();
+        let store = Store::open(folder.path(), &url, &offer, &SMALL)
+            .await
+            .unwrap();
+        let recorded = || {
+            let sidecar = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let record: Record = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+            record.done.into_iter().collect::<Vec<u64>>()
+        };
+        let settled = || async {
+            let running = lock(&store.syncing).take();
+            if let Some(task) = running {
+                task.await.unwrap();
+            }
+        };
+        for index in [2, 0, 1] {
+            store.finished(index);
+            settled().await;
+            assert!(recorded().is_empty(), "after part {index}");
+        }
+        // The fourth of a round of four.
+        store.finished(5);
+        settled().await;
+        assert_eq!(recorded(), vec![0, 1, 2, 5]);
+        store.finished(3);
+        settled().await;
+        assert_eq!(recorded(), vec![0, 1, 2, 5]);
+        store.checkpoint().await.unwrap();
+        assert_eq!(recorded(), vec![0, 1, 2, 3, 5]);
     }
 }

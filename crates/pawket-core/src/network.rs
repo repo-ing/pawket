@@ -164,6 +164,9 @@ pub(crate) struct Fetched {
     pub url: Url,
     pub response: reqwest::Response,
     pub pinned: Pinned,
+    /// When the response's head arrived, so a reader can tell the body's
+    /// rate from data that waited in buffers.
+    pub arrived: std::time::Instant,
 }
 
 /// One HTTP client per host, so a look-up and the download after it share
@@ -261,6 +264,7 @@ impl Connections {
                 url,
                 response,
                 pinned,
+                arrived: std::time::Instant::now(),
             });
         }
         Err(PawketError::RedirectLimit)

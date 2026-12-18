@@ -1,0 +1,25 @@
+mode,measured_at,measurement,label,kind,url,tool,runs,succeeded,median_s,mean_s,stddev_s,min_s,max_s,cpu_s,peak_rss_bytes,bytes,samples_s,failures,mib_per_s,connections,served_bytes,stopped_at_bytes,fetched_bytes
+local,2026-12-18T00:26:19+00:00,program-size,Program on disk,footprint,,pawket,,,,,,,,,,10239008,,,,,,,
+local,2026-12-18T00:26:19+00:00,program-size,Program on disk,footprint,,yt-dlp,,,,,,,,,,136113369,,,,,,,
+local,2026-12-18T00:26:19+00:00,program-size,Program on disk,footprint,,pawket-before,,,,,,,,,,9542096,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version,Start: --version,startup,,pawket,,,0.00454843751504086,0.00454843751504086,0.00016926367809424263,0.004428750020451844,0.004668125009629875,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version,Start: --version,startup,,pawket-before,,,0.004707938001956791,0.004707938001956791,7.068100581534077e-05,0.004657958983443677,0.004757917020469904,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version,Start: --version,startup,,yt-dlp,,,0.2378235835058149,0.2378235835058149,0.0013184592824504236,0.23689129200647585,0.23875587500515394,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-help,Start: --help,startup,,pawket,,,0.004799104484845884,0.004799104484845884,0.0001768056796514306,0.004674083989812061,0.004924124979879707,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-help,Start: --help,startup,,pawket-before,,,0.0047702080046292394,0.0047702080046292394,4.737614465362606e-05,0.004736708011478186,0.004803707997780293,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-help,Start: --help,startup,,yt-dlp,,,0.23505587500403635,0.23505587500403635,0.007470465760601264,0.22977345800609328,0.24033829200197943,,,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version-memory,Peak memory: --version,startup,,pawket,,,,,,,,,3309568,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version-memory,Peak memory: --version,startup,,pawket-before,,,,,,,,,3309568,,,,,,,,
+local,2026-12-18T00:26:19+00:00,startup-version-memory,Peak memory: --version,startup,,yt-dlp,,,,,,,,,64028672,,,,,,,,
+local,2026-12-18T00:26:19+00:00,big-500mbit,"1 GiB MP4 file, 500 Mbit/s per connection",mp4,http://127.0.0.1:58971/500mbit/big.mp4,pawket-before,5,5,17.1994,,,17.1934,17.2319,1.71,9043968,1073741824,17.1994 17.2319 17.2182 17.1959 17.1934,,59.536960591648544,2,1073741824,,
+local,2026-12-18T00:26:19+00:00,big-500mbit,"1 GiB MP4 file, 500 Mbit/s per connection",mp4,http://127.0.0.1:58971/500mbit/big.mp4,yt-dlp,5,5,17.8175,,,17.6718,17.8719,1.74,94076928,1073741824,17.7358 17.6718 17.8701 17.8175 17.8719,,57.471586922968996,2,1074366824,,
+local,2026-12-18T00:26:19+00:00,big-500mbit,"1 GiB MP4 file, 500 Mbit/s per connection",mp4,http://127.0.0.1:58971/500mbit/big.mp4,curl,5,5,17.1879,,,17.1864,17.193,3.5,5128192,1073741824,17.1879 17.193 17.1864 17.1894 17.1868,,59.57679530367294,1,1073741824,,
+local,2026-12-18T00:26:19+00:00,big-500mbit,"1 GiB MP4 file, 500 Mbit/s per connection",mp4,http://127.0.0.1:58971/500mbit/big.mp4,pawket,5,5,2.9525,,,2.6386,17.2395,1.26,26394624,1073741824,2.7571 17.2247 2.6386 2.9525 17.2395,,346.8247248094835,10,1074366824,,
+local,2026-12-18T00:26:19+00:00,big-uncapped,"1 GiB MP4 file, uncapped",mp4,http://127.0.0.1:58971/big.mp4,pawket-before,5,5,1.0707,,,0.9889,1.5428,0.75,8519680,1073741824,1.2955 0.9889 1.0565 1.0707 1.5428,,956.383674231811,2,1073741824,,
+local,2026-12-18T00:26:19+00:00,big-uncapped,"1 GiB MP4 file, uncapped",mp4,http://127.0.0.1:58971/big.mp4,yt-dlp,5,5,1.9905,,,1.7254,3.4031,1.22,94306304,1073741824,1.7254 1.9905 1.8116 3.4031 3.045,,514.443607133886,2,1073741824,,
+local,2026-12-18T00:26:19+00:00,big-uncapped,"1 GiB MP4 file, uncapped",mp4,http://127.0.0.1:58971/big.mp4,curl,5,5,2.628,,,2.566,3.4084,2.28,5160960,1073741824,2.628 2.6621 3.4084 2.566 2.5674,,389.6499238964992,1,1073741824,,
+local,2026-12-18T00:26:19+00:00,big-uncapped,"1 GiB MP4 file, uncapped",mp4,http://127.0.0.1:58971/big.mp4,pawket,5,5,1.3498,,,1.2198,2.0655,0.79,8880128,1073741824,1.3498 1.3503 1.2597 1.2198 2.0655,,758.6309082827084,2,1073741824,,
+local,2026-12-18T00:26:19+00:00,resume,"Stopped at half of the 1 GiB MP4 file, 500 Mbit/s per connection, then run again",resume,http://127.0.0.1:58971/500mbit/big.mp4,pawket,3,3,1.5487,,,1.5278,2.8511,0.73,26607616,1073741824,2.8511 1.5487 1.5278,,,,,536875000,1142104776
+local,2026-12-18T00:26:19+00:00,resume,"Stopped at half of the 1 GiB MP4 file, 500 Mbit/s per connection, then run again",resume,http://127.0.0.1:58971/500mbit/big.mp4,pawket-before,3,0,,,,,,,,1073741824,,saved 2 files,,,,,
+local,2026-12-18T00:26:19+00:00,resume,"Stopped at half of the 1 GiB MP4 file, 500 Mbit/s per connection, then run again",resume,http://127.0.0.1:58971/500mbit/big.mp4,yt-dlp,3,3,9.152,,,9.141,9.1722,1.1,94289920,1073741824,9.141 9.1722 9.152,,,,,536875000,1079191240
+local,2026-12-18T00:26:19+00:00,resume,"Stopped at half of the 1 GiB MP4 file, 500 Mbit/s per connection, then run again",resume,http://127.0.0.1:58971/500mbit/big.mp4,curl,3,3,8.5983,,,8.5946,8.6056,1.5,5128192,1073741824,8.5983 8.6056 8.5946,,,,,536875000,1074370912

@@ -1164,6 +1164,7 @@ dependencies = [
 name = "pawket-core"
 version = "0.3.8"
 dependencies = [
+ "bytes",
  "futures-util",
  "libc",
  "process-wrap",
