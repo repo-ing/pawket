@@ -1,0 +1,4 @@
+$ lux -i https://www.youtube.com/watch?v=SkVqJ1SGeL0   # lux 0.24.1, darwin arm64, 2026-12-18T00:41Z
+Downloading https://www.youtube.com/watch?v=SkVqJ1SGeL0 error:
+unable to find basejs URL in playerConfig
+(exit 1; Go stack trace omitted)
