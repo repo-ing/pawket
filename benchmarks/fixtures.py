@@ -6,11 +6,21 @@ downloaded. The server speaks plain HTTP/1.1 on 127.0.0.1 with Range and
 keep-alive support, so multi-connection downloaders such as aria2c can
 split files the way they do on a CDN.
 
+Every answer carries an ETag and Last-Modified, and a range asked for with
+an If-Range that no longer matches gets the whole file, as from nginx.
+
+A path under `/<n>mbit/` is the same file sent at most n megabits a second
+on each connection, like a CDN that limits each connection: `/50mbit/big.mp4`
+is `big.mp4` at 6.25 MB/s a connection. The server counts the connections it
+accepts and the body bytes it sends, so a benchmark can report how many
+connections a tool opened and stop a download part-way.
+
 Python 3.10+, standard library only.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from email.utils import formatdate
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 
 TYPES = {
@@ -31,6 +42,11 @@ TYPES = {
     ".ts": "video/mp2t",
 }
 RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
+PACED = re.compile(r"/(\d+)mbit(/.*)$")
+MIB = 1024 * 1024
+# How much one uncapped sendfile call hands the kernel, so the byte count
+# stays current during a large file.
+UNCAPPED_STEP = 8 * MIB
 # Ask FFmpeg for reproducible output: no encoder version strings or dates.
 BITEXACT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
             "-flags:a", "+bitexact"]
@@ -38,16 +54,20 @@ BITEXACT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexac
 
 @dataclass(frozen=True)
 class Plan:
-    """How long the generated media runs, in seconds."""
+    """How long the generated media runs, in seconds, and the exact size of
+    the large file: copies of the clip joined without re-encoding, then
+    padded to `big_bytes` with an MP4 `free` box."""
     video_s: int
     audio_s: int
+    big_bytes: int
 
     def key(self, ffmpeg_version: str) -> str:
-        return f"v{self.video_s}-a{self.audio_s}-{hashlib.sha256(ffmpeg_version.encode()).hexdigest()[:12]}"
+        return (f"v{self.video_s}-a{self.audio_s}-b{self.big_bytes // MIB}m-"
+                f"{hashlib.sha256(ffmpeg_version.encode()).hexdigest()[:12]}")
 
 
-FULL = Plan(video_s=60, audio_s=300)
-SMOKE = Plan(video_s=4, audio_s=8)
+FULL = Plan(video_s=60, audio_s=300, big_bytes=1024 * MIB)
+SMOKE = Plan(video_s=4, audio_s=8, big_bytes=32 * MIB)
 
 
 def ffmpeg_version(ffmpeg: str) -> str:
@@ -88,6 +108,29 @@ def hls_command(ffmpeg: str, clip: Path, folder: Path) -> list[str]:
             str(folder / "%v" / "index.m3u8")]
 
 
+def big_command(ffmpeg: str, copies: int, folder: Path, output: Path) -> list[str]:
+    """The clip `copies` times over, streams copied as they are."""
+    listing = folder / "big.txt"
+    listing.write_text("file 'clip-1080p.mp4'\n" * copies)
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0",
+            "-i", str(listing), "-c", "copy", "-map_metadata", "-1", "-fflags", "+bitexact", str(output)]
+
+
+def pad(path: Path, size: int) -> None:
+    """Grow an MP4 to exactly `size` bytes with a trailing `free` box, which
+    players skip."""
+    extra = size - path.stat().st_size
+    if not 8 <= extra < 1 << 32:
+        raise ValueError(f"can't pad {path.name} to {size} bytes")
+    with path.open("ab") as out:
+        out.write(extra.to_bytes(4, "big") + b"free")
+        left = extra - 8
+        while left:
+            block = min(left, MIB)
+            out.write(bytes(block))
+            left -= block
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -103,19 +146,26 @@ def ensure(root: Path, ffmpeg: str, plan: Plan) -> dict:
     folder = root / plan.key(version)
     manifest = folder / "manifest.json"
     if manifest.is_file():
-        return json.loads(manifest.read_text())
+        # Where the folder is now, whatever path made it.
+        return {**json.loads(manifest.read_text()), "folder": str(folder.resolve())}
     shutil.rmtree(folder, ignore_errors=True)
     (folder / "hls" / "video").mkdir(parents=True)
     (folder / "hls" / "audio").mkdir(parents=True)
-    clip, audio = folder / "clip-1080p.mp4", folder / "song.m4a"
+    clip, audio, big = folder / "clip-1080p.mp4", folder / "song.m4a", folder / "big.mp4"
     for command in (video_command(ffmpeg, plan.video_s, clip),
                     audio_command(ffmpeg, plan.audio_s, audio),
                     hls_command(ffmpeg, clip, folder / "hls")):
         subprocess.run(command, check=True)
+    # Leave room for the larger index the joined file carries.
+    copies = max(1, int(plan.big_bytes * 0.98) // clip.stat().st_size)
+    subprocess.run(big_command(ffmpeg, copies, folder, big), check=True)
+    (folder / "big.txt").unlink()
+    pad(big, plan.big_bytes)
     files = {path.relative_to(folder).as_posix(): {"bytes": path.stat().st_size, "sha256": sha256(path)}
              for path in sorted(folder.rglob("*")) if path.is_file()}
-    described = {"folder": str(folder), "ffmpeg": version, "video_seconds": plan.video_s,
-                 "audio_seconds": plan.audio_s, "files": files}
+    described = {"folder": str(folder.resolve()), "ffmpeg": version, "video_seconds": plan.video_s,
+                 "audio_seconds": plan.audio_s, "big_seconds": plan.video_s * copies, "big_copies": copies,
+                 "files": files}
     manifest.write_text(json.dumps(described, indent=2) + "\n")
     return described
 
@@ -137,13 +187,20 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(body=True)
 
     def respond(self, body: bool) -> None:
-        path = self.resolve()
+        path, rate = self.resolve()
         if path is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        size = path.stat().st_size
+        stat = path.stat()
+        size = stat.st_size
+        # Validators as nginx makes them, so downloaders can resume safely.
+        etag = f'"{stat.st_mtime_ns // 1_000_000_000:x}-{size:x}"'
+        modified = formatdate(stat.st_mtime, usegmt=True)
         start, end, status = 0, size - 1, HTTPStatus.OK
         requested = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if requested and if_range and if_range not in (etag, modified):
+            requested = None  # A changed file: send all of it.
         if requested:
             parsed = parse_range(requested, size)
             if parsed is None:
@@ -157,20 +214,43 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", TYPES.get(path.suffix, "application/octet-stream"))
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", modified)
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if body and size:
             with path.open("rb") as source:
-                self.connection.sendfile(source, start, end - start + 1)
+                self.send_range(source, start, end - start + 1, rate)
 
-    def resolve(self) -> Path | None:
-        relative = unquote(urlsplit(self.path).path).lstrip("/")
+    def send_range(self, source, offset: int, count: int, rate: int | None) -> None:
+        """`count` bytes from `offset`, at most `rate` bytes a second when
+        given, counted as they go."""
+        # A paced connection sends 10 ms worth at a time, then waits until
+        # it is due: a burst of one step, then the rate.
+        step = UNCAPPED_STEP if rate is None else max(16 * 1024, rate // 100)
+        began, sent = time.monotonic(), 0
+        while sent < count:
+            length = min(step, count - sent)
+            self.connection.sendfile(source, offset + sent, length)
+            sent += length
+            self.server.count(sent=length)
+            if rate:
+                ahead = began + sent / rate - time.monotonic()
+                if ahead > 0:
+                    time.sleep(ahead)
+
+    def resolve(self) -> tuple[Path | None, int | None]:
+        """The file a request names, and its rate in bytes a second."""
+        target, rate = unquote(urlsplit(self.path).path), None
+        paced = PACED.match(target)
+        if paced:
+            rate, target = int(paced.group(1)) * 1_000_000 // 8, paced.group(2)
         root = self.server.root
-        path = (root / relative).resolve()
+        path = (root / target.lstrip("/")).resolve()
         if root not in path.parents or not path.is_file():
-            return None
-        return path
+            return None, None
+        return path, rate
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -200,7 +280,23 @@ class FixtureServer(ThreadingHTTPServer):
 
     def __init__(self, root: Path):
         self.root = root.resolve()
+        self.lock = threading.Lock()
+        self.connections = self.sent = 0
         super().__init__(("127.0.0.1", 0), Handler)
+
+    def process_request(self, request, client_address):
+        self.count(connections=1)
+        super().process_request(request, client_address)
+
+    def count(self, connections: int = 0, sent: int = 0) -> None:
+        with self.lock:
+            self.connections += connections
+            self.sent += sent
+
+    def counts(self) -> tuple[int, int]:
+        """Connections accepted and body bytes sent so far."""
+        with self.lock:
+            return self.connections, self.sent
 
     @property
     def origin(self) -> str:

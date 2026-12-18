@@ -8,7 +8,7 @@ mod choice;
 mod convert;
 mod edit;
 mod facts;
-#[cfg(feature = "bench-fixtures")]
+#[cfg(any(test, feature = "bench-fixtures"))]
 mod fixture;
 mod network;
 mod parse;
@@ -18,6 +18,9 @@ mod routing;
 mod sniff;
 mod storage;
 mod subtitle;
+#[cfg(test)]
+mod testserver;
+mod transfer;
 mod x;
 mod youtube;
 mod ytdlp;
@@ -30,13 +33,11 @@ pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
 pub use subtitle::{MAX_SEGMENTS, MAX_TRANSCRIPT_BYTES};
 pub use ytdlp::CookieSource;
 
-use futures_util::StreamExt;
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
 pub const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
@@ -692,16 +693,19 @@ impl Engine {
             })
             .transpose()?;
         let source = network::validate_url(&format.url)?;
-        let (final_url, response) = if info.provider == "youtube" {
-            network::fetch_scoped(source, youtube::media_url_allowed).await?
+        let allowed: fn(&Url) -> bool = if info.provider == "youtube" {
+            youtube::media_url_allowed
         } else {
-            network::fetch(source).await?
+            |_| true
         };
+        let connections = network::Connections::shared();
+        let fetched = connections.fetch(source, allowed).await?;
+        let (final_url, response) = (&fetched.url, &fetched.response);
         if separate_audio.is_none() {
             progress.set_total(response.content_length());
         }
-        let mime = normalized_mime(&response);
-        let actual = parse::direct_format(&final_url, &mime, response.content_length())
+        let mime = normalized_mime(response);
+        let actual = parse::direct_format(final_url, &mime, response.content_length())
             .or_else(|| {
                 if info.provider == "youtube"
                     && matches!(
@@ -709,17 +713,25 @@ impl Engine {
                         "" | "application/octet-stream" | "binary/octet-stream"
                     )
                 {
-                    parse::direct_format(&final_url, &format.mime_type, response.content_length())
+                    parse::direct_format(final_url, &format.mime_type, response.content_length())
                 } else {
                     None
                 }
             })
             .ok_or(PawketError::NotMedia)?;
-        let (temp_path, written) = download_source(response, directory, progress, 0).await?;
+        let job = |already| transfer::Job {
+            connections,
+            allowed,
+            directory,
+            progress,
+            already,
+            plan: &transfer::PLAN,
+        };
+        let (temp_path, written) = transfer::save(&job(0), fetched).await?;
         let audio_path = if let Some(audio) = separate_audio {
-            let (_, response) = network::fetch_scoped(audio, youtube::media_url_allowed).await?;
+            let fetched = connections.fetch(audio, allowed).await?;
             if !matches!(
-                normalized_mime(&response).as_str(),
+                normalized_mime(&fetched.response).as_str(),
                 "audio/mp4"
                     | "audio/x-m4a"
                     | ""
@@ -728,11 +740,7 @@ impl Engine {
             ) {
                 return Err(PawketError::NotMedia);
             }
-            Some(
-                download_source(response, directory, progress, written)
-                    .await?
-                    .0,
-            )
+            Some(transfer::save(&job(written), fetched).await?.0)
         } else {
             None
         };
@@ -772,28 +780,6 @@ impl Engine {
             source_url: info.source_url.clone(),
         })
     }
-}
-
-async fn download_source(
-    response: reqwest::Response,
-    directory: &Path,
-    progress: &Progress,
-    already_written: u64,
-) -> Result<(tempfile::TempPath, u64)> {
-    let (mut file, path) = storage::create_temporary(directory).await?;
-    let mut written: u64 = 0;
-    let mut stream = response.bytes_stream();
-    while let Some(next) = stream.next().await {
-        let chunk = next?;
-        written = written.saturating_add(chunk.len() as u64);
-        file.write_all(&chunk).await?;
-        progress.set_written(already_written + written);
-    }
-    if written == 0 {
-        return Err(PawketError::NotMedia);
-    }
-    file.sync_all().await?;
-    Ok((path, written))
 }
 
 fn normalized_mime(response: &reqwest::Response) -> String {

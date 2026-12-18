@@ -40,7 +40,7 @@ Pawket 0.3.6 and yt-dlp 2026.12.12 on Darwin arm64, home broadband, 2026-12-17. 
 
 | Job | Measure | Pawket | yt-dlp | Pawket uses |
 | --- | --- | --- | --- | --- |
-| Program | Size on disk | 9.0 MiB | 10.3 MiB | 1.1× less |
+| Program | Size on disk | 9.0 MiB | 10.3 MiB (launcher only, see note) | not comparable |
 | startup | Time | under 10 ms | 170 ms | too little to measure |
 | startup | CPU | under 10 ms | 160 ms | too little to measure |
 | startup | Peak memory | 3.2 MiB | 62.2 MiB | 19.1× less |
@@ -78,7 +78,9 @@ Pawket with no yt-dlp configured, on links it handles itself:
 
 Idle server, one run: ready to serve 236 ms after launch, 0 ms of CPU over 30 s, energy impact 0.0. This run counted only the server process (5.2 MiB). The server also keeps a warm yt-dlp running for quick audio saves, about 73 MiB more (a one-off observation); `run.py` now counts a program with everything it started. yt-dlp has no server to compare.
 
-Pawket hands most sites to yt-dlp, so an install that covers them holds both programs: 19.3 MiB, against yt-dlp's 10.3 MiB on its own. Pawket handles direct files and X posts by itself.
+**Note on yt-dlp's size.** This run recorded only the launcher file of yt-dlp's macOS folder build, which needs the `_internal` folder beside it to run. The whole folder of the same version (2026.12.12) is 129.8 MiB, measured in the [command-line suite](benchmarks/2026-12-17-cli-suite/live.md). `run.py` now counts the whole folder for a folder build.
+
+Pawket hands most sites to yt-dlp, so an install that covers them holds both programs: Pawket's 9.0 MiB plus whichever yt-dlp you use. Pawket handles direct files and X posts by itself.
 
 ## What changed
 
@@ -115,7 +117,7 @@ The direct MP3 figures now match Pawket running with no yt-dlp configured. Jobs 
 
 Asked for the same format, the two tools saved the same file, and Pawket was still about a second slower. Timing each step showed why. With no format chosen, Pawket looked the video up first (about 0.7 s), then had yt-dlp fetch the same page again to save it. Pawket's extra yt-dlp options and its connection checks cost nothing measurable.
 
-`pawket get` with no format now goes straight to yt-dlp for YouTube links, asking for the format the look-up would have picked first, so yt-dlp finds the video and saves it in one run. Choosing a format, the web page and the agent tool still look the video up first, because they show or return its details.
+`pawket get` with no format now goes straight to yt-dlp for YouTube links, asking for the format the look-up would have picked first, so yt-dlp finds the video and saves it in one run. The web page and the agent tool still look the video up first, because they show or return its details. Since [#17](https://github.com/repo-ing/pawket/pull/17), `pawket get --format` with a yt-dlp format ID that names its own selection, such as `ytdlp-1080p`, also skips the look-up.
 
 `2026-12-17-ytdlp-checks.json` against `2026-12-17-youtube-one-run.json`, YouTube save:
 

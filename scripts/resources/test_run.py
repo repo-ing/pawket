@@ -54,6 +54,18 @@ class CommandTests(unittest.TestCase):
         # Links with one file need no choice, so yt-dlp keeps its defaults.
         self.assertNotIn("-f", tools.command("yt-dlp", "save", "x-video", Path("/out")))
 
+    def test_a_folder_build_counts_its_whole_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "yt-dlp_macos").write_bytes(b"\0" * 100)
+            (root / "_internal").mkdir()
+            (root / "_internal" / "python.so").write_bytes(b"\0" * 900)
+            self.assertEqual(run.program_size(root / "yt-dlp_macos"), (1000, "standalone folder build"))
+            alone = root / "single"
+            alone.mkdir()
+            (alone / "yt-dlp").write_bytes(b"\0" * 50)
+            self.assertEqual(run.program_size(alone / "yt-dlp"), (50, "standalone program"))
+
     def test_every_tool_goes_first_equally(self):
         self.assertEqual(run.tools_for("direct-mp3"), ["pawket", "yt-dlp", "pawket-alone"])
         self.assertEqual(run.tools_for("youtube"), ["pawket", "yt-dlp"])

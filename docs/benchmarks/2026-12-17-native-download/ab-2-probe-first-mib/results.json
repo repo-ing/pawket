@@ -1,0 +1,592 @@
+{
+  "mode": "local",
+  "measured_at": "2026-12-18T00:26:19+00:00",
+  "host": {
+    "os": "Darwin",
+    "release": "25.5.0",
+    "machine": "arm64",
+    "cpu": "Apple M3",
+    "cores": 8,
+    "python": "3.14.5",
+    "os_version": "26.5",
+    "model": "Mac15,13",
+    "memory_bytes": 17179869184
+  },
+  "tools": {
+    "pawket": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket",
+      "bytes": 10239008,
+      "kind": "single executable"
+    },
+    "yt-dlp": {
+      "version": "2026.12.12",
+      "path": "ytdlp/yt-dlp_macos",
+      "bytes": 136113369,
+      "kind": "standalone build, Python included"
+    },
+    "ffmpeg": {
+      "version": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "path": "/opt/homebrew/Cellar/ffmpeg/9.0.2_1/bin/ffmpeg"
+    },
+    "pawket-before": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket-0.3.8",
+      "bytes": 9542096,
+      "kind": "single executable"
+    },
+    "pawket-fixtures": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket-fixtures",
+      "features": [
+        "bench-fixtures"
+      ]
+    },
+    "curl": {
+      "version": "curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.68.1",
+      "path": "/usr/bin/curl"
+    }
+  },
+  "settings": {
+    "runs": 5,
+    "warmup": 1,
+    "startup_runs": 2,
+    "startup_warmup": 0,
+    "smoke": false,
+    "pawket_flags": [
+      "--no-detect",
+      "--no-yt-dlp-update",
+      "--yt-dlp-dir <scratch>"
+    ],
+    "ytdlp_flags": [
+      "--ignore-config",
+      "--no-warnings",
+      "--no-playlist",
+      "--no-progress"
+    ],
+    "other_flags": {
+      "aria2c": [
+        "--no-conf",
+        "--auto-save-interval=10",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--http-accept-gzip=true",
+        "--file-allocation=none",
+        "-x16",
+        "-j16",
+        "-s16",
+        "--min-split-size",
+        "1M",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false"
+      ],
+      "curl": [
+        "-sS",
+        "--fail"
+      ],
+      "lux": [
+        "-m"
+      ],
+      "vsd": [
+        "save",
+        "-o <file>",
+        "-d <folder>"
+      ],
+      "N_m3u8DL-RE": [
+        "--auto-select",
+        "-M",
+        "format=mp4"
+      ]
+    }
+  },
+  "startup": {
+    "timer": "bench.py",
+    "version": {
+      "pawket": {
+        "mean": 0.00454843751504086,
+        "stddev": 0.00016926367809424263,
+        "median": 0.00454843751504086,
+        "min": 0.004428750020451844,
+        "max": 0.004668125009629875
+      },
+      "pawket-before": {
+        "mean": 0.004707938001956791,
+        "stddev": 7.068100581534077e-05,
+        "median": 0.004707938001956791,
+        "min": 0.004657958983443677,
+        "max": 0.004757917020469904
+      },
+      "yt-dlp": {
+        "mean": 0.2378235835058149,
+        "stddev": 0.0013184592824504236,
+        "median": 0.2378235835058149,
+        "min": 0.23689129200647585,
+        "max": 0.23875587500515394
+      }
+    },
+    "help": {
+      "pawket": {
+        "mean": 0.004799104484845884,
+        "stddev": 0.0001768056796514306,
+        "median": 0.004799104484845884,
+        "min": 0.004674083989812061,
+        "max": 0.004924124979879707
+      },
+      "pawket-before": {
+        "mean": 0.0047702080046292394,
+        "stddev": 4.737614465362606e-05,
+        "median": 0.0047702080046292394,
+        "min": 0.004736708011478186,
+        "max": 0.004803707997780293
+      },
+      "yt-dlp": {
+        "mean": 0.23505587500403635,
+        "stddev": 0.007470465760601264,
+        "median": 0.23505587500403635,
+        "min": 0.22977345800609328,
+        "max": 0.24033829200197943
+      }
+    },
+    "peak_rss_bytes": {
+      "pawket": 3309568,
+      "pawket-before": 3309568,
+      "yt-dlp": 64028672
+    }
+  },
+  "fixtures": {
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "video_seconds": 60,
+    "audio_seconds": 300,
+    "big_seconds": 1020,
+    "big_copies": 17,
+    "files": {
+      "big.mp4": {
+        "bytes": 1073741824,
+        "sha256": "cc33433e549e2b6ea87fb9f9c341d092ab93b2470f73eba83692c00df826e104"
+      },
+      "clip-1080p.mp4": {
+        "bytes": 61759866,
+        "sha256": "2b439ebfce08757137b70034d3a4a8eeeb678de8026842a2e4dd2a42f0ade7f7"
+      },
+      "hls/audio/index.m3u8": {
+        "bytes": 561,
+        "sha256": "7e56441cfabf29b2fc246ed5ce741c68bcdac21965fd3eaffe19ef5c97f95811"
+      },
+      "hls/audio/seg000.ts": {
+        "bytes": 71252,
+        "sha256": "0d6d83a99efc124e16b136fa226899cdd9085edea889e61b60e8b3c3b90e5229"
+      },
+      "hls/audio/seg001.ts": {
+        "bytes": 70876,
+        "sha256": "6f228543ad0a960c4b87dbd51c9fc411098cea15ba08a28c10d232edca65cfc7"
+      },
+      "hls/audio/seg002.ts": {
+        "bytes": 71252,
+        "sha256": "bc01d6e9817f1c964b57d517a7246757edf126c6fbf1af027b7fb87cc73c2568"
+      },
+      "hls/audio/seg003.ts": {
+        "bytes": 70876,
+        "sha256": "3b188fd88053264ba7ad60c9f78f416e6c39312ce80e0a6b1e06ca596f3bd62d"
+      },
+      "hls/audio/seg004.ts": {
+        "bytes": 71252,
+        "sha256": "25994a22fb10a816b232f618f77a22f25e2575e141c770fa2c4d38f3024c74c7"
+      },
+      "hls/audio/seg005.ts": {
+        "bytes": 70876,
+        "sha256": "fa01905d19b0595ea7861166d17ea2f8795b64d480fa4369dd61e3745260a18f"
+      },
+      "hls/audio/seg006.ts": {
+        "bytes": 71252,
+        "sha256": "81a2ea3ee21f8c23e1c2f5fcce333040ddbb574852b689d1c7bca9f4fb672a1d"
+      },
+      "hls/audio/seg007.ts": {
+        "bytes": 70876,
+        "sha256": "7d75d1bcbf17eb0de6ab7d0d418fc129219f39a1cf6bc3a92546fe17793fdf63"
+      },
+      "hls/audio/seg008.ts": {
+        "bytes": 71252,
+        "sha256": "70fc6a2c3bc9c814a1d7d131bf6ae9c632916f9d1eb54cc3031f6c833820f931"
+      },
+      "hls/audio/seg009.ts": {
+        "bytes": 70688,
+        "sha256": "ece7733a79e0f93f872c4681fc13553c960cba9847462b7382e7462c7ccc2658"
+      },
+      "hls/audio/seg010.ts": {
+        "bytes": 71252,
+        "sha256": "82ef257ecfc96739c43ab92cc54149c182353940cd9264f095a39ab52c4ae6a1"
+      },
+      "hls/audio/seg011.ts": {
+        "bytes": 70876,
+        "sha256": "1325c40c57a229da675ec2462cae467f8bcd2a20a4a48c05fd6323b10db47e84"
+      },
+      "hls/audio/seg012.ts": {
+        "bytes": 71252,
+        "sha256": "bf8ade2f2b78468a80d064547ad05c0466acd80d05634b3763063bd671c2919b"
+      },
+      "hls/audio/seg013.ts": {
+        "bytes": 70876,
+        "sha256": "0059b8e32cc440f2f6b6ff077e66a014351df1b5e33c462b3b9d45dfe672eac0"
+      },
+      "hls/audio/seg014.ts": {
+        "bytes": 71252,
+        "sha256": "00f18a58d3667e50a0da3fbad08fe115a0d5b2c180069b84f792b055d48ba9c0"
+      },
+      "hls/audio/seg015.ts": {
+        "bytes": 940,
+        "sha256": "ffd6309fdf9db94629e808777aded9d411e0ef8090bdf92db6849c7e3cb468cb"
+      },
+      "hls/master.m3u8": {
+        "bytes": 283,
+        "sha256": "faf05cd69d67f7d82f02c70c31119ab8603f0287dd5d40096ccd0be773831538"
+      },
+      "hls/video/index.m3u8": {
+        "bytes": 533,
+        "sha256": "c631031e2a95030376c8f68f6769a72b165c396f4574fbca5dba53016b5a9544"
+      },
+      "hls/video/seg000.ts": {
+        "bytes": 4550164,
+        "sha256": "18713a646855f828661ece00bac55b7e9ec3ca8c5ec6ca43d0c186121581836c"
+      },
+      "hls/video/seg001.ts": {
+        "bytes": 4240528,
+        "sha256": "febb6a2a5a201141905a94fd99b55263123fd96d542cae2acf5f07fa06eb6152"
+      },
+      "hls/video/seg002.ts": {
+        "bytes": 4170028,
+        "sha256": "469c7ed2e2035b057968538ca60d8d9e3e82e39d1b96243f56322e1021b095b2"
+      },
+      "hls/video/seg003.ts": {
+        "bytes": 4190708,
+        "sha256": "c1a4e6d82016a34f9fcadeabd6741d718d3665490cdb41d44b3ff191cf03cf33"
+      },
+      "hls/video/seg004.ts": {
+        "bytes": 4134120,
+        "sha256": "5a61aa29a80a629439f791c9197f544fc3a0dcd05193b31abca1edf4c2969c05"
+      },
+      "hls/video/seg005.ts": {
+        "bytes": 4073396,
+        "sha256": "9f5b8775fc3072916b363f677a8191651a01aa18bfefdb054b604cf0b36cd68a"
+      },
+      "hls/video/seg006.ts": {
+        "bytes": 4151040,
+        "sha256": "460db54eec2636b626f8df588b36d34e2b40e714232eef3c25c7e421d397993a"
+      },
+      "hls/video/seg007.ts": {
+        "bytes": 4074712,
+        "sha256": "cfe8d4e541a2af0707731356bcdc98b151c047c52e7e5d5fd077e8694d9fdc0f"
+      },
+      "hls/video/seg008.ts": {
+        "bytes": 4101596,
+        "sha256": "1c11bdb439abab89aa80ce6816c85346303f5e8dd51430305b702715cb89873d"
+      },
+      "hls/video/seg009.ts": {
+        "bytes": 4111372,
+        "sha256": "6d06944e31174e137c576581df7f6246c1c68c77aaac031296e11705df310362"
+      },
+      "hls/video/seg010.ts": {
+        "bytes": 4092948,
+        "sha256": "a2313628a0279e486d0e08b1e2a24d0ca58587f7315ee4976efd0d410ed0c55f"
+      },
+      "hls/video/seg011.ts": {
+        "bytes": 4110056,
+        "sha256": "8844ffc6299b1112a07db7f47cd86d1486a49b5a32207f06164d94f7ed1bf035"
+      },
+      "hls/video/seg012.ts": {
+        "bytes": 4117388,
+        "sha256": "502cb90f82fc65a6490a8163a880a0d4fa3535b0bc403660202e7091befdb765"
+      },
+      "hls/video/seg013.ts": {
+        "bytes": 4077720,
+        "sha256": "c985127004b1b01017332ce00f62631422194a8f8024c094e32cf12952c603d2"
+      },
+      "hls/video/seg014.ts": {
+        "bytes": 4103852,
+        "sha256": "36a998b7269217f74b39c64a0d1b1e93eb6f22fe1bcdfbb1b8316cf9b9800480"
+      },
+      "song.m4a": {
+        "bytes": 4863761,
+        "sha256": "30f5ea72cd3f5b95e4e8c9800ccc3607c0b545c885ccdc4cc96de83c97902138"
+      }
+    }
+  },
+  "jobs": {
+    "big-500mbit": {
+      "label": "1 GiB MP4 file, 500 Mbit/s per connection",
+      "kind": "mp4",
+      "url": "http://127.0.0.1:58971/500mbit/big.mp4",
+      "pawket_format": "original",
+      "transport": "file",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            17.1994,
+            17.2319,
+            17.2182,
+            17.1959,
+            17.1934
+          ],
+          "median_wall_s": 17.1994,
+          "median_cpu_s": 1.71,
+          "median_peak_rss_bytes": 9043968,
+          "median_output_bytes": 1073741824,
+          "median_connections": 2,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 17.1934,
+          "max_wall_s": 17.2319,
+          "mib_per_s": 59.536960591648544
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            17.7358,
+            17.6718,
+            17.8701,
+            17.8175,
+            17.8719
+          ],
+          "median_wall_s": 17.8175,
+          "median_cpu_s": 1.74,
+          "median_peak_rss_bytes": 94076928,
+          "median_output_bytes": 1073741824,
+          "median_connections": 2,
+          "median_served_bytes": 1074366824,
+          "min_wall_s": 17.6718,
+          "max_wall_s": 17.8719,
+          "mib_per_s": 57.471586922968996
+        },
+        "curl": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            17.1879,
+            17.193,
+            17.1864,
+            17.1894,
+            17.1868
+          ],
+          "median_wall_s": 17.1879,
+          "median_cpu_s": 3.5,
+          "median_peak_rss_bytes": 5128192,
+          "median_output_bytes": 1073741824,
+          "median_connections": 1,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 17.1864,
+          "max_wall_s": 17.193,
+          "mib_per_s": 59.57679530367294
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.7571,
+            17.2247,
+            2.6386,
+            2.9525,
+            17.2395
+          ],
+          "median_wall_s": 2.9525,
+          "median_cpu_s": 1.26,
+          "median_peak_rss_bytes": 26394624,
+          "median_output_bytes": 1073741824,
+          "median_connections": 10,
+          "median_served_bytes": 1074366824,
+          "min_wall_s": 2.6386,
+          "max_wall_s": 17.2395,
+          "mib_per_s": 346.8247248094835
+        }
+      }
+    },
+    "big-uncapped": {
+      "label": "1 GiB MP4 file, uncapped",
+      "kind": "mp4",
+      "url": "http://127.0.0.1:58971/big.mp4",
+      "pawket_format": "original",
+      "transport": "file",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.2955,
+            0.9889,
+            1.0565,
+            1.0707,
+            1.5428
+          ],
+          "median_wall_s": 1.0707,
+          "median_cpu_s": 0.75,
+          "median_peak_rss_bytes": 8519680,
+          "median_output_bytes": 1073741824,
+          "median_connections": 2,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 0.9889,
+          "max_wall_s": 1.5428,
+          "mib_per_s": 956.383674231811
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.7254,
+            1.9905,
+            1.8116,
+            3.4031,
+            3.045
+          ],
+          "median_wall_s": 1.9905,
+          "median_cpu_s": 1.22,
+          "median_peak_rss_bytes": 94306304,
+          "median_output_bytes": 1073741824,
+          "median_connections": 2,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 1.7254,
+          "max_wall_s": 3.4031,
+          "mib_per_s": 514.443607133886
+        },
+        "curl": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.628,
+            2.6621,
+            3.4084,
+            2.566,
+            2.5674
+          ],
+          "median_wall_s": 2.628,
+          "median_cpu_s": 2.28,
+          "median_peak_rss_bytes": 5160960,
+          "median_output_bytes": 1073741824,
+          "median_connections": 1,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 2.566,
+          "max_wall_s": 3.4084,
+          "mib_per_s": 389.6499238964992
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.3498,
+            1.3503,
+            1.2597,
+            1.2198,
+            2.0655
+          ],
+          "median_wall_s": 1.3498,
+          "median_cpu_s": 0.79,
+          "median_peak_rss_bytes": 8880128,
+          "median_output_bytes": 1073741824,
+          "median_connections": 2,
+          "median_served_bytes": 1073741824,
+          "min_wall_s": 1.2198,
+          "max_wall_s": 2.0655,
+          "mib_per_s": 758.6309082827084
+        }
+      }
+    }
+  },
+  "resume": {
+    "label": "Stopped at half of the 1 GiB MP4 file, 500 Mbit/s per connection, then run again",
+    "url": "http://127.0.0.1:58971/500mbit/big.mp4",
+    "bytes": 1073741824,
+    "signal": "SIGINT to the process group (Ctrl+C)",
+    "runs": 3,
+    "tools": {
+      "pawket": {
+        "runs": 3,
+        "succeeded": 3,
+        "failures": [],
+        "samples": [
+          2.8511,
+          1.5487,
+          1.5278
+        ],
+        "median_wall_s": 1.5487,
+        "median_cpu_s": 0.73,
+        "median_peak_rss_bytes": 26607616,
+        "median_output_bytes": 1073741824,
+        "median_connections": 10,
+        "median_served_bytes": 605229776,
+        "min_wall_s": 1.5278,
+        "max_wall_s": 2.8511,
+        "mib_per_s": 661.1997158907471,
+        "median_fetched_bytes": 1142104776,
+        "median_stopped_at_bytes": 536875000
+      },
+      "pawket-before": {
+        "runs": 3,
+        "succeeded": 0,
+        "failures": [
+          "saved 2 files"
+        ],
+        "samples": [],
+        "logs": [
+          "ab2/logs/big-500mbit-pawket-before-resume1.log",
+          "ab2/logs/big-500mbit-pawket-before-resume2.log",
+          "ab2/logs/big-500mbit-pawket-before-resume3.log"
+        ]
+      },
+      "yt-dlp": {
+        "runs": 3,
+        "succeeded": 3,
+        "failures": [],
+        "samples": [
+          9.141,
+          9.1722,
+          9.152
+        ],
+        "median_wall_s": 9.152,
+        "median_cpu_s": 1.1,
+        "median_peak_rss_bytes": 94289920,
+        "median_output_bytes": 1073741824,
+        "median_connections": 2,
+        "median_served_bytes": 541691240,
+        "min_wall_s": 9.141,
+        "max_wall_s": 9.1722,
+        "mib_per_s": 111.8881118881119,
+        "median_fetched_bytes": 1079191240,
+        "median_stopped_at_bytes": 536875000
+      },
+      "curl": {
+        "runs": 3,
+        "succeeded": 3,
+        "failures": [],
+        "samples": [
+          8.5983,
+          8.6056,
+          8.5946
+        ],
+        "median_wall_s": 8.5983,
+        "median_cpu_s": 1.5,
+        "median_peak_rss_bytes": 5128192,
+        "median_output_bytes": 1073741824,
+        "median_connections": 1,
+        "median_served_bytes": 537495912,
+        "min_wall_s": 8.5946,
+        "max_wall_s": 8.6056,
+        "mib_per_s": 119.0933091425049,
+        "median_fetched_bytes": 1074370912,
+        "median_stopped_at_bytes": 536875000
+      }
+    }
+  }
+}
