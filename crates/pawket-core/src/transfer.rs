@@ -1412,13 +1412,15 @@ mod tests {
         let store = Store::open(folder.path(), &url, &offer, &SMALL)
             .await
             .unwrap();
+        // Read the sidecar through the store's own handle: on Windows its
+        // lock keeps every other handle out.
         let recorded = || {
-            let sidecar = std::fs::read_dir(folder.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .unwrap();
-            let record: Record = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+            let mut guard = lock(store.record.as_ref().unwrap());
+            let file = &mut guard.0;
+            let mut text = Vec::new();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_to_end(&mut text).unwrap();
+            let record: Record = serde_json::from_slice(&text).unwrap();
             record.done.into_iter().collect::<Vec<u64>>()
         };
         let settled = || async {
