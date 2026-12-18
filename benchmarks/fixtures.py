@@ -13,7 +13,28 @@ A path under `/<n>mbit/` is the same file sent at most n megabits a second
 on each connection, like a CDN that limits each connection: `/50mbit/big.mp4`
 is `big.mp4` at 6.25 MB/s a connection. The server counts the connections it
 accepts and the body bytes it sends, so a benchmark can report how many
-connections a tool opened and stop a download part-way.
+connections a tool opened and stop a download part-way. Once armed, it also
+notes when it sent a run's first media byte (not a playlist or manifest).
+
+Streaming media comes in several layouts, each the 1080p clip unless noted:
+HLS with MPEG-TS segments (`hls/`), fMP4 segments (`hls-fmp4/`), AES-128
+encrypted segments (`hls-aes/`) and byte ranges of one file per rendition
+(`hls-byterange/`); DASH with a SegmentTimeline (`dash/`), the on-demand
+profile's one file per rendition indexed by a `sidx` (`dash-ondemand/`),
+two periods on one timeline (`dash-2period/`, as a packager splits a
+stream) and two periods whose timestamps each start at zero
+(`dash-2period-reset/`, as separately made parts such as inserted ads);
+and the large file as CMAF segments with both an HLS playlist and a DASH
+manifest (`cmaf/`). Two path prefixes change how media is served, each per session
+(any name, fresh for every run):
+
+- `/live/<session>/master.m3u8` is a live HLS stream of the first 30 s of
+  the clip (`hls-live/`, video and sound in 2 s segments). Its media
+  playlist starts with three segments and gains one every two seconds,
+  keeps the last five, and ends when the clip does.
+- `/faults/<session>/<path>` is `<path>` with faults on a segment's first
+  request, by its number n: n % 6 == 0 gets a 503, n % 6 == 1 is cut off
+  half-way, and n == 2 stalls for a minute before the connection closes.
 
 Python 3.10+, standard library only.
 """
@@ -33,16 +54,26 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 from urllib.parse import unquote, urlsplit
 
 TYPES = {
     ".mp4": "video/mp4",
     ".m4a": "audio/mp4",
+    ".m4s": "video/iso.segment",
     ".m3u8": "application/vnd.apple.mpegurl",
+    ".mpd": "application/dash+xml",
     ".ts": "video/mp2t",
+    ".bin": "application/octet-stream",
 }
+# What counts as media for the first-byte timer: not playlists or keys.
+MEDIA = {".mp4", ".m4a", ".m4s", ".ts"}
+# Segments the fault rules apply to.
+SEGMENTS = {".ts", ".m4s"}
 RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
 PACED = re.compile(r"/(\d+)mbit(/.*)$")
+SESSION = re.compile(r"/(live|faults)/([A-Za-z0-9_-]{1,64})(/.*)$")
+SEGMENT_NUMBER = re.compile(r"(\d+)$")
 MIB = 1024 * 1024
 # How much one uncapped sendfile call hands the kernel, so the byte count
 # stays current during a large file.
@@ -50,6 +81,19 @@ UNCAPPED_STEP = 8 * MIB
 # Ask FFmpeg for reproducible output: no encoder version strings or dates.
 BITEXACT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
             "-flags:a", "+bitexact"]
+# Bump when ensure() learns to make more media: folders made before get the
+# new parts and keep the rest.
+LAYOUT = 2
+# A fixed key and IV, so the encrypted segments are the same every time.
+AES_KEY = bytes(range(16))
+AES_IV = "000102030405060708090a0b0c0d0e0f"
+# Separate video and audio renditions, as sites serve 1080p.
+VARIANTS = ["-var_stream_map", "v:0,agroup:aud,name:video a:0,agroup:aud,name:audio,default:yes"]
+LIVE_SEGMENT_S = 2
+LIVE_SECONDS = 30
+LIVE_START = 3  # Segments listed when a live session starts.
+LIVE_WINDOW = 5  # Segments a live playlist keeps.
+FAULT_STALL_S = 60
 
 
 @dataclass(frozen=True)
@@ -97,15 +141,199 @@ def audio_command(ffmpeg: str, seconds: int, output: Path) -> list[str]:
             *BITEXACT, str(output)]
 
 
-def hls_command(ffmpeg: str, clip: Path, folder: Path) -> list[str]:
+def hls_command(ffmpeg: str, clip: Path, folder: Path, segment: str = "seg%03d.ts",
+                extra: tuple[str, ...] = ()) -> list[str]:
     """The clip as HLS with video and audio in separate renditions, the
     layout that needs a downloader to fetch both and join them into MP4."""
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(clip),
             "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "hls", "-hls_time", "4",
-            "-hls_playlist_type", "vod", "-hls_segment_filename", str(folder / "%v" / "seg%03d.ts"),
-            "-master_pl_name", "master.m3u8",
-            "-var_stream_map", "v:0,agroup:aud,name:video a:0,agroup:aud,name:audio,default:yes",
-            str(folder / "%v" / "index.m3u8")]
+            "-hls_playlist_type", "vod", *extra, "-hls_segment_filename", str(folder / "%v" / segment),
+            "-master_pl_name", "master.m3u8", *VARIANTS, str(folder / "%v" / "index.m3u8")]
+
+
+def dash_command(ffmpeg: str, source: Path, manifest: Path, seconds: int = 4,
+                 extra: tuple[str, ...] = ()) -> list[str]:
+    """`source` as DASH, video and audio in their own adaptation sets."""
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(source),
+            "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "dash", "-seg_duration", str(seconds),
+            "-adaptation_sets", "id=0,streams=v id=1,streams=a", *extra, *BITEXACT[:4], str(manifest)]
+
+
+def cut_command(ffmpeg: str, clip: Path, output: Path, start: float, seconds: float | None) -> list[str]:
+    """Part of the clip, streams copied; cuts fall on its 2 s keyframes."""
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", str(start), "-i", str(clip),
+            *(["-t", str(seconds)] if seconds else []), "-map", "0:v", "-map", "0:a", "-c", "copy",
+            *BITEXACT[:4], str(output)]
+
+
+def packet_hashes(ffmpeg: str, *sources: Path) -> list[str]:
+    """SHA-256 of every video and audio packet, stream by stream, of the
+    sources played one after another. In-band H.264 parameter sets, SEI and
+    access unit delimiters are left out: muxers add or drop those, while the
+    coded pictures and sound must arrive unchanged whatever the container."""
+    if len(sources) == 1:
+        inputs = ["-i", str(sources[0])]
+    else:
+        listing = sources[0].parent / "packets.txt"
+        listing.write_text("".join(f"file '{source.resolve()}'\n" for source in sources))
+        inputs = ["-f", "concat", "-safe", "0", "-i", str(listing)]
+    done = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *inputs, "-map", "0:v",
+                           "-map", "0:a", "-c", "copy", "-bsf:v", "filter_units=remove_types=6|7|8|9",
+                           "-f", "streamhash", "-hash", "sha256", "-"], capture_output=True, text=True)
+    if len(sources) > 1:
+        (sources[0].parent / "packets.txt").unlink(missing_ok=True)
+    lines = done.stdout.split()
+    if done.returncode or not lines:
+        raise RuntimeError(f"no packet hashes for {sources[0].name}: {done.stderr[-300:]}")
+    return lines
+
+
+def mpd_seconds(text: str) -> float:
+    """An MPD's mediaPresentationDuration, as FFmpeg writes it (PT1M0.0S)."""
+    match = re.search(r'mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?([\d.]+)S"', text)
+    if not match:
+        raise ValueError("no mediaPresentationDuration")
+    hours, minutes, seconds = match.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + float(seconds)
+
+
+MPD_NS = "urn:mpeg:dash:schema:mpd:2011"
+
+
+def mpd_tree():
+    import xml.etree.ElementTree as ET
+    for prefix, uri in (("", MPD_NS), ("xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+                        ("xlink", "http://www.w3.org/1999/xlink")):
+        ET.register_namespace(prefix, uri)
+    return ET
+
+
+def split_period(manifest: Path) -> None:
+    """Rewrite a one-period MPD of SegmentTimelines as two periods on the
+    same timeline, split where the video's middle segment starts: the second
+    period's templates carry on numbering and give the media time of the
+    period's start as presentationTimeOffset. The segment files stay as they
+    are."""
+    import copy
+    ET = mpd_tree()
+    q = f"{{{MPD_NS}}}"
+    root = ET.fromstring(manifest.read_text())
+    first = root.find(f"{q}Period")
+    total = mpd_seconds(manifest.read_text())
+
+    def timeline(template) -> list[tuple[int, int]]:
+        entries, time_now = [], 0
+        for entry in template.find(f"{q}SegmentTimeline"):
+            time_now = int(entry.get("t", time_now))
+            for _ in range(int(entry.get("r", 0)) + 1):
+                entries.append((time_now, int(entry.get("d"))))
+                time_now += int(entry.get("d"))
+        return entries
+
+    templates = list(first.iter(f"{q}SegmentTemplate"))
+    video = timeline(templates[0])
+    split = video[len(video) // 2][0] / int(templates[0].get("timescale"))
+    second = copy.deepcopy(first)
+    for one, two in zip(templates, second.iter(f"{q}SegmentTemplate")):
+        scale, entries = int(one.get("timescale")), timeline(one)
+        # A segment belongs where most of it plays: audio segments don't end
+        # exactly where video ones do.
+        early = [entry for entry in entries if (entry[0] + entry[1] / 2) / scale < split]
+        late = entries[len(early):]
+        for template, part in ((one, early), (two, late)):
+            line = template.find(f"{q}SegmentTimeline")
+            for entry in list(line):
+                line.remove(entry)
+            for number, (start, length) in enumerate(part):
+                ET.SubElement(line, f"{q}S", {**({"t": str(start)} if number == 0 else {}), "d": str(length)})
+        two.set("startNumber", str(int(one.get("startNumber", 1)) + len(early)))
+        # The media time at which the period starts: a segment that begins a
+        # little before it, as audio may, plays from the period's start.
+        two.set("presentationTimeOffset", str(round(split * scale)))
+    first.set("id", "p1")
+    first.set("start", "PT0.000S")
+    first.set("duration", f"PT{split:.3f}S")
+    second.set("id", "p2")
+    second.set("start", f"PT{split:.3f}S")
+    second.set("duration", f"PT{total - split:.3f}S")
+    root.insert(list(root).index(first) + 1, second)
+    manifest.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+
+
+def top_boxes(path: Path) -> list[tuple[str, int, int]]:
+    """(type, offset, size) of each top-level MP4 box."""
+    boxes, offset, end = [], 0, path.stat().st_size
+    with path.open("rb") as source:
+        while offset < end:
+            source.seek(offset)
+            header = source.read(16)
+            size, kind = int.from_bytes(header[:4], "big"), header[4:8].decode("latin-1")
+            if size == 1:
+                size = int.from_bytes(header[8:16], "big")
+            elif size == 0:
+                size = end - offset
+            boxes.append((kind, offset, size))
+            offset += size
+    return boxes
+
+
+def on_demand(template: Path, files: dict[str, Path], output: Path) -> None:
+    """The DASH on-demand profile: `template`'s representations, by id,
+    each pointing at one fragmented MP4 through its init range and `sidx`."""
+    ET = mpd_tree()
+    q = f"{{{MPD_NS}}}"
+    root = ET.fromstring(template.read_text())
+    root.set("profiles", "urn:mpeg:dash:profile:isoff-on-demand:2011")
+    for representation in root.iter(f"{q}Representation"):
+        media = files[representation.get("id")]
+        boxes = top_boxes(media)
+        moov = next(box for box in boxes if box[0] == "moov")
+        sidx = next(box for box in boxes if box[0] == "sidx")
+        for template_element in representation.findall(f"{q}SegmentTemplate"):
+            representation.remove(template_element)
+        ET.SubElement(representation, f"{q}BaseURL").text = media.name
+        base = ET.SubElement(representation, f"{q}SegmentBase",
+                             {"indexRange": f"{sidx[1]}-{sidx[1] + sidx[2] - 1}"})
+        ET.SubElement(base, f"{q}Initialization", {"range": f"0-{moov[1] + moov[2] - 1}"})
+    output.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+
+
+def two_periods(parts: list[Path], output: Path) -> None:
+    """One MPD whose periods are the MPDs in `parts`, in order, each part's
+    segments left in its own folder beside `output`."""
+    ET = mpd_tree()
+    ns = MPD_NS
+    root, offset = None, 0.0
+    for number, part in enumerate(parts, 1):
+        text = part.read_text()
+        tree = ET.fromstring(text)
+        period = tree.find(f"{{{ns}}}Period")
+        seconds = mpd_seconds(text)
+        period.set("id", f"p{number}")
+        period.set("start", f"PT{offset:.3f}S")
+        period.set("duration", f"PT{seconds:.3f}S")
+        for template in period.iter(f"{{{ns}}}SegmentTemplate"):
+            for key in ("initialization", "media"):
+                template.set(key, f"{part.parent.name}/{template.get(key)}")
+        if root is None:
+            root = tree
+            root.remove(period)
+        root.append(period)
+        offset += seconds
+    root.set("mediaPresentationDuration", f"PT{offset:.3f}S")
+    output.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+
+
+def playlist_segments(playlist: Path) -> list[tuple[float, str]]:
+    """(seconds, name) for each segment of a media playlist."""
+    segments, seconds = [], None
+    for line in playlist.read_text().splitlines():
+        if line.startswith("#EXTINF:"):
+            seconds = float(line[8:].split(",")[0])
+        elif line and not line.startswith("#") and seconds is not None:
+            segments.append((seconds, line))
+            seconds = None
+    return segments
 
 
 def big_command(ffmpeg: str, copies: int, folder: Path, output: Path) -> list[str]:
@@ -141,31 +369,155 @@ def sha256(path: Path) -> str:
 
 def ensure(root: Path, ffmpeg: str, plan: Plan) -> dict:
     """Generate the media once into `root/<key>` and describe it. A folder
-    with a manifest is complete; anything else is regenerated."""
+    whose manifest has this LAYOUT is complete. One from an earlier layout
+    keeps the parts it has and gains the rest; each part is made in a
+    scratch folder and moved into place only when whole."""
     version = ffmpeg_version(ffmpeg)
     folder = root / plan.key(version)
     manifest = folder / "manifest.json"
+    earlier: dict = {}
     if manifest.is_file():
-        # Where the folder is now, whatever path made it.
-        return {**json.loads(manifest.read_text()), "folder": str(folder.resolve())}
-    shutil.rmtree(folder, ignore_errors=True)
-    (folder / "hls" / "video").mkdir(parents=True)
-    (folder / "hls" / "audio").mkdir(parents=True)
+        earlier = json.loads(manifest.read_text())
+        if earlier.get("layout") == LAYOUT:
+            # Where the folder is now, whatever path made it.
+            return {**earlier, "folder": str(folder.resolve())}
+        manifest.unlink()
+    elif folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True, exist_ok=True)
     clip, audio, big = folder / "clip-1080p.mp4", folder / "song.m4a", folder / "big.mp4"
-    for command in (video_command(ffmpeg, plan.video_s, clip),
-                    audio_command(ffmpeg, plan.audio_s, audio),
-                    hls_command(ffmpeg, clip, folder / "hls")):
+
+    def made(name: str, make: Callable[[Path], None]) -> None:
+        if (folder / name).exists():
+            return
+        scratch = folder / f".{name}.partial"
+        shutil.rmtree(scratch, ignore_errors=True)
+        scratch.mkdir()
+        make(scratch)
+        scratch.rename(folder / name)
+
+    def run(command: list[str]) -> None:
         subprocess.run(command, check=True)
+
+    if not clip.is_file():
+        run(video_command(ffmpeg, plan.video_s, folder / ".clip.mp4"))
+        (folder / ".clip.mp4").rename(clip)
+    if not audio.is_file():
+        run(audio_command(ffmpeg, plan.audio_s, folder / ".song.m4a"))
+        (folder / ".song.m4a").rename(audio)
     # Leave room for the larger index the joined file carries.
     copies = max(1, int(plan.big_bytes * 0.98) // clip.stat().st_size)
-    subprocess.run(big_command(ffmpeg, copies, folder, big), check=True)
-    (folder / "big.txt").unlink()
-    pad(big, plan.big_bytes)
-    files = {path.relative_to(folder).as_posix(): {"bytes": path.stat().st_size, "sha256": sha256(path)}
-             for path in sorted(folder.rglob("*")) if path.is_file()}
-    described = {"folder": str(folder.resolve()), "ffmpeg": version, "video_seconds": plan.video_s,
-                 "audio_seconds": plan.audio_s, "big_seconds": plan.video_s * copies, "big_copies": copies,
-                 "files": files}
+    if not (big.is_file() and big.stat().st_size == plan.big_bytes):
+        run(big_command(ffmpeg, copies, folder, folder / ".big.mp4"))
+        (folder / "big.txt").unlink()
+        pad(folder / ".big.mp4", plan.big_bytes)
+        (folder / ".big.mp4").rename(big)
+
+    def renditions(scratch: Path) -> None:
+        (scratch / "video").mkdir()
+        (scratch / "audio").mkdir()
+
+    def plain_hls(scratch: Path) -> None:
+        renditions(scratch)
+        run(hls_command(ffmpeg, clip, scratch))
+
+    def fmp4_hls(scratch: Path) -> None:
+        renditions(scratch)
+        run(hls_command(ffmpeg, clip, scratch, "seg%03d.m4s",
+                        ("-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4")))
+
+    def aes_hls(scratch: Path) -> None:
+        renditions(scratch)
+        (scratch / "key.bin").write_bytes(AES_KEY)
+        info = scratch.parent / ".keyinfo"
+        info.write_text(f"../key.bin\n{scratch / 'key.bin'}\n{AES_IV}\n")
+        run(hls_command(ffmpeg, clip, scratch, extra=("-hls_key_info_file", str(info))))
+        info.unlink()
+
+    def ranged_hls(scratch: Path) -> None:
+        renditions(scratch)
+        run(hls_command(ffmpeg, clip, scratch, "media.ts", ("-hls_flags", "single_file")))
+
+    def live_source(scratch: Path) -> None:
+        seconds = min(LIVE_SECONDS, plan.video_s)
+        run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(clip), "-t", str(seconds),
+             "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "hls", "-hls_time", str(LIVE_SEGMENT_S),
+             "-hls_playlist_type", "vod", "-hls_segment_filename", str(scratch / "seg%03d.ts"),
+             str(scratch / "index.m3u8")])
+        # Sites list a live stream's renditions, sizes and codecs in a
+        # master playlist, as for the clip's other HLS.
+        stream = next(line for line in (folder / "hls" / "master.m3u8").read_text().splitlines()
+                      if line.startswith("#EXT-X-STREAM-INF"))
+        attributes = {key: value for key, value in re.findall(r'([A-Z-]+)=("[^"]*"|[^,]*)', stream[18:])}
+        (scratch / "master.m3u8").write_text(
+            "#EXTM3U\n#EXT-X-VERSION:3\n"
+            f"#EXT-X-STREAM-INF:BANDWIDTH={attributes['BANDWIDTH']},RESOLUTION={attributes['RESOLUTION']},"
+            f"CODECS={attributes['CODECS']}\nindex.m3u8\n")
+
+    def timeline_dash(scratch: Path) -> None:
+        run(dash_command(ffmpeg, clip, scratch / "manifest.mpd"))
+
+    def on_demand_dash(scratch: Path) -> None:
+        files = {}
+        for number, (stream, name) in enumerate((("v", "video.mp4"), ("a", "audio.mp4"))):
+            run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(clip), "-map", f"0:{stream}",
+                 "-c", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof+global_sidx",
+                 "-min_frag_duration", "4000000", *BITEXACT[:4], str(scratch / name)])
+            files[str(number)] = scratch / name
+        on_demand(folder / "dash" / "manifest.mpd", files, scratch / "manifest.mpd")
+
+    def periods_dash(scratch: Path) -> None:
+        run(dash_command(ffmpeg, clip, scratch / "manifest.mpd", 2))
+        split_period(scratch / "manifest.mpd")
+
+    def reset_periods_dash(scratch: Path) -> None:
+        # Cut at the middle keyframe with nothing in both parts, each part's
+        # timestamps starting at zero.
+        run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(clip), "-map", "0:v",
+             "-map", "0:a", "-c", "copy", "-f", "segment", "-segment_times", str(plan.video_s // 2),
+             # Without some slack the keyframe at exactly that time is missed.
+             "-segment_time_delta", "0.05", "-reset_timestamps", "1", "-segment_format", "mp4", *BITEXACT[:4], str(scratch / "cut%d.mp4")])
+        cuts = [scratch / "cut0.mp4", scratch / "cut1.mp4"]
+        parts = []
+        for number, cut in enumerate(cuts, 1):
+            (scratch / f"p{number}").mkdir()
+            run(dash_command(ffmpeg, cut, scratch / f"p{number}" / "manifest.mpd"))
+            parts.append(scratch / f"p{number}" / "manifest.mpd")
+        two_periods(parts, scratch / "manifest.mpd")
+        (scratch / "packets.json").write_text(json.dumps(packet_hashes(ffmpeg, *cuts)))
+        for cut, part in zip(cuts, parts):
+            cut.unlink()
+            part.unlink()
+
+    def cmaf(scratch: Path) -> None:
+        run(dash_command(ffmpeg, big, scratch / "manifest.mpd", 2, ("-hls_playlist", "1")))
+
+    for name, make in (("hls", plain_hls), ("hls-fmp4", fmp4_hls), ("hls-aes", aes_hls),
+                       ("hls-byterange", ranged_hls), ("hls-live", live_source), ("dash", timeline_dash),
+                       ("dash-ondemand", on_demand_dash), ("dash-2period", periods_dash),
+                       ("dash-2period-reset", reset_periods_dash), ("cmaf", cmaf)):
+        made(name, make)
+
+    old = earlier.get("files", {})
+    files = {}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if not path.is_file() or name.startswith("."):
+            continue
+        size = path.stat().st_size
+        known = old.get(name)
+        files[name] = known if known and known["bytes"] == size else {"bytes": size, "sha256": sha256(path)}
+    packets = earlier.get("packets") or {}
+    packets.setdefault("clip", packet_hashes(ffmpeg, clip))
+    packets.setdefault("big", packet_hashes(ffmpeg, big))
+    packets["dash-2period-reset"] = json.loads((folder / "dash-2period-reset" / "packets.json").read_text())
+    live = playlist_segments(folder / "hls-live" / "index.m3u8")
+    described = {"folder": str(folder.resolve()), "layout": LAYOUT, "ffmpeg": version,
+                 "video_seconds": plan.video_s, "audio_seconds": plan.audio_s,
+                 "big_seconds": plan.video_s * copies, "big_copies": copies,
+                 "live": {"segments": len(live), "seconds": round(sum(s for s, _ in live), 3),
+                          "segment_s": LIVE_SEGMENT_S, "start": LIVE_START, "window": LIVE_WINDOW},
+                 "packets": packets, "files": files}
     manifest.write_text(json.dumps(described, indent=2) + "\n")
     return described
 
@@ -187,9 +539,18 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(body=True)
 
     def respond(self, body: bool) -> None:
-        path, rate = self.resolve()
+        path, rate, session = self.resolve()
+        if session and session[0] == "live" and path is not None and path.name == "index.m3u8":
+            self.send_text(self.server.live_playlist(session[1], path), body)
+            return
         if path is None:
             self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        fault = self.server.fault(session, path) if session and session[0] == "faults" else None
+        if fault == "503":
+            self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         stat = path.stat()
         size = stat.st_size
@@ -219,11 +580,37 @@ class Handler(BaseHTTPRequestHandler):
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
-        if body and size:
-            with path.open("rb") as source:
-                self.send_range(source, start, end - start + 1, rate)
+        if not (body and size):
+            return
+        if fault == "stall":
+            # Headers, then nothing until the client gives up or a minute
+            # passes; the connection then closes with no body.
+            self.close_connection = True
+            self.connection.settimeout(self.server.stall_s)
+            try:
+                self.connection.recv(1)
+            except OSError:
+                pass
+            return
+        count = end - start + 1
+        if fault == "short":
+            count //= 2
+            self.close_connection = True
+        with path.open("rb") as source:
+            self.send_range(source, start, count, rate, path.suffix in MEDIA)
 
-    def send_range(self, source, offset: int, count: int, rate: int | None) -> None:
+    def send_text(self, text: str, body: bool) -> None:
+        data = text.encode()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", TYPES[".m3u8"])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if body:
+            self.wfile.write(data)
+            self.server.count(sent=len(data))
+
+    def send_range(self, source, offset: int, count: int, rate: int | None, media: bool = False) -> None:
         """`count` bytes from `offset`, at most `rate` bytes a second when
         given, counted as they go."""
         # A paced connection sends 10 ms worth at a time, then waits until
@@ -232,6 +619,8 @@ class Handler(BaseHTTPRequestHandler):
         began, sent = time.monotonic(), 0
         while sent < count:
             length = min(step, count - sent)
+            if media and sent == 0:
+                self.server.media_sent()
             self.connection.sendfile(source, offset + sent, length)
             sent += length
             self.server.count(sent=length)
@@ -240,17 +629,27 @@ class Handler(BaseHTTPRequestHandler):
                 if ahead > 0:
                     time.sleep(ahead)
 
-    def resolve(self) -> tuple[Path | None, int | None]:
-        """The file a request names, and its rate in bytes a second."""
-        target, rate = unquote(urlsplit(self.path).path), None
+    def resolve(self) -> tuple[Path | None, int | None, tuple[str, str] | None]:
+        """The file a request names, its rate in bytes a second, and its
+        session: ("live" or "faults", name). A live session's segments that
+        aren't listed yet don't exist."""
+        target, rate, session = unquote(urlsplit(self.path).path), None, None
         paced = PACED.match(target)
         if paced:
             rate, target = int(paced.group(1)) * 1_000_000 // 8, paced.group(2)
+        found = SESSION.match(target)
+        if found:
+            session, target = (found.group(1), found.group(2)), found.group(3)
+            if session[0] == "live":
+                target = f"/hls-live{target}"
         root = self.server.root
         path = (root / target.lstrip("/")).resolve()
         if root not in path.parents or not path.is_file():
-            return None, None
-        return path, rate
+            return None, None, None
+        if session and session[0] == "live" and path.suffix == ".ts" \
+                and not self.server.live_listed(session[1], path):
+            return None, None, None
+        return path, rate, session
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -282,6 +681,11 @@ class FixtureServer(ThreadingHTTPServer):
         self.root = root.resolve()
         self.lock = threading.Lock()
         self.connections = self.sent = 0
+        self.armed_at: float | None = None
+        self.first_media: float | None = None
+        self.live_started: dict[str, float] = {}
+        self.requests: dict[tuple[str, str], int] = {}
+        self.stall_s = FAULT_STALL_S
         super().__init__(("127.0.0.1", 0), Handler)
 
     def process_request(self, request, client_address):
@@ -297,6 +701,73 @@ class FixtureServer(ThreadingHTTPServer):
         """Connections accepted and body bytes sent so far."""
         with self.lock:
             return self.connections, self.sent
+
+    def arm(self) -> None:
+        """Start the first-media-byte timer for a run."""
+        with self.lock:
+            self.armed_at, self.first_media = time.perf_counter(), None
+
+    def media_sent(self) -> None:
+        with self.lock:
+            if self.armed_at is not None and self.first_media is None:
+                self.first_media = time.perf_counter()
+
+    def first_media_after(self) -> float | None:
+        """Seconds from arm() to the first media byte sent, if one was."""
+        with self.lock:
+            if self.armed_at is None or self.first_media is None:
+                return None
+            return self.first_media - self.armed_at
+
+    def fault(self, session: tuple[str, str], path: Path) -> str | None:
+        """The fault for this request, by the segment's number: only its
+        first request in a session gets one."""
+        if path.suffix not in SEGMENTS:
+            return None
+        number = SEGMENT_NUMBER.search(path.stem)
+        if not number:
+            return None
+        key = (session[1], str(path))
+        with self.lock:
+            self.requests[key] = seen = self.requests.get(key, 0) + 1
+        if seen > 1:
+            return None
+        n = int(number.group(1))
+        if n == 2:
+            return "stall"
+        return {0: "503", 1: "short"}.get(n % 6)
+
+    def live_segments(self) -> list[tuple[float, str]]:
+        return playlist_segments(self.root / "hls-live" / "index.m3u8")
+
+    def live_visible(self, session: str) -> int:
+        """How many segments a live session lists by now; its first
+        playlist request starts its clock."""
+        total = len(self.live_segments())
+        with self.lock:
+            started = self.live_started.setdefault(session, time.monotonic())
+        grown = int((time.monotonic() - started) // LIVE_SEGMENT_S)
+        return min(total, min(LIVE_START, total) + grown)
+
+    def live_listed(self, session: str, path: Path) -> bool:
+        with self.lock:
+            started = session in self.live_started
+        if not started:
+            return False
+        names = [name for _, name in self.live_segments()]
+        return path.name in names[:self.live_visible(session)]
+
+    def live_playlist(self, session: str, _path: Path) -> str:
+        segments = self.live_segments()
+        visible = self.live_visible(session)
+        first = max(0, visible - LIVE_WINDOW)
+        lines = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{LIVE_SEGMENT_S}",
+                 f"#EXT-X-MEDIA-SEQUENCE:{first}"]
+        for seconds, name in segments[first:visible]:
+            lines += [f"#EXTINF:{seconds:.6f},", name]
+        if visible == len(segments):
+            lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
 
     @property
     def origin(self) -> str:
