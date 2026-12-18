@@ -1,0 +1,751 @@
+{
+  "mode": "live",
+  "measured_at": "2026-12-18T02:04:03+00:00",
+  "host": {
+    "os": "Darwin",
+    "release": "25.5.0",
+    "machine": "arm64",
+    "cpu": "Apple M3",
+    "cores": 8,
+    "python": "3.14.5",
+    "os_version": "26.5",
+    "model": "Mac15,13",
+    "memory_bytes": 17179869184
+  },
+  "tools": {
+    "pawket": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket",
+      "bytes": 10259184,
+      "kind": "single executable"
+    },
+    "yt-dlp": {
+      "version": "2026.12.12",
+      "path": "ytdlp/yt-dlp_macos",
+      "bytes": 136113369,
+      "kind": "standalone build, Python included"
+    },
+    "ffmpeg": {
+      "version": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "path": "/opt/homebrew/Cellar/ffmpeg/9.0.2_1/bin/ffmpeg"
+    },
+    "pawket-before": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket-0.3.8",
+      "bytes": 9542096,
+      "kind": "single executable"
+    },
+    "aria2c": {
+      "version": "aria2 version 1.37.0",
+      "path": "/opt/homebrew/Cellar/aria2/1.37.0_1/bin/aria2c"
+    },
+    "curl": {
+      "version": "curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.68.1",
+      "path": "/usr/bin/curl"
+    },
+    "lux": {
+      "version": "lux: version 0.24.1, A fast and simple video downloader.",
+      "path": "bin/lux"
+    },
+    "vsd": {
+      "version": "vsd 0.5.0",
+      "path": "bin/vsd"
+    },
+    "N_m3u8DL-RE": {
+      "version": "0.6.0+df70f0b3da0c630bd413bf617e758051f6b64757",
+      "path": "bin/N_m3u8DL-RE"
+    },
+    "hyperfine": {
+      "version": "hyperfine 1.20.0",
+      "path": "bin/hyperfine"
+    }
+  },
+  "settings": {
+    "runs": 5,
+    "warmup": 1,
+    "startup_runs": 20,
+    "startup_warmup": 3,
+    "smoke": false,
+    "pawket_flags": [
+      "--no-detect",
+      "--no-yt-dlp-update",
+      "--yt-dlp-dir <scratch>"
+    ],
+    "ytdlp_flags": [
+      "--ignore-config",
+      "--no-warnings",
+      "--no-playlist",
+      "--no-progress"
+    ],
+    "other_flags": {
+      "aria2c": [
+        "--no-conf",
+        "--auto-save-interval=10",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--http-accept-gzip=true",
+        "--file-allocation=none",
+        "-x16",
+        "-j16",
+        "-s16",
+        "--min-split-size",
+        "1M",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false"
+      ],
+      "curl": [
+        "-sS",
+        "--fail"
+      ],
+      "lux": [
+        "-m"
+      ],
+      "vsd": [
+        "save",
+        "-o <file>",
+        "-d <folder>"
+      ],
+      "N_m3u8DL-RE": [
+        "--auto-select",
+        "-M",
+        "format=mp4"
+      ]
+    }
+  },
+  "startup": {
+    "timer": "hyperfine",
+    "version": {
+      "pawket": {
+        "mean": 0.0020165313,
+        "stddev": 9.945405498499243e-05,
+        "median": 0.0020032705000000003,
+        "min": 0.001879334,
+        "max": 0.00227975
+      },
+      "pawket-before": {
+        "mean": 0.0019483375500000005,
+        "stddev": 7.279940262368768e-05,
+        "median": 0.0019270420000000001,
+        "min": 0.0018615830000000002,
+        "max": 0.002103334
+      },
+      "yt-dlp": {
+        "mean": 0.199682,
+        "stddev": 0.0015578941558914172,
+        "median": 0.1995337505,
+        "min": 0.196984333,
+        "max": 0.202731667
+      }
+    },
+    "help": {
+      "pawket": {
+        "mean": 0.0019989394,
+        "stddev": 9.603633339106607e-05,
+        "median": 0.0019589580000000002,
+        "min": 0.0019168330000000002,
+        "max": 0.00224075
+      },
+      "pawket-before": {
+        "mean": 0.002023102,
+        "stddev": 0.0002108526936148353,
+        "median": 0.0019580630000000003,
+        "min": 0.001906541,
+        "max": 0.0028657080000000002
+      },
+      "yt-dlp": {
+        "mean": 0.2059347083,
+        "stddev": 0.00630451352486157,
+        "median": 0.2040752295,
+        "min": 0.20211575,
+        "max": 0.22707379200000002
+      }
+    },
+    "peak_rss_bytes": {
+      "pawket": 3227648,
+      "pawket-before": 3293184,
+      "yt-dlp": 64028672
+    }
+  },
+  "jobs": {
+    "inspect-youtube": {
+      "label": "YouTube catalogue look-up (Pawket lists choices, resolves no stream URL)",
+      "kind": "inspect",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": null,
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.6728,
+            0.8557,
+            0.6554,
+            0.6378,
+            0.7466
+          ],
+          "median_wall_s": 0.6728,
+          "median_cpu_s": 0.01,
+          "median_peak_rss_bytes": 17793024,
+          "median_output_bytes": 8973,
+          "min_wall_s": 0.6378,
+          "max_wall_s": 0.8557,
+          "mib_per_s": 0.01271896498381879
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.5321,
+            2.7029,
+            2.7313,
+            2.3591,
+            2.9986
+          ],
+          "median_wall_s": 2.7029,
+          "median_cpu_s": 1.54,
+          "median_peak_rss_bytes": 390905856,
+          "median_output_bytes": 644249,
+          "min_wall_s": 2.3591,
+          "max_wall_s": 2.9986,
+          "mib_per_s": 0.22731278429479823
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.6686,
+            0.6764,
+            0.5129,
+            0.6161,
+            0.7116
+          ],
+          "median_wall_s": 0.6686,
+          "median_cpu_s": 0.01,
+          "median_peak_rss_bytes": 18251776,
+          "median_output_bytes": 8973,
+          "min_wall_s": 0.5129,
+          "max_wall_s": 0.7116,
+          "mib_per_s": 0.012798862759666888
+        }
+      }
+    },
+    "stream-youtube": {
+      "label": "YouTube: until a playable 1080p stream is resolved (its first bytes arrive)",
+      "kind": "stream",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            3.0729,
+            3.1825,
+            2.4758,
+            2.7905,
+            3.0762
+          ],
+          "median_wall_s": 3.0729,
+          "min_wall_s": 2.4758,
+          "max_wall_s": 3.1825
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.7894,
+            2.6911,
+            3.1596,
+            2.5663,
+            2.8254
+          ],
+          "median_wall_s": 2.7894,
+          "min_wall_s": 2.5663,
+          "max_wall_s": 3.1596
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.9696,
+            2.8397,
+            2.8436,
+            2.945,
+            2.8
+          ],
+          "median_wall_s": 2.8436,
+          "min_wall_s": 2.8,
+          "max_wall_s": 2.9696
+        }
+      }
+    },
+    "inspect-file": {
+      "label": "Look up a 1080p MP4 file",
+      "kind": "inspect",
+      "url": "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
+      "pawket_format": null,
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.2492,
+            0.2251,
+            0.3228,
+            0.2502,
+            0.2416
+          ],
+          "median_wall_s": 0.2492,
+          "median_cpu_s": 0.0,
+          "median_peak_rss_bytes": 12910592,
+          "median_output_bytes": 3782,
+          "min_wall_s": 0.2251,
+          "max_wall_s": 0.3228,
+          "mib_per_s": 0.014473500259423906
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.7357,
+            0.7892,
+            1.0837,
+            0.8094,
+            0.8139
+          ],
+          "median_wall_s": 0.8094,
+          "median_cpu_s": 0.48,
+          "median_peak_rss_bytes": 84901888,
+          "median_output_bytes": 2875,
+          "min_wall_s": 0.7357,
+          "max_wall_s": 1.0837,
+          "mib_per_s": 0.0033874643682579304
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.2171,
+            0.221,
+            0.2243,
+            0.2333,
+            0.5007
+          ],
+          "median_wall_s": 0.2243,
+          "median_cpu_s": 0.0,
+          "median_peak_rss_bytes": 13320192,
+          "median_output_bytes": 3782,
+          "min_wall_s": 0.2171,
+          "max_wall_s": 0.5007,
+          "mib_per_s": 0.0160802330122534
+        }
+      }
+    },
+    "mp3-youtube": {
+      "label": "YouTube to MP3 128 kbps (2:30)",
+      "kind": "mp3",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-mp3-128",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.4618,
+            4.4804,
+            4.5439,
+            4.3199,
+            4.441
+          ],
+          "median_wall_s": 4.4618,
+          "median_cpu_s": 3.39,
+          "median_peak_rss_bytes": 389267456,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.3199,
+          "max_wall_s": 4.5439,
+          "mib_per_s": 0.5134828066408
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.3539,
+            4.2406,
+            4.7994,
+            4.4005,
+            4.5711
+          ],
+          "median_wall_s": 4.4005,
+          "median_cpu_s": 3.37,
+          "median_peak_rss_bytes": 390447104,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.2406,
+          "max_wall_s": 4.7994,
+          "mib_per_s": 0.5206357429087426
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            14.4517,
+            14.3795,
+            14.9383,
+            14.5215,
+            14.5217
+          ],
+          "median_wall_s": 14.5215,
+          "median_cpu_s": 3.42,
+          "median_peak_rss_bytes": 383270912,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 14.3795,
+          "max_wall_s": 14.9383,
+          "mib_per_s": 0.15777003661260353
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.3938,
+            10.459,
+            4.4236,
+            4.3645,
+            4.355
+          ],
+          "median_wall_s": 4.3938,
+          "median_cpu_s": 3.36,
+          "median_peak_rss_bytes": 379568128,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.355,
+          "max_wall_s": 10.459,
+          "mib_per_s": 0.5214296478378447
+        }
+      }
+    },
+    "mp3-youtube-quick": {
+      "label": "YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`)",
+      "kind": "mp3",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "mp3",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.275,
+            4.3546,
+            4.4232,
+            4.6249,
+            4.4126
+          ],
+          "median_wall_s": 4.4126,
+          "median_cpu_s": 3.37,
+          "median_peak_rss_bytes": 394346496,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.275,
+          "max_wall_s": 4.6249,
+          "mib_per_s": 0.519208082914817
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            14.6273,
+            14.3328,
+            14.3357,
+            14.3578,
+            14.3779
+          ],
+          "median_wall_s": 14.3578,
+          "median_cpu_s": 3.44,
+          "median_peak_rss_bytes": 385892352,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 14.3328,
+          "max_wall_s": 14.6273,
+          "mib_per_s": 0.1595688466666148
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.9126,
+            3.1292,
+            3.0312,
+            3.124,
+            2.9829
+          ],
+          "median_wall_s": 3.0312,
+          "median_cpu_s": 1.47,
+          "median_peak_rss_bytes": 44105728,
+          "median_output_bytes": 2402304,
+          "min_wall_s": 2.9126,
+          "max_wall_s": 3.1292,
+          "mib_per_s": 0.7558114360649247
+        }
+      }
+    },
+    "mp4-youtube": {
+      "label": "YouTube to 1080p MP4 (2:30, ~38 MiB)",
+      "kind": "mp4",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            6.4004,
+            4.538,
+            4.5007,
+            4.1981,
+            4.6981
+          ],
+          "median_wall_s": 4.538,
+          "median_cpu_s": 1.81,
+          "median_peak_rss_bytes": 381517824,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 4.1981,
+          "max_wall_s": 6.4004,
+          "mib_per_s": 8.415402269090205
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            3.8728,
+            6.3197,
+            4.2846,
+            4.8219,
+            4.039
+          ],
+          "median_wall_s": 4.2846,
+          "median_cpu_s": 1.75,
+          "median_peak_rss_bytes": 399589376,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 3.8728,
+          "max_wall_s": 6.3197,
+          "mib_per_s": 8.913106356983462
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            15.698,
+            15.8597,
+            15.7384,
+            15.7397,
+            15.5689
+          ],
+          "median_wall_s": 15.7384,
+          "median_cpu_s": 1.94,
+          "median_peak_rss_bytes": 400195584,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 15.5689,
+          "max_wall_s": 15.8597,
+          "mib_per_s": 2.4264916063342747
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.5211,
+            4.6554,
+            5.0323,
+            4.6991,
+            4.4097
+          ],
+          "median_wall_s": 4.6554,
+          "median_cpu_s": 1.79,
+          "median_peak_rss_bytes": 385728512,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 4.4097,
+          "max_wall_s": 5.0323,
+          "mib_per_s": 8.203182432687061
+        }
+      }
+    },
+    "mp4-file": {
+      "label": "1080p MP4 file (0:52, 14 MiB)",
+      "kind": "mp4",
+      "url": "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
+      "pawket_format": "original",
+      "transport": "file",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.1269,
+            1.0169,
+            0.864,
+            0.9887,
+            0.9708
+          ],
+          "median_wall_s": 0.9887,
+          "median_cpu_s": 0.04,
+          "median_peak_rss_bytes": 15319040,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.864,
+          "max_wall_s": 1.1269,
+          "mib_per_s": 14.103561220798934
+        },
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.391,
+            1.2568,
+            1.4311,
+            1.2592,
+            1.2568
+          ],
+          "median_wall_s": 1.2592,
+          "median_cpu_s": 0.51,
+          "median_peak_rss_bytes": 98189312,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.2568,
+          "max_wall_s": 1.4311,
+          "mib_per_s": 11.073849252703228
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.5692,
+            1.5712,
+            1.6246,
+            1.5463,
+            1.4111
+          ],
+          "median_wall_s": 1.5692,
+          "median_cpu_s": 0.59,
+          "median_peak_rss_bytes": 84836352,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.4111,
+          "max_wall_s": 1.6246,
+          "mib_per_s": 8.886178294037666
+        },
+        "aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.6706,
+            0.8707,
+            1.1827,
+            0.8016,
+            0.6229
+          ],
+          "median_wall_s": 0.8016,
+          "median_cpu_s": 0.08,
+          "median_peak_rss_bytes": 18300928,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.6229,
+          "max_wall_s": 1.1827,
+          "mib_per_s": 17.395447828098686
+        },
+        "curl": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.7002,
+            0.7712,
+            0.619,
+            0.803,
+            0.6331
+          ],
+          "median_wall_s": 0.7002,
+          "median_cpu_s": 0.12,
+          "median_peak_rss_bytes": 7733248,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.619,
+          "max_wall_s": 0.803,
+          "mib_per_s": 19.914582946306634
+        },
+        "lux": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.4618,
+            1.6109,
+            1.4553,
+            1.3288,
+            1.3382
+          ],
+          "median_wall_s": 1.4553,
+          "median_cpu_s": 0.27,
+          "median_peak_rss_bytes": 29655040,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.3288,
+          "max_wall_s": 1.6109,
+          "mib_per_s": 9.58166081151921
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.0963,
+            1.1056,
+            1.4819,
+            1.0215,
+            1.3098
+          ],
+          "median_wall_s": 1.1056,
+          "median_cpu_s": 0.08,
+          "median_peak_rss_bytes": 15794176,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.0215,
+          "max_wall_s": 1.4819,
+          "mib_per_s": 12.61232903310773
+        }
+      }
+    }
+  }
+}

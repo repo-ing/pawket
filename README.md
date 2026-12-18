@@ -9,7 +9,7 @@
 [![Downloads](https://img.shields.io/github/downloads/repo-ing/pawket/total)](https://github.com/repo-ing/pawket/releases)
 [![License: MIT](https://img.shields.io/github/license/repo-ing/pawket)](LICENSE)
 
-Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 9 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages and X posts by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
+Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages and X posts by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
@@ -92,42 +92,65 @@ If Windows 11 says **Smart App Control** blocked Pawket, there is no option to r
 
 ## Benchmarks
 
-Each command is timed from a fresh start: a new process, as you'd type it, on the same media for each tool. Every saved file is checked with ffprobe. These are medians, measured on December 17, 2026 on a Mac15,13 (Apple M3, 8 cores, 16 GiB RAM) under macOS 26.5. Tools: Pawket 0.3.6 with the changes in [docs/BENCHMARK.md](docs/BENCHMARK.md), yt-dlp 2026.12.12 (the standalone macOS build), FFmpeg 9.0.2 and aria2 1.37.0. "Tie" means within 15%.
+Each command is timed from a fresh start: a new process, as you'd type it, on the same media for each tool. Every saved file is checked with ffprobe, and a plain file saved as it is must match the original's SHA-256. These are medians of 5 runs after a warm-up, with the tools interleaved, measured on December 18, 2026 on a Mac15,13 (Apple M3, 8 cores, 16 GiB RAM) under macOS 26.5. Pawket is the build at commit cc74f58: version 0.3.8 plus [parallel downloads of direct files](docs/BENCHMARK.md#native-downloads-december-18-2026). The other tools are yt-dlp 2026.12.12 (the standalone macOS build), FFmpeg 9.0.2, aria2 1.37.0, curl 8.7.1, lux 0.24.1, vsd 0.5.0 and N_m3u8DL-RE 0.6.0. "Tie" means within 15%. [Raw results](docs/benchmarks/2026-12-17-native-download/)
 
-**Live:** public CC BY media from the Blender Foundation: [Caminandes 3](https://www.youtube.com/watch?v=SkVqJ1SGeL0) on YouTube and the Sintel trailer from Blender's server. 3 runs after a warm-up.
-
-| Measurement | pawket | yt-dlp | yt-dlp + aria2c | pawket vs yt-dlp |
-| --- | ---: | ---: | ---: | --- |
-| Program on disk | 9.1 MiB | 129.8 MiB | – | **14.3× smaller** |
-| Start: `--version` | 2.0 ms ± 0.1 ms | 204.2 ms ± 1.5 ms | – | **103.4× faster** |
-| Start: `--help` | 2.1 ms ± 0.2 ms | 207.4 ms ± 2.5 ms | – | **100.4× faster** |
-| Peak memory: `--version` | 3.1 MiB | 61.2 MiB | – | **19.9× less** |
-| Look up a YouTube video | 759.2 ms | 2.86 s | – | **3.8× faster** |
-| Look up a 1080p MP4 file | 222.1 ms | 743.0 ms | – | **3.3× faster** |
-| YouTube to MP3 128 kbps (2:30) | 4.45 s | 4.54 s | 14.53 s | tie (1.02×) |
-| YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 2.98 s | 4.39 s | 14.56 s | **1.48× faster** |
-| YouTube to 1080p MP4 (2:30, ~38 MiB) | 4.31 s | 4.19 s | 15.84 s | tie (0.97×) |
-| 1080p MP4 file (0:52, 14 MiB) | 821.2 ms | 1.35 s | 1.59 s | **1.64× faster** |
-
-**Offline:** a local server with generated media. 5 runs after a warm-up.
+**Live:** public CC BY media from the Blender Foundation: [Caminandes 3](https://www.youtube.com/watch?v=SkVqJ1SGeL0) on YouTube and the Sintel trailer from Blender's server.
 
 | Measurement | pawket | yt-dlp | yt-dlp + aria2c | pawket vs yt-dlp |
 | --- | ---: | ---: | ---: | --- |
-| Program on disk | 9.1 MiB | 129.8 MiB | – | **14.3× smaller** |
-| Start: `--version` | 2.0 ms ± 0.1 ms | 202.5 ms ± 1.5 ms | – | **99.4× faster** |
-| Start: `--help` | 2.1 ms ± 0.2 ms | 206.2 ms ± 1.1 ms | – | **97.7× faster** |
-| Peak memory: `--version` | 3.1 MiB | 61.2 MiB | – | **19.8× less** |
-| Look up a 1080p MP4 file | 6.4 ms | 476.4 ms | – | **74.4× faster** |
-| Look up a 1080p HLS stream | 477.0 ms | 477.6 ms | – | tie (1.00×) |
-| MP3 128 kbps from 5:00 of AAC | 1.39 s | 1.86 s | 1.91 s | **1.34× faster** |
-| MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 513.1 ms | 1.89 s | 1.92 s | **3.7× faster** |
-| 1080p MP4 file (59 MiB) | 83.8 ms | 543.4 ms | 784.8 ms | **6.5× faster** |
-| 1080p MP4 from HLS, video and audio joined | 878.4 ms | 903.4 ms | 1.06 s | tie (1.03×) |
+| Program on disk | 9.8 MiB | 129.8 MiB | – | **13.3× smaller** |
+| Start: `--version` | 2.0 ms ± 0.1 ms | 199.7 ms ± 1.6 ms | – | **99.0× faster** |
+| Start: `--help` | 2.0 ms ± 0.1 ms | 205.9 ms ± 6.3 ms | – | **103.0× faster** |
+| Peak memory: `--version` | 3.1 MiB | 61.1 MiB | – | **19.8× less** |
+| YouTube catalogue look-up (Pawket lists the choices and resolves no stream URL; `yt-dlp -J` resolves them all) | 668.6 ms | 2.70 s | – | **4.0× faster**, not the same work |
+| YouTube: until a playable 1080p stream is resolved (its first bytes arrive), the same work for both | 2.84 s | 2.79 s | – | tie (0.98×) |
+| Look up a 1080p MP4 file | 224.3 ms | 809.4 ms | – | **3.6× faster** |
+| YouTube to MP3 128 kbps (2:30) | 4.39 s | 4.40 s | 14.52 s | tie (1.00×) |
+| YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 3.03 s | 4.41 s | 14.36 s | **1.46× faster** |
+| YouTube to 1080p MP4 (2:30, ~38 MiB) | 4.66 s | 4.28 s | 15.74 s | tie (0.92×) |
+| 1080p MP4 file (0:52, 14 MiB) | 1.11 s | 1.26 s | 1.57 s | tie (1.14×) |
 
-When Pawket hands a whole job to yt-dlp (YouTube at a chosen quality, HLS streams), the two take the same time, because yt-dlp does the work either way. Pawket wins where it does the work itself: start-up, look-ups, direct files and its quick MP3. Run the benchmarks yourself on macOS or Linux:
+**Offline:** a local server with generated media. The 1 GiB file is sent at most 50 or 500 Mbit/s on each connection, like a server that limits each connection, or uncapped.
+
+| Measurement | pawket | yt-dlp | yt-dlp + aria2c | pawket vs yt-dlp |
+| --- | ---: | ---: | ---: | --- |
+| Program on disk | 9.8 MiB | 129.8 MiB | – | **13.3× smaller** |
+| Start: `--version` | 2.0 ms ± 0.1 ms | 215.2 ms ± 13.2 ms | – | **105.9× faster** |
+| Start: `--help` | 2.1 ms ± 0.1 ms | 212.8 ms ± 2.8 ms | – | **101.1× faster** |
+| Peak memory: `--version` | 3.1 MiB | 61.3 MiB | – | **19.9× less** |
+| Look up a 1080p MP4 file | 7.4 ms | 671.3 ms | – | **90.7× faster** |
+| Look up a 1080p HLS stream | 472.5 ms | 471.0 ms | – | tie (1.00×) |
+| MP3 128 kbps from 5:00 of AAC | 1.39 s | 1.86 s | 1.90 s | **1.33× faster** |
+| MP3 128 kbps, Pawket's quick MP3 (`--format mp3`) | 496.5 ms | 1.88 s | 1.92 s | **3.8× faster** |
+| 1080p MP4 file (59 MiB) | 103.4 ms | 517.0 ms | 726.3 ms | **5.0× faster** |
+| 1080p MP4 from HLS, video and audio joined | 920.0 ms | 914.9 ms | 998.4 ms | tie (0.99×) |
+| 1 GiB MP4 file, 50 Mbit/s per connection (3 runs, no warm-up) | 21.81 s | 172.49 s | 13.87 s | **7.9× faster** |
+| 1 GiB MP4 file, 500 Mbit/s per connection | 3.16 s | 17.88 s | 7.96 s | **5.7× faster** |
+| 1 GiB MP4 file, uncapped | 2.32 s | 2.18 s | 5.66 s | tie (0.94×) |
+
+**Against other downloaders**, offline, each with its own defaults plus the switch it documents for several connections:
+
+| Job | pawket | Fastest other tool | pawket 0.3.8 |
+| --- | ---: | ---: | ---: |
+| 1080p MP4 file (59 MiB) | 103.4 ms | aria2c, 251.3 ms | **92.3 ms** |
+| 1 GiB file, 50 Mbit/s per connection | 21.81 s | **aria2c, 11.92 s** | 171.84 s |
+| 1 GiB file, 500 Mbit/s per connection | **3.16 s** | yt-dlp + aria2c, 7.96 s | 17.23 s |
+| 1 GiB file, uncapped | 2.32 s | yt-dlp, 2.18 s | **1.63 s** |
+| 1080p MP4 from HLS, video and audio joined | 920.0 ms | **N_m3u8DL-RE, 555.3 ms** | 891.6 ms |
+| Stopped at half of the 1 GiB file, then run again: bytes sent in all | 1.07× | **curl and lux, 1.00×** | failed in 3 of 3: left its partial file beside the new one |
+
+Pawket now fetches a large direct file in 8 MiB parts, up to 8 at once, when the first 100 ms show that one connection is slow. That made it the fastest tool here at 500 Mbit/s per connection. It isn't the fastest everywhere:
+
+- At 50 Mbit/s per connection, aria2c, which opens 16 connections, took 11.92 s against Pawket's 21.81 s.
+- Uncapped on loopback, fetching in parts was slower than one stream, so Pawket keeps one stream there. Even so, it took 2.32 s against 0.3.8's 1.63 s in this run, and 1.49 s against 1.35 s in [a separate before-and-after run](docs/benchmarks/2026-12-17-native-download/). The test disk was 96% full, and one tool's uncapped times varied by up to 2.2× between rounds of this run.
+- Over the internet, curl (700.2 ms) and aria2c (801.6 ms) saved the 14 MiB Sintel trailer faster than Pawket (1.11 s).
+- HLS streams and YouTube at a chosen quality still go through yt-dlp, so these changes don't speed them up. N_m3u8DL-RE and vsd joined the HLS stream faster.
+- lux 0.24.1 couldn't read the YouTube test video, so it ran on plain files only.
+
+When Pawket hands a whole job to yt-dlp (YouTube at a chosen quality, HLS streams), the two take the same time, because yt-dlp does the work either way. Pawket beats yt-dlp where it does the work itself: start-up, look-ups, its quick MP3, and direct files from the local server or over capped connections. Run the benchmarks yourself on macOS or Linux:
 
 ```sh
-python3 benchmarks/bench.py --local --build   # offline, needs FFmpeg and yt-dlp
+python3 benchmarks/bench.py --local --build   # offline, needs FFmpeg and yt-dlp; aria2c, curl, lux, vsd and N_m3u8DL-RE join when installed
 python3 benchmarks/bench.py --live            # over the internet
 ```
 
@@ -137,11 +160,12 @@ python3 benchmarks/bench.py --live            # over the internet
 
 | | Pawket | yt-dlp |
 | --- | --- | --- |
-| Program | One 9.1 MiB executable | 129.8 MiB standalone build (Python included), or a Python package |
-| Start-up (`--version`) | 2.0 ms | 204 ms |
-| Memory (`--version`) | 3.1 MiB | 61.2 MiB |
-| Look up a YouTube video | 759 ms | 2.86 s |
-| YouTube to MP3 | 2.98 s with `--format mp3` | 4.39 s |
+| Program | One 9.8 MiB executable | 129.8 MiB standalone build (Python included), or a Python package |
+| Start-up (`--version`) | 2.0 ms | 200 ms |
+| Memory (`--version`) | 3.1 MiB | 61.1 MiB |
+| YouTube catalogue look-up | 669 ms: lists the choices, resolves no stream URL | 2.70 s for `-J`, which resolves every stream URL |
+| YouTube to MP3 | 3.03 s with `--format mp3` | 4.41 s |
+| Large direct files | Up to 8 connections when one is slow; resumes where it stopped | One connection, resumes; or aria2c with `--downloader aria2c` |
 | Ways to use it | Web app, command line, Chrome extension, MCP server, HTTP API | Command line, Python library |
 | Sites | Direct files, web pages and X posts natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
 | Where it connects | Public HTTPS addresses only, DNS pinned per connection, yt-dlp's traffic included | Wherever a link or page points |
