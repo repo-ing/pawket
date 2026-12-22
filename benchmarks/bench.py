@@ -545,10 +545,11 @@ def stop(process: subprocess.Popen, grace: float = 15) -> None:
             process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             continue
-        # Children that outlive the leader still hold the folder open.
+        # Children that outlive the leader still hold the folder open. macOS
+        # answers EPERM when all that is left has exited but isn't reaped yet.
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         return
 

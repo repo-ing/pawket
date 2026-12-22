@@ -22,7 +22,7 @@ There is no need for five extraction engines, a dashboard, an account system, or
 
 The native Rust engine runs locally. The Chrome extension and local web page connect to it. The MCP client launches the same executable directly in stdio mode. The core saves original files by default. Locally configured FFmpeg adds explicit MP3 and MP4 encoding, while the Rust engine manages source inspection and downloads. Proxy-only environments are explicitly unsupported in this version.
 
-Built-in adapters handle direct public HTTPS files, ordinary HTML media and X posts. The configured yt-dlp backend adds other sites, playlists and HLS/DASH downloads. Support depends on the source and local media tools; keep the [supported-source table](GUIDE.md#what-works) and failure messages accurate.
+Built-in adapters handle direct public HTTPS files, ordinary HTML media, X posts, and, with FFmpeg, HLS links and SoundCloud tracks. The configured yt-dlp backend adds other sites, playlists and DASH downloads. Support depends on the source and local media tools; keep the [supported-source table](GUIDE.md#what-works) and failure messages accurate.
 
 Background jobs have progress, Cancel and manual Retry. Their local journal survives restarts: unfinished work returns as Interrupted and waits for the user. Retry resolves the original source again and checks the saved item and format before starting a fresh download. It never resumes partial bytes or starts automatically. Completed local saves remain complete while their files exist; session-only prepared browser files may need a fresh attempt. Users must reload or re-pair after the session code changes.
 

@@ -38,7 +38,7 @@ scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawke
 
 The two installers fetch the latest release for your system and check it against the release's `SHA256SUMS` before installing anything. `install.sh` installs into `~/.local/share/pawket` and links `pawket` into `~/.local/bin`. `install.ps1` installs into `%LOCALAPPDATA%\Programs\pawket-cli` and adds that folder to your PATH. If `~/.local/bin` isn't on your PATH, `install.sh` prints the line that adds it. Run either one again to update.
 
-For YouTube, TikTok, SoundCloud, playlists and audio conversion, Pawket also needs FFmpeg and yt-dlp, and it finds them by itself. Homebrew and Scoop install them for you; otherwise:
+For YouTube, TikTok, playlists and audio conversion, Pawket also needs FFmpeg and yt-dlp, and it finds them by itself. HLS links (`.m3u8`) and SoundCloud tracks need only FFmpeg. Homebrew and Scoop install them for you; otherwise:
 
 | | |
 | --- | --- |

@@ -32,7 +32,7 @@ struct Cli {
     /// Try YouTube videos that expose direct files in their public player.
     #[arg(long, global = true, env = "PAWKET_YOUTUBE_PREVIEW")]
     youtube_preview: bool,
-    /// Use this local yt-dlp executable for other sites, HLS/DASH streams and playlists.
+    /// Use this local yt-dlp executable for other sites, DASH streams and playlists.
     /// Found on PATH automatically when not given.
     #[arg(long = "yt-dlp", global = true, env = "PAWKET_YTDLP")]
     ytdlp: Option<PathBuf>,

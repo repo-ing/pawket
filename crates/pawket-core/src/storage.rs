@@ -62,7 +62,7 @@ pub(crate) fn create_named(path: &Path) -> Result<(std::fs::File, TempPath)> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    Ok((file, TempPath::from_path(path)))
+    Ok((file, TempPath::try_from_path(path)?))
 }
 
 pub async fn commit_temporary(

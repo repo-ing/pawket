@@ -24,11 +24,10 @@ use tempfile::TempPath;
 pub(super) const PREFIX: &str = ".pawket-stream-";
 /// Files untouched for this long belong to saves nobody finished.
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-/// When progress is first recorded, how often after that, and at most what
-/// share of the time the disk may spend on it.
-const FIRST_CHECKPOINT: Duration = Duration::from_millis(250);
-const CHECKPOINT: Duration = Duration::from_secs(1);
-const CHECKPOINT_SHARE: u32 = 10;
+/// How often progress is recorded, and at most what share of the time the
+/// disk may spend on it: a stopped save loses what came since.
+const CHECKPOINT: Duration = Duration::from_millis(250);
+const CHECKPOINT_SHARE: u32 = 4;
 /// How much of the file one read hands to FFmpeg.
 const CHUNK: usize = 1024 * 1024;
 
@@ -321,7 +320,7 @@ impl Recorder {
         let own = shared.clone();
         let thread = std::thread::spawn(move || {
             let (pending, stop) = &*own;
-            let (mut wait, mut recorded) = (FIRST_CHECKPOINT, 0);
+            let (mut wait, mut recorded) = (CHECKPOINT, 0);
             loop {
                 let state = {
                     let (mut pending, _) = stop
