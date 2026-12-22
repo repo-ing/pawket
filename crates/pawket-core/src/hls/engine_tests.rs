@@ -3,11 +3,8 @@
 //! tell exactly which bytes were saved. The ones about timing run the real
 //! FFmpeg, where there is one.
 
-use super::fetch::tests::encrypt;
-use super::ts::tests::packet;
 use super::*;
-use crate::testserver::{Reply, Request, TestServer};
-use std::collections::HashMap;
+use crate::testserver::{Reply, TestServer};
 use std::time::Duration;
 
 const HURRIED: Waits = Waits {
@@ -16,21 +13,6 @@ const HURRIED: Waits = Waits {
     slow: Duration::from_millis(200),
 };
 
-/// Segment `n` of a stream, unlike any other's: `word` tells streams apart.
-fn piece(word: &str, n: usize) -> Vec<u8> {
-    let body = format!("{word} {n:03}");
-    (0..40 + n as i64 * 7)
-        .flat_map(|at| {
-            let time = n as i64 * 180_000 + at * 3_000;
-            packet(256, 0xe0, time, None, body.as_bytes())
-        })
-        .collect()
-}
-
-fn pieces(word: &str, count: usize) -> Vec<u8> {
-    (0..count).flat_map(|n| piece(word, n)).collect()
-}
-
 /// A complete playlist of `count` two-second segments, named by `link`.
 fn playlist(count: usize, link: impl Fn(usize) -> String) -> Vec<u8> {
     let mut text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n".to_string();
@@ -38,40 +20,6 @@ fn playlist(count: usize, link: impl Fn(usize) -> String) -> Vec<u8> {
         text.push_str(&format!("#EXTINF:2.0,\n{}\n", link(n)));
     }
     (text + "#EXT-X-ENDLIST\n").into_bytes()
-}
-
-/// The number in `/s/<n>.ts`.
-fn number(request: &Request) -> Option<usize> {
-    let path = request.path.split('?').next()?;
-    path.strip_prefix("/s/")?.strip_suffix(".ts")?.parse().ok()
-}
-
-/// How many times each path was asked for, without queries.
-fn counts(server: &TestServer) -> HashMap<String, usize> {
-    let mut seen = HashMap::new();
-    for request in server.requests() {
-        let path = request
-            .path
-            .split('?')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        *seen.entry(path).or_default() += 1;
-    }
-    seen
-}
-
-fn files(directory: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    names
-}
-
-fn stand_in() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hls/testdata/join.sh")
 }
 
 async fn save_as(
@@ -96,9 +44,63 @@ async fn save_as(
     Ok(data)
 }
 
+// The stand-in is a shell script.
 #[cfg(unix)]
 mod with_a_stand_in {
+    use super::super::fetch::tests::encrypt;
+    use super::super::ts::tests::packet;
     use super::*;
+    use crate::testserver::Request;
+    use std::collections::HashMap;
+
+    /// Segment `n` of a stream, unlike any other's: `word` tells streams apart.
+    fn piece(word: &str, n: usize) -> Vec<u8> {
+        let body = format!("{word} {n:03}");
+        (0..40 + n as i64 * 7)
+            .flat_map(|at| {
+                let time = n as i64 * 180_000 + at * 3_000;
+                packet(256, 0xe0, time, None, body.as_bytes())
+            })
+            .collect()
+    }
+
+    fn pieces(word: &str, count: usize) -> Vec<u8> {
+        (0..count).flat_map(|n| piece(word, n)).collect()
+    }
+
+    /// The number in `/s/<n>.ts`.
+    fn number(request: &Request) -> Option<usize> {
+        let path = request.path.split('?').next()?;
+        path.strip_prefix("/s/")?.strip_suffix(".ts")?.parse().ok()
+    }
+
+    /// How many times each path was asked for, without queries.
+    fn counts(server: &TestServer) -> HashMap<String, usize> {
+        let mut seen = HashMap::new();
+        for request in server.requests() {
+            let path = request
+                .path
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            *seen.entry(path).or_default() += 1;
+        }
+        seen
+    }
+
+    fn files(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn stand_in() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hls/testdata/join.sh")
+    }
 
     async fn save(url: Url, id: &str, directory: &Path) -> std::result::Result<Vec<u8>, Failure> {
         save_as(&stand_in(), url, id, directory).await

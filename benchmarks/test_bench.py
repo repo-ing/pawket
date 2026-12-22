@@ -439,6 +439,16 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(bench.rounds_for(self.case, 5, 1), (5, 1))
 
 
+class ExitTests(unittest.TestCase):
+    def test_only_pawkets_own_failures_fail_the_run(self):
+        self.assertEqual(bench.fails_the_run(["mp4-hls/yt-dlp", "mp4-hls/pawket", "resume/pawket", "resume/vsd"]),
+                         ["mp4-hls/pawket", "resume/pawket"])
+
+    def test_a_job_no_tool_can_do_does_not_fail_the_run(self):
+        self.assertEqual(bench.fails_the_run(["mp4-dash-2period-reset/pawket", "mp4-dash-2period-reset/yt-dlp"]), [])
+        self.assertEqual(bench.fails_the_run(["mp4-dash-2period/pawket"]), ["mp4-dash-2period/pawket"])
+
+
 class StopTests(unittest.TestCase):
     def test_stop_ends_the_whole_process_group(self):
         with tempfile.TemporaryDirectory() as folder:

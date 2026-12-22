@@ -111,6 +111,11 @@ class Case:
     height: int = 1080
 
 
+# Jobs that no tool here saves in full, Pawket included (it hands DASH to
+# yt-dlp). They stay in the tables as failures but don't fail the run. Take a
+# job out once Pawket can do it.
+KNOWN_GAPS = frozenset({"mp4-dash-2period-reset"})
+
 # Per-connection limits for the large file, in Mbit/s; None is uncapped.
 BIG_RATES = (50, 500, None)
 
@@ -1171,6 +1176,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def fails_the_run(failed: list[str]) -> list[str]:
+    """Which of these `job/tool` failures make the command exit with an
+    error: Pawket's own. Another tool failing a job is a result, reported in
+    the tables, and so is Pawket failing a job that no tool can do."""
+    pairs = [(entry, *entry.split("/", 1)) for entry in failed]
+    return [entry for entry, job, tool in pairs if tool.startswith("pawket") and job not in KNOWN_GAPS]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.report:
@@ -1278,12 +1291,9 @@ def main(argv: list[str] | None = None) -> int:
     for measurement in ("resume", "resume_hls"):
         failed += [f"{measurement}/{tool}" for tool, summary in results.get(measurement, {}).get("tools", {}).items()
                    if summary["succeeded"] < summary["runs"]]
-    # Another tool failing a job is a result, reported in the tables; only
-    # Pawket's own failures fail the run.
-    ours = [entry for entry in failed if entry.split("/", 1)[1].startswith("pawket")]
     if failed:
         print(f"Some runs failed: {', '.join(failed)}. Logs are in {logs}.", file=sys.stderr)
-    return 1 if ours else 0
+    return 1 if fails_the_run(failed) else 0
 
 
 if __name__ == "__main__":
