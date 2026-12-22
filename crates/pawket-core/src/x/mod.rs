@@ -58,12 +58,7 @@ pub async fn inspect(source: &Url, post_id: &str) -> Result<MediaInfo> {
         .append_pair("id", post_id)
         .append_pair("lang", "en")
         .append_pair("token", &syndication_token(post_id));
-    let response = match network::fetch(endpoint).await {
-        Err(PawketError::Http(404)) => {
-            return Err(unavailable("That X post doesn’t exist, or it was deleted."))
-        }
-        other => other?.1,
-    };
+    let (_, response) = network::fetch(endpoint).await.map_err(explain)?;
     let body = network::read_limited(response, MAX_HTML_BYTES).await?;
     let post: Post = serde_json::from_slice(&body)
         .map_err(|_| unavailable("X sent back something unexpected. Please try again later."))?;
@@ -155,6 +150,19 @@ fn with_audio(info: MediaInfo, number: usize, has_audio: bool) -> MediaInfo {
 
 fn unavailable(message: &str) -> PawketError {
     PawketError::SourceUnavailable(message.to_owned())
+}
+
+/// What an HTTP error from the embed endpoint means for the person saving.
+/// Since 2026-12-18 X answers 403 for every post unless its own embed widget
+/// asks, so a 403 says nothing about the link. yt-dlp still saves most videos.
+fn explain(error: PawketError) -> PawketError {
+    match error {
+        PawketError::Http(404) => unavailable("That X post doesn’t exist, or it was deleted."),
+        PawketError::Http(403) => unavailable(
+            "X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine.",
+        ),
+        other => other,
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
