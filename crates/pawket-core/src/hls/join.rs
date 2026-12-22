@@ -47,8 +47,9 @@ impl Output {
 pub(super) struct Input {
     pub file: Arc<File>,
     pub feed: Arc<Feed>,
-    /// Put together from runs either side of a discontinuity.
-    pub spliced: bool,
+    /// A transport stream put together from runs either side of a
+    /// discontinuity.
+    pub spliced_ts: bool,
 }
 
 pub(super) struct Join {
@@ -78,9 +79,9 @@ impl Join {
         for (input, descriptor) in inputs.into_iter().zip(["0", "2"]) {
             let (reader, writer) = std::io::pipe()?;
             command.args(["-protocol_whitelist", "fd", "-format_whitelist", FORMATS]);
-            if input.spliced {
-                // An ad may number its streams differently: follow them
-                // by their place in the programme.
+            if input.spliced_ts {
+                // An ad may number its streams differently: follow them by
+                // their place in the programme.
                 command.args(["-merge_pmt_versions", "1"]);
             }
             command.args(["-fd", descriptor, "-i", "fd:"]);

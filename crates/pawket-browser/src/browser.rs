@@ -118,6 +118,9 @@ struct Job {
     url: Option<String>,
     #[serde(default)]
     error: Option<JobFailure>,
+    /// What the engine wants said about a finished save.
+    #[serde(default)]
+    note: Option<String>,
     delivered: bool,
     #[serde(default)]
     cancellable: bool,
@@ -1137,8 +1140,16 @@ fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Res
     Ok(())
 }
 
-/// One line describing where a job stands.
+/// One line describing where a job stands, and the engine's note about it.
 fn job_detail(job: &Job) -> String {
+    let status = job_status(job);
+    match job.note.as_deref().filter(|_| job.status == "done") {
+        Some(note) => format!("{status} · {note}"),
+        None => status,
+    }
+}
+
+fn job_status(job: &Job) -> String {
     match job.status.as_str() {
         "queued" => "Waiting its turn".to_owned(),
         // Sites like YouTube take a few seconds before the first byte arrives.

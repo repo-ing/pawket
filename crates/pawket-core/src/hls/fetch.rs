@@ -6,8 +6,8 @@
 //! server says to slow down (429, 503).
 //!
 //! What can go wrong with a piece, and what happens then:
-//! - It fails, is cut short or goes quiet: tried again, after a pause that
-//!   doubles each time.
+//! - It fails, is cut short or goes quiet: tried again, at first almost at
+//!   once and then after longer and longer pauses.
 //! - It crawls while others don't: asked for once more over a new
 //!   connection, and whichever answer completes first is used.
 //! - It is refused (401, 403, 404, 410, or a web page instead of media): its
@@ -31,9 +31,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc::unbounded_channel, mpsc::UnboundedSender, watch};
 use url::Url;
 
+/// Pieces at once: to start with, and at most. Separate sound is a fraction
+/// of the bytes and gets half as many.
 const START: usize = 8;
 const MOST: usize = 16;
 const RETRIES: u32 = 5;
+/// The longest pause between tries, and the shortest after a server says it
+/// is too busy.
+const LONGEST_PAUSE: Duration = Duration::from_secs(4);
+const BUSY_PAUSE: Duration = Duration::from_millis(500);
 /// Tries for a piece that is refused though its link is current: a server
 /// that means it says so every time.
 const REFUSALS: u32 = 2;
@@ -50,7 +56,9 @@ const CRAWL: f64 = 4.0;
 pub(super) struct Waits {
     /// Without a byte, before a request is given up.
     pub idle: Duration,
-    /// Before the first retry.
+    /// Before the first retry; each later one waits three times as long. The
+    /// first is quick, as a dropped connection often says nothing about the
+    /// next one.
     pub backoff: Duration,
     /// Before a piece may be called slow.
     pub slow: Duration,
@@ -58,7 +66,7 @@ pub(super) struct Waits {
 
 pub(super) const WAITS: Waits = Waits {
     idle: Duration::from_secs(10),
-    backoff: Duration::from_millis(250),
+    backoff: Duration::from_millis(50),
     slow: Duration::from_secs(1),
 };
 
@@ -110,7 +118,7 @@ impl<'a> Fetcher<'a> {
         track: usize,
         pieces: &[Piece],
         store: Store,
-        contents: Option<watch::Sender<Option<sniff::Contents>>>,
+        contents: watch::Sender<Option<sniff::Contents>>,
         mut stop: watch::Receiver<bool>,
     ) -> (Option<Store>, std::result::Result<(), Trouble>) {
         let first = store.next();
@@ -142,7 +150,7 @@ impl<'a> Fetcher<'a> {
         deliveries: &mpsc::Sender<Delivery>,
         news: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
     ) -> Result<()> {
-        let limiter = Mutex::new(Limiter::new());
+        let limiter = Mutex::new(Limiter::new(if track == 0 { 1 } else { 2 }));
         let flow = AtomicU64::new(0);
         let held = AtomicUsize::new(0);
         let (mut next, mut due, mut kept) = (first, first, first);
@@ -236,11 +244,12 @@ impl<'a> Fetcher<'a> {
             } else if tries >= RETRIES || !is_passing(&error) {
                 return Err(error);
             }
+            let mut pause = self.waits.backoff * 3u32.pow(tries);
             if matches!(error, PawketError::RateLimited | PawketError::Http(503)) {
                 lock(limiter).slow_down();
+                pause = pause.max(BUSY_PAUSE);
             }
-            let pause = self.waits.backoff * 2u32.pow(tries);
-            tokio::time::sleep(pause.min(Duration::from_secs(4))).await;
+            tokio::time::sleep(pause.min(LONGEST_PAUSE)).await;
             tries += 1;
         }
     }
@@ -387,7 +396,7 @@ fn write(
     mut store: Store,
     inbox: &mpsc::Receiver<Delivery>,
     notes: &UnboundedSender<usize>,
-    contents: &Option<watch::Sender<Option<sniff::Contents>>>,
+    contents: &watch::Sender<Option<sniff::Contents>>,
 ) -> (Store, std::result::Result<(), Trouble>) {
     while let Ok(delivery) = inbox.recv() {
         let bytes = delivery.data.len();
@@ -396,13 +405,8 @@ fn write(
             Ok(Kept::Changed) => return (store, Err(Trouble::Changed)),
             Err(error) => return (store, Err(Trouble::Failed(error))),
         }
-        if let Some(contents) = contents.as_ref().filter(|_| store.contents().is_some()) {
-            contents.send_if_modified(|known| {
-                known.is_none() && {
-                    *known = store.contents();
-                    true
-                }
-            });
+        if store.contents().is_some() && contents.borrow().is_none() {
+            contents.send_replace(store.contents());
         }
         if notes.send(bytes).is_err() {
             break;
@@ -425,12 +429,15 @@ struct Limiter {
     growing: bool,
     since: Instant,
     seen: u64,
+    most: usize,
 }
 
 impl Limiter {
-    fn new() -> Self {
+    /// For a track that gets one part in `share` of the usual connections.
+    fn new(share: usize) -> Self {
         Self {
-            current: START,
+            current: START / share,
+            most: MOST / share,
             best: 0.0,
             growing: true,
             since: Instant::now(),
@@ -446,9 +453,9 @@ impl Limiter {
         }
         let rate = total.saturating_sub(self.seen) as f64 / elapsed;
         if self.growing {
-            self.growing = rate > self.best * 1.1 && self.current < MOST;
+            self.growing = rate > self.best * 1.1 && self.current < self.most;
             if self.growing {
-                self.current = (self.current + self.current / 2).min(MOST);
+                self.current = (self.current + self.current / 2).min(self.most);
             }
         }
         self.best = self.best.max(rate);
@@ -575,7 +582,7 @@ pub(super) mod tests {
 
     #[test]
     fn concurrency_grows_while_it_helps_and_halves_when_told() {
-        let mut limiter = Limiter::new();
+        let mut limiter = Limiter::new(1);
         let after = |limiter: &mut Limiter, total| {
             limiter.since -= Duration::from_secs(1);
             limiter.observe(total);

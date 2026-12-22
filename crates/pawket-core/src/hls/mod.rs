@@ -24,6 +24,9 @@ mod source;
 mod store;
 mod ts;
 
+#[cfg(test)]
+mod engine_tests;
+
 use crate::network::Connections;
 use crate::{
     convert, parse, storage, ytdlp, Conversion, MediaFormat, MediaInfo, PawketError, Progress,
@@ -484,7 +487,9 @@ async fn run(
     let seconds = source.tracks.iter().map(|track| track.seconds).sum();
     let fetcher = Fetcher::new(job.connections, &links, job.progress, seconds, waits);
     let (stop, stopped) = watch::channel(false);
-    let (contents, first_contents) = watch::channel(None);
+    // What each track turns out to hold.
+    let contents: Vec<_> = stores.iter().map(|_| watch::channel(None)).collect();
+    let (tell, mut found): (Vec<_>, Vec<_>) = contents.into_iter().unzip();
     let (fed, all_fed) = watch::channel(false);
     let shared = Shared {
         shifts: stores[0].shifts(),
@@ -497,12 +502,11 @@ async fn run(
     let fetching = async {
         let tracks = std::mem::take(stores).into_iter().enumerate();
         let tracks = tracks.map(|(at, store)| {
-            // Only what the first track holds decides the kind of file.
-            let contents = (at == 0).then(|| contents.clone());
+            let tell = tell[at].clone();
             let (fetcher, shared, stopped) = (&fetcher, &shared, stopped.clone());
             async move {
                 let pieces = &source.tracks[at].pieces;
-                let (store, result) = fetcher.track(at, pieces, store, contents, stopped).await;
+                let (store, result) = fetcher.track(at, pieces, store, tell, stopped).await;
                 match result {
                     Ok(()) => shared.feeds[at].end(),
                     Err(trouble) => shared.halt(trouble),
@@ -519,15 +523,7 @@ async fn run(
         left
     };
     let joining = async {
-        let joined = join(
-            job,
-            wanted,
-            source,
-            &shared,
-            &files,
-            first_contents,
-            all_fed,
-        );
+        let joined = join(job, wanted, source, &shared, &files, &mut found, all_fed);
         let mut stopped = stopped.clone();
         let joined = tokio::select! {
             joined = joined => joined,
@@ -554,17 +550,33 @@ async fn join(
     source: &Source,
     shared: &Shared,
     files: &[Arc<std::fs::File>],
-    mut contents: watch::Receiver<Option<sniff::Contents>>,
+    contents: &mut [watch::Receiver<Option<sniff::Contents>>],
     mut all_fed: watch::Receiver<bool>,
 ) -> Result<(TempPath, u64, Output)> {
-    let found = if source.expects_video {
-        None
-    } else {
-        *contents
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| PawketError::ConversionFailed)?
-    };
+    let mut inputs = Vec::new();
+    let mut found = None;
+    for (at, track) in source.tracks.iter().enumerate() {
+        let spliced = track.runs > 1;
+        // The first track decides the kind of file, unless the playlist
+        // already did.
+        let decides = at == 0 && !source.expects_video;
+        let holds = if spliced || decides {
+            *contents[at]
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| PawketError::ConversionFailed)?
+        } else {
+            None
+        };
+        if decides {
+            found = holds;
+        }
+        inputs.push(Input {
+            file: files[at].clone(),
+            feed: shared.feeds[at].clone(),
+            spliced_ts: spliced && holds.is_some_and(|h| h.container == sniff::Container::Ts),
+        });
+    }
     let has_video = found.is_none_or(|found| found.video);
     let output = match wanted.tracks {
         Tracks::VideoOnly => Output::VideoOnly,
@@ -572,17 +584,6 @@ async fn join(
         _ if found.is_some_and(|found| found.mp3) => Output::Mp3,
         _ => Output::Audio,
     };
-    let inputs = shared
-        .feeds
-        .iter()
-        .zip(files)
-        .zip(&source.tracks)
-        .map(|((feed, file), track)| Input {
-            file: file.clone(),
-            feed: feed.clone(),
-            spliced: track.runs > 1,
-        })
-        .collect();
     let join = Join::start(job.ffmpeg, inputs, output, job.directory).await?;
     let fed = async move {
         let _ = all_fed.wait_for(|fed| *fed).await;

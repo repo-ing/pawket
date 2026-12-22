@@ -47,6 +47,10 @@ pub struct Artifact {
     /// Kept for clients written before artifacts: the same as `source.url`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Something about how it was saved that is worth passing on, e.g. that
+    /// yt-dlp saved a stream Pawket's own engine couldn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// How a clip or frame was made from a saved file.
@@ -200,6 +204,7 @@ fn describe(
         source: None,
         derived_from: None,
         source_url: None,
+        note: saved.note,
     }
 }
 
@@ -282,6 +287,7 @@ mod tests {
             path: format!("/downloads/{name}"),
             bytes: 1234,
             source_url: "https://example.com/clip".into(),
+            note: None,
         }
     }
 
