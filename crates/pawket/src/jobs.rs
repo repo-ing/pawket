@@ -79,6 +79,9 @@ struct Record {
     /// A journaled publication intent is not yet a confirmed completed file.
     #[serde(default)]
     publishing: bool,
+    /// What the engine wants the person to know about how it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 struct Runtime {
@@ -139,6 +142,8 @@ pub struct JobView {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JobError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub delivered: bool,
     pub cancellable: bool,
     pub retryable: bool,
@@ -302,6 +307,7 @@ impl JobStore {
                 updated_at: now(),
                 bytes_done: 0,
                 publishing: false,
+                note: None,
             },
         );
         prune(&mut records);
@@ -341,6 +347,7 @@ impl JobStore {
         job.delivered = false;
         job.updated_at = now();
         job.publishing = false;
+        job.note = None;
         let attempt = job.attempt;
         let spec = job.spec.clone();
         self.persist(&records)?;
@@ -430,6 +437,15 @@ impl JobStore {
         self.persist(&records)?;
         state.records = records;
         Ok(true)
+    }
+
+    /// Keep the engine's note about a save with its job. It is written to
+    /// disk when the job is published, right after this.
+    pub fn annotate(&self, run: &JobRun, note: Option<&str>) {
+        let mut state = self.lock();
+        if let Some(index) = active_index(&state, run) {
+            state.records[index].note = note.map(str::to_owned);
+        }
     }
 
     /// Serialize durable completion and the final publication with cancellation.
@@ -622,6 +638,7 @@ impl JobStore {
                         .filter(|_| job.status == JobStatus::Done)
                         .and_then(|run| run.file_url.clone()),
                     error: job.error.clone(),
+                    note: job.note.clone(),
                     delivered: job.delivered,
                     cancellable: job.status.active() && !state.shutting_down,
                     retryable: job.status.retryable()

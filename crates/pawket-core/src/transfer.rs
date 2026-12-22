@@ -234,7 +234,7 @@ impl Record {
 struct Store {
     path: PathBuf,
     /// The locked resume record, when this save can be resumed.
-    record: Option<Arc<Mutex<(std::fs::File, PathBuf, Record)>>>,
+    record: Option<Arc<Mutex<(storage::Locked, PathBuf, Record)>>>,
     /// Parts already in the file from an earlier try.
     done: BTreeSet<u64>,
     /// Parts finished since the last checkpoint, and when that was.
@@ -262,17 +262,17 @@ impl Store {
         let key = resume_key(url, offer.length);
         let part = directory.join(format!("{RESUME_PREFIX}{key:016x}.part"));
         let sidecar_path = directory.join(format!("{RESUME_PREFIX}{key:016x}.json"));
-        let mut sidecar = std::fs::OpenOptions::new()
+        let sidecar = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&sidecar_path)?;
-        if sidecar.try_lock().is_err() {
+        let Some(mut sidecar) = storage::Locked::new(sidecar) else {
             // The same file is being saved here already; save this copy
             // on its own, without a record.
             return Self::plain(directory, offer, plan).await;
-        }
+        };
         let wanted = Record {
             version: 1,
             length: offer.length,
@@ -413,7 +413,7 @@ impl Drop for Store {
 /// on disk.
 async fn checkpoint(
     path: &Path,
-    record: &Mutex<(std::fs::File, PathBuf, Record)>,
+    record: &Mutex<(storage::Locked, PathBuf, Record)>,
     pending: &Mutex<(BTreeSet<u64>, Instant)>,
 ) -> Result<()> {
     let parts = lock(pending).0.clone();
@@ -1398,6 +1398,25 @@ mod tests {
         expected.sort();
         assert_eq!(again, expected);
         assert!(run.leftovers().is_empty(), "{:?}", run.leftovers());
+    }
+
+    #[tokio::test]
+    async fn a_program_started_meanwhile_does_not_hold_the_record() {
+        let folder = tempfile::tempdir().unwrap();
+        let offer = Offer {
+            length: PART * 4,
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let url = Url::parse("https://example.com/held.mp4").unwrap();
+        let open = || Store::open(folder.path(), &url, &offer, &SMALL);
+        let mut first = open().await.unwrap();
+        // What a new process has until it runs its own program.
+        let inherited = lock(first.record.as_ref().unwrap()).0.try_clone().unwrap();
+        first.keep = true;
+        drop(first);
+        assert!(open().await.unwrap().resumable());
+        drop(inherited);
     }
 
     #[tokio::test]

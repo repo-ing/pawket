@@ -19,6 +19,15 @@ sent, started again in the same folder, and its file checked against the
 file's SHA-256. `--live` adds the time until each tool has a playable
 YouTube stream: until the first bytes of the 1080p video arrive.
 
+`--local` also covers streaming layouts: HLS with MPEG-TS, fMP4, AES-128
+and byte-range segments, DASH with a SegmentTimeline, byte ranges and two
+periods, a live HLS playlist, HLS whose segments fail (503, cut off,
+stalled), and the large file as HLS and DASH (CMAF). A saved HLS or DASH
+job must hold exactly the source's video and audio packets, checked with
+FFmpeg's streamhash. The kill-and-resume test runs on the large HLS too.
+Every download reports its time to first byte: when the local server sent
+the first media byte, or, live, when the first bytes landed on disk.
+
 `--local` needs no network. It generates its media with FFmpeg's test
 sources and serves it from 127.0.0.1 with Range support. Pawket refuses
 loopback addresses by design, so downloads use a build with the
@@ -32,7 +41,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import datetime
 import io
 import json
@@ -49,6 +58,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable
+import uuid
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -90,7 +100,21 @@ class Case:
     # Fewer measured runs, or warm-ups, than the rest of the suite.
     runs: int | None = None
     warmup: int | None = None
+    # A saved stream must hold exactly these packet hashes (see
+    # fixtures.packet_hashes): the source's pictures and sound, unchanged.
+    packets: tuple[str, ...] | None = None
+    # Instead of `seconds`: a saved file may last anywhere in this range,
+    # as a live recording depends on when a tool joined.
+    duration_range: tuple[float, float] | None = None
+    # The video height a 1080p save must have: the tallest the source
+    # offers up to 1080, which for a portrait video may be less.
+    height: int = 1080
 
+
+# Jobs that no tool here saves in full, Pawket included (it hands DASH to
+# yt-dlp). They stay in the tables as failures but don't fail the run. Take a
+# job out once Pawket can do it.
+KNOWN_GAPS = frozenset({"mp4-dash-2period-reset"})
 
 # Per-connection limits for the large file, in Mbit/s; None is uncapped.
 BIG_RATES = (50, 500, None)
@@ -129,15 +153,88 @@ def local_cases(origin: str, media: dict[str, Any]) -> list[Case]:
         Case("mp4-file", f"1080p MP4 file ({clip_mib:.0f} MiB)", "mp4", f"{origin}/clip-1080p.mp4",
              "original", video_s, (), transport="file", sha256=clip["sha256"]),
         Case("mp4-hls", "1080p MP4 from HLS, video and audio joined", "mp4",
-             f"{origin}/hls/master.m3u8", "ytdlp-1080p", video_s, transport="hls"),
+             f"{origin}/hls/master.m3u8", "ytdlp-1080p", video_s, transport="hls",
+             packets=tuple(media["packets"]["clip"])),
         *big_cases(origin, media),
+        *stream_cases(origin, media),
     ]
+
+
+def cmaf_bytes(media: dict[str, Any], playlists: bool = False) -> int:
+    """The large file's CMAF segments, and with `playlists` everything an
+    HLS download of them fetches."""
+    return sum(about["bytes"] for name, about in media["files"].items() if name.startswith("cmaf/")
+               and (name.endswith(".m4s") or (playlists and name.endswith(".m3u8"))))
+
+
+def stream_cases(origin: str, media: dict[str, Any]) -> list[Case]:
+    """HLS and DASH in the layouts sites use, each checked packet for packet
+    against its source, and the large file as CMAF."""
+    video_s, clip = media["video_seconds"], tuple(media["packets"]["clip"])
+    live = media["live"]
+    big = size_text(cmaf_bytes(media))
+    hls = dict(kind="mp4", pawket_format="ytdlp-1080p", seconds=video_s, transport="hls", packets=clip)
+    dash = {**hls, "transport": "dash"}
+    long = dict(kind="mp4", pawket_format="ytdlp-1080p", seconds=media["big_seconds"],
+                packets=tuple(media["packets"]["big"]))
+    # A tool may start at the first segment listed or near the live edge.
+    earliest = live["seconds"] - (live["start"] + 1) * live["segment_s"]
+    return [
+        Case("inspect-dash", "Look up a 1080p DASH manifest", "inspect", f"{origin}/dash/manifest.mpd"),
+        Case("mp4-hls-fmp4", "1080p MP4 from HLS, fMP4 segments", url=f"{origin}/hls-fmp4/master.m3u8", **hls),
+        Case("mp4-hls-aes", "1080p MP4 from HLS, AES-128 encrypted", url=f"{origin}/hls-aes/master.m3u8", **hls),
+        Case("mp4-hls-byterange", "1080p MP4 from HLS, byte ranges of one file",
+             url=f"{origin}/hls-byterange/master.m3u8", **hls),
+        Case("mp4-hls-faults", "1080p MP4 from HLS whose segments fail once (503, cut off, a 60 s stall)",
+             url=f"{origin}/faults/{{session}}/hls/master.m3u8", runs=3, warmup=0, **hls),
+        Case("hls-live", f"Live HLS, {live['seconds']:.0f} s, recorded until it ends", "mp4",
+             f"{origin}/live/{{session}}/master.m3u8", "ytdlp-1080p", transport="hls", runs=3, warmup=0,
+             duration_range=(max(1.0, earliest), live["seconds"] + 1)),
+        Case("mp4-dash", "1080p MP4 from DASH, SegmentTimeline", url=f"{origin}/dash/manifest.mpd", **dash),
+        Case("mp4-dash-ondemand", "1080p MP4 from DASH, on-demand profile (one file per rendition, sidx)",
+             url=f"{origin}/dash-ondemand/manifest.mpd", **dash),
+        Case("mp4-dash-2period", "1080p MP4 from DASH, two periods on one timeline",
+             url=f"{origin}/dash-2period/manifest.mpd", **dash),
+        Case("mp4-dash-2period-reset", "1080p MP4 from DASH, two periods each starting at zero",
+             url=f"{origin}/dash-2period-reset/manifest.mpd",
+             **{**dash, "packets": tuple(media["packets"]["dash-2period-reset"])}),
+        Case("big-hls-50mbit", f"{big} from HLS (CMAF, 2 s segments), 50 Mbit/s per connection",
+             url=f"{origin}/50mbit/cmaf/master.m3u8", transport="hls", runs=3, warmup=0, **long),
+        Case("big-hls-uncapped", f"{big} from HLS (CMAF, 2 s segments), uncapped",
+             url=f"{origin}/cmaf/master.m3u8", transport="hls", **long),
+        Case("big-dash-uncapped", f"{big} from DASH (CMAF, 2 s segments), uncapped",
+             url=f"{origin}/cmaf/manifest.mpd", transport="dash", **long),
+    ]
+
+
+def resume_hls_case(origin: str, media: dict[str, Any]) -> Case:
+    return Case("resume-hls", f"{size_text(cmaf_bytes(media))} from HLS (CMAF) at 500 Mbit/s per connection", "mp4",
+                f"{origin}/500mbit/cmaf/master.m3u8", "ytdlp-1080p", media["big_seconds"], transport="hls",
+                packets=tuple(media["packets"]["big"]))
 
 
 # Blender's Caminandes 3: Llamigos on YouTube, and its Sintel trailer as a
 # plain file from Blender's own server (both CC BY, Blender Foundation).
 YOUTUBE = "https://www.youtube.com/watch?v=SkVqJ1SGeL0"
 FILE = "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4"
+# One public post on each of the other sites Pawket is most used for,
+# saved the same way: the tallest video up to 1080p with sound, or MP3 from
+# SoundCloud. All public; most are NASA's (US government work). Each was
+# checked with yt-dlp 2026.12.12 on 2026-12-17; Vimeo and Reddit links
+# needed a login for yt-dlp then, so they are left out (see the results).
+SITE_CASES = [
+    Case("mp4-x", "X post to 1080p MP4 (1:07)", "mp4", "https://x.com/nasa/status/2039473910987534599",
+         "ytdlp-1080p", 66.6, runs=3),
+    Case("mp4-tiktok", "TikTok video to MP4, tallest up to 1080p: 1024p portrait (2:01)", "mp4",
+         "https://www.tiktok.com/@nasa/video/7689547576265149710", "ytdlp-1080p", 121, runs=3, height=1024),
+    Case("mp4-instagram", "Instagram reel to MP4, tallest up to 1080p: 960p portrait", "mp4",
+         "https://www.instagram.com/reel/DWhqiudAoQr/", "ytdlp-1080p", runs=3, height=960),
+    Case("mp4-twitch", "Twitch clip to MP4, 720p (0:48)", "mp4",
+         "https://www.twitch.tv/nasa/clip/FitSnappyCaribouPhilosoraptor-F7IcTqcQWY2V9SrX", "ytdlp-1080p", 48,
+         runs=3, height=720),
+    Case("mp3-soundcloud", f"SoundCloud track to MP3 {MP3_KBPS} kbps (3:01)", "mp3",
+         "https://soundcloud.com/nasa/searching-for-impact-flashes", f"ytdlp-mp3-{MP3_KBPS}", 180.9, runs=3),
+]
 LIVE_CASES = [
     # Not equal work: Pawket reads the public player for a catalogue of
     # choices; `yt-dlp -J` also resolves every stream URL.
@@ -153,6 +250,7 @@ LIVE_CASES = [
          YOUTUBE, "mp3", 150),
     Case("mp4-youtube", "YouTube to 1080p MP4 (2:30, ~38 MiB)", "mp4", YOUTUBE, "ytdlp-1080p", 150),
     Case("mp4-file", "1080p MP4 file (0:52, 14 MiB)", "mp4", FILE, "original", 52, (), transport="file"),
+    *SITE_CASES,
 ]
 
 
@@ -236,7 +334,7 @@ def tools_for(case: Case, setup: Setup) -> list[str]:
                  "curl": setup.curl, "lux": setup.lux, "vsd": setup.vsd, "N_m3u8DL-RE": setup.nre}
     saves = case.kind in ("mp3", "mp4")
     plain_file = case.kind == "mp4" and case.transport == "file"
-    playlist = case.kind == "mp4" and case.transport == "hls"
+    playlist = case.kind == "mp4" and case.transport in ("hls", "dash")
     fits = {"pawket": True, "yt-dlp": True,
             # `--format mp3` is new, so an earlier Pawket can't run that job.
             "pawket-before": case.pawket_format != "mp3",
@@ -254,40 +352,80 @@ def served(setup: Setup) -> tuple[int, int]:
     return setup.server.counts() if setup.server else (0, 0)
 
 
+def fresh(case: Case) -> Case:
+    """`case` with a new session name, for links that need one per run."""
+    return replace(case, url=case.url.replace("{session}", uuid.uuid4().hex[:12])) if "{session}" in case.url else case
+
+
+def landed(folder: Path) -> bool:
+    """Whether any file under `folder` holds data yet. Allocated blocks,
+    not sizes: a file set to its full length before data arrives is sparse."""
+    for path in folder.rglob("*"):
+        try:
+            if path.is_file() and path.stat().st_blocks > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def run_job(setup: Setup, tool: str, case: Case, work: Path, logs: Path, tag: str,
             folder: Path | None = None, resume: bool = False) -> dict[str, Any]:
     """One timed run of `tool` on `case`, its output checked. `folder` is
-    one the run should carry on in, and is removed afterwards all the same."""
+    one the run should carry on in, and is removed afterwards all the same.
+    A save's time to first byte is when the local server sent the first
+    media byte or, with no local server, when data first landed on disk."""
     folder = folder or Path(tempfile.mkdtemp(prefix=f"{tool}-", dir=work))
+    case = fresh(case)
     try:
         argv = command(setup, tool, case, folder, resume)
         time_argv = measure_prefix()
         connections, sent = served(setup)
+        watch = case.kind != "inspect" and not setup.server
+        if setup.server:
+            setup.server.arm()
         started = time.perf_counter()
-        done = subprocess.run([*time_argv, *argv], cwd=folder, env=setup.env, stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=RUN_TIMEOUT_S, start_new_session=True)
+        process = subprocess.Popen([*time_argv, *argv], cwd=folder, env=setup.env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        first_byte = None
+        while True:
+            try:
+                out, err = process.communicate(timeout=0.01 if watch and first_byte is None else 1)
+                break
+            except subprocess.TimeoutExpired:
+                if time.perf_counter() - started > RUN_TIMEOUT_S:
+                    stop(process, grace=5)
+                    raise
+                if watch and first_byte is None and landed(folder):
+                    first_byte = time.perf_counter() - started
         wall = time.perf_counter() - started
-        stderr = done.stderr.decode(errors="replace")
+        stderr = err.decode(errors="replace")
         usage = measure.parse_time(stderr)
         result: dict[str, Any] = {"wall_s": round(wall, 4), "cpu_s": round(usage.cpu_s, 4),
                                   "peak_rss_bytes": usage.peak_rss_bytes}
+        if setup.server and case.kind != "inspect":
+            first_byte = setup.server.first_media_after()
+        if first_byte is not None:
+            result["first_byte_s"] = round(first_byte, 4)
         if setup.server:
             now_connections, now_sent = served(setup)
             result["connections"], result["served_bytes"] = now_connections - connections, now_sent - sent
-        problem = None
-        if done.returncode != 0:
-            problem = f"exit {done.returncode}"
+        problem, listed = None, ""
+        if process.returncode != 0:
+            problem = f"exit {process.returncode}"
         elif case.kind == "inspect":
-            problem = check_answer(done.stdout)
-            result["output_bytes"] = len(done.stdout)
+            problem = check_answer(out)
+            result["output_bytes"] = len(out)
         else:
             saved = [path for path in folder.rglob("*") if path.is_file()]
-            problem = check_saved(setup.ffprobe, case, saved)
+            problem = check_saved(setup.ffprobe, case, saved, setup.ffmpeg)
             result["output_bytes"] = sum(path.stat().st_size for path in saved)
+            if len(saved) > 1:
+                listed = f"Saved: {', '.join(sorted(str(path.relative_to(folder)) for path in saved)[:12])}\n\n"
         result["status"] = problem or "ok"
         if problem:
             log = logs / f"{case.name}-{tool}-{tag}.log"
-            log.write_text(f"$ {shlex.join(argv)}\n\n{done.stdout.decode(errors='replace')[-4000:]}\n{stderr[-8000:]}")
+            log.write_text(f"$ {shlex.join(argv)}\n\n{listed}{out.decode(errors='replace')[-4000:]}\n{stderr[-8000:]}")
             result["log"] = str(log)
         return result
     except subprocess.TimeoutExpired:
@@ -314,9 +452,9 @@ def check_answer(stdout: bytes) -> str | None:
     return None if answer else "printed an empty answer"
 
 
-def check_saved(ffprobe: str, case: Case, saved: list[Path]) -> str | None:
+def check_saved(ffprobe: str, case: Case, saved: list[Path], ffmpeg: str | None = None) -> str | None:
     """The one saved file must be the media that was asked for: the very
-    same bytes, when they are known."""
+    same bytes, when they are known, or the very same packets."""
     if len(saved) != 1:
         return f"saved {len(saved)} files"
     if case.sha256:
@@ -327,7 +465,14 @@ def check_saved(ffprobe: str, case: Case, saved: list[Path]) -> str | None:
             capture_output=True, check=True, timeout=60).stdout)
     except (subprocess.SubprocessError, ValueError):
         return "ffprobe couldn't read the file"
-    return check_probe(case, probe)
+    problem = check_probe(case, probe)
+    if problem or not case.packets or not ffmpeg:
+        return problem
+    try:
+        found = fixtures.packet_hashes(ffmpeg, saved[0])
+    except RuntimeError:
+        return "FFmpeg couldn't read its packets"
+    return None if tuple(found) == case.packets else "packets differ from the source"
 
 
 def check_probe(case: Case, probe: dict[str, Any]) -> str | None:
@@ -341,6 +486,9 @@ def check_probe(case: Case, probe: dict[str, Any]) -> str | None:
         duration = float("nan")
     if case.seconds and not abs(duration - case.seconds) <= max(1.0, case.seconds * 0.02):
         return f"lasts {duration:.2f} s, expected {case.seconds} s"
+    if case.duration_range and not case.duration_range[0] <= duration <= case.duration_range[1]:
+        low, high = case.duration_range
+        return f"lasts {duration:.2f} s, expected {low:g}–{high:g} s"
     if case.kind == "mp3":
         if [s.get("codec_name") for s in audio] != ["mp3"] or video:
             return "not an MP3"
@@ -350,8 +498,8 @@ def check_probe(case: Case, probe: dict[str, Any]) -> str | None:
         return None
     if "mp4" not in container.get("format_name", ""):
         return f"container {container.get('format_name')}, expected MP4"
-    if [s.get("height") for s in video] != [1080] or not audio:
-        return "expected one 1080p video track with sound"
+    if [s.get("height") for s in video] != [case.height] or not audio:
+        return f"expected one {case.height}p video track with sound"
     return None
 
 
@@ -402,10 +550,11 @@ def stop(process: subprocess.Popen, grace: float = 15) -> None:
             process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             continue
-        # Children that outlive the leader still hold the folder open.
+        # Children that outlive the leader still hold the folder open. macOS
+        # answers EPERM when all that is left has exited but isn't reaped yet.
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         return
 
@@ -467,7 +616,7 @@ def resume_runs(setup: Setup, case: Case, size: int, rounds: int, work: Path, lo
         for tool in order[shift:] + order[:shift]:
             result = resume_once(setup, tool, case, size, work, logs, f"resume{round_number + 1}")
             share = result.get("fetched_bytes", 0) / size
-            progress(f"{'resume':<16} {tool:<14} {round_number + 1:<8} {result['status']:<10} "
+            progress(f"{case.name:<16} {tool:<14} {round_number + 1:<8} {result['status']:<10} "
                      f"{result.get('wall_s', float('nan')):8.3f} s, {share:.2f}× the file sent")
             collected.setdefault(tool, []).append(result)
     tools = {}
@@ -479,12 +628,14 @@ def resume_runs(setup: Setup, case: Case, size: int, rounds: int, work: Path, lo
             summary["median_stopped_at_bytes"] = statistics.median(r["stopped_at_bytes"] for r in good)
         tools[tool] = summary
     return {"label": f"Stopped at half of the {case.label}, then run again", "url": case.url, "bytes": size,
+            "check": "packets" if case.packets else "SHA-256", "what": case.label,
             "signal": "SIGINT to the process group (Ctrl+C)", "runs": rounds, "tools": tools}
 
 
 def resume_once(setup: Setup, tool: str, case: Case, size: int, work: Path, logs: Path,
                 tag: str) -> dict[str, Any]:
     folder = Path(tempfile.mkdtemp(prefix=f"{tool}-", dir=work))
+    case = fresh(case)
     argv = command(setup, tool, case, folder, resume=True)
     _, before = served(setup)
     try:
@@ -516,7 +667,8 @@ def summarise(results: list[dict[str, Any]]) -> dict[str, Any]:
                                "failures": sorted({r["status"] for r in results if r.get("status") != "ok"}),
                                "samples": [r.get("wall_s") for r in good]}
     if good:
-        for key in ("wall_s", "cpu_s", "peak_rss_bytes", "output_bytes", "connections", "served_bytes"):
+        for key in ("wall_s", "first_byte_s", "cpu_s", "peak_rss_bytes", "output_bytes", "connections",
+                    "served_bytes"):
             values = [r[key] for r in good if r.get(key) is not None]
             if values:
                 summary[f"median_{key}"] = statistics.median(values)
@@ -628,7 +780,22 @@ def host() -> dict[str, Any]:
             pass
     if memory.isdigit():
         described["memory_bytes"] = int(memory)
+    described.update(conditions_now("start"))
     return described
+
+
+def conditions_now(when: str, folder: Path = HERE) -> dict[str, Any]:
+    """The 1-minute load average and free disk where the work happens."""
+    found: dict[str, Any] = {}
+    try:
+        found[f"load_{when}"] = round(os.getloadavg()[0], 2)
+    except OSError:
+        pass
+    try:
+        found[f"disk_free_{when}"] = shutil.disk_usage(folder).free
+    except OSError:
+        pass
+    return found
 
 
 def tool_versions(setup: Setup) -> dict[str, Any]:
@@ -716,17 +883,20 @@ def every_tool_table(results: dict[str, Any]) -> list[str]:
     downloads = [job for job in results["jobs"].values() if job.get("kind") == "mp4" and job.get("transport")]
     if not downloads:
         return []
-    lines = ["", "Every tool on the downloads it can do. Wall time is the median (fastest–slowest run); MiB/s is "
-             "the saved file's size over that median. Connections are those the local server accepted in a "
-             "median run. **Bold** is the fastest median in each job:", "",
-             "| Job | Tool | Wall time | MiB/s | CPU | Peak memory | Connections | Runs ok |",
-             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["", "Every tool on the downloads it can do. Wall time is the median (fastest–slowest run); first "
+             "byte is the median time until the local server sent the first media byte (live: until data first "
+             "landed on disk); MiB/s is the saved file's size over the median wall time. Connections are those "
+             "the local server accepted in a median run. **Bold** is the fastest median in each job:", "",
+             "| Job | Tool | Wall time | First byte | MiB/s | CPU | Peak memory | Connections | Runs ok |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for job in downloads:
         fastest = min((summary["median_wall_s"] for summary in job["tools"].values() if summary.get("succeeded")),
                       default=None)
         for tool, summary in job["tools"].items():
             connections = summary.get("median_connections")
-            lines.append(f"| {job['label']} | {tool} | {spread_cell(summary, fastest)} | {rate_cell(summary)} | "
+            lines.append(f"| {job['label']} | {tool} | {spread_cell(summary, fastest)} | "
+                         f"{job_cell(summary, 'median_first_byte_s') if summary.get('median_first_byte_s') else '–'} | "
+                         f"{rate_cell(summary)} | "
                          f"{job_cell(summary, 'median_cpu_s', cpu)} | "
                          f"{job_cell(summary, 'median_peak_rss_bytes', measure.mebibytes)} | "
                          f"{'–' if connections is None else f'{connections:g}'} | "
@@ -738,12 +908,16 @@ def resume_table(resume: dict[str, Any] | None) -> list[str]:
     if not resume:
         return []
     size = resume["bytes"]
-    lines = ["", f"Kill and resume, {size_text(size)} file at {resume['url'].split('/')[-2]}: each tool got "
-             f"{resume['signal']} once half the file had been sent, then ran again in the same folder, and the "
-             "file it saved was checked against the original's SHA-256. *Sent in all* counts the body bytes the "
-             "server sent across both runs: 1.00× means nothing was fetched twice, 1.50× that the second run "
+    what = resume.get("what") or f"{size_text(size)} file at {resume['url'].split('/')[-2]}"
+    check = resume.get("check", "SHA-256")
+    checked = ("checked against the original's SHA-256" if check == "SHA-256"
+               else "checked packet for packet against the source")
+    lines = ["", f"Kill and resume, {what}: each tool got {resume['signal']} once half of it had been sent, then "
+             f"ran again in the same folder, and what it saved was {checked}. *Sent in all* counts the body bytes "
+             "the server sent across both runs: 1.00× means nothing was fetched twice, 1.50× that the second run "
              f"started again from zero. Medians of {resume['runs']} rounds:", "",
-             "| Tool | Stopped at | Sent in all | Second run | SHA-256 matched |",
+             f"| Tool | Stopped at | Sent in all | Second run | {'SHA-256' if check == 'SHA-256' else 'Packets'} "
+             "matched |",
              "| --- | ---: | ---: | ---: | --- |"]
     for tool, summary in resume["tools"].items():
         ok = summary.get("succeeded")
@@ -762,12 +936,16 @@ def startup_cell(row: dict[str, Any] | None) -> str:
     return f"{ms(row['mean'])} ± {ms(row['stddev'])}"
 
 
-def job_cell(summary: dict[str, Any] | None, key: str = "median_wall_s", fmt: Callable = ms) -> str:
+def job_cell(summary: dict[str, Any] | None, key: str = "median_wall_s", fmt: Callable = ms,
+             spread: bool = False) -> str:
+    """A median; with `spread`, the fastest and slowest runs after it."""
     if not summary:
         return "–"
     if not summary.get("succeeded"):
         return f"failed ({', '.join(summary.get('failures') or ['no runs'])})"
     cell = fmt(summary.get(key))
+    if spread and summary["succeeded"] > 1 and summary.get("min_wall_s") is not None:
+        cell += f" ({fmt(summary['min_wall_s'])}–{fmt(summary['max_wall_s'])})"
     if summary["succeeded"] < summary["runs"]:
         cell += f" ({summary['succeeded']}/{summary['runs']} ok)"
     return cell
@@ -802,8 +980,8 @@ def report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
         + (f", {tools['aria2c']['version']}" if has_aria2c else "")
         + "".join(f", {name} {version_number(tools[name]['version'])}" for name in OTHER_TOOLS
                   if name in tools and name != "aria2c") + ". "
-        f"Jobs: median of {settings['runs']} runs after {settings['warmup']} warm-up round(s), "
-        "tools interleaved, unless a row says otherwise; "
+        f"Jobs: median (fastest–slowest) of {settings['runs']} runs after {settings['warmup']} warm-up round(s), "
+        "tools interleaved, unless the every-tool table shows fewer; "
         f"startup: {results['startup']['timer']}, {settings['startup_runs']} runs after "
         f"{settings['startup_warmup']} warm-ups (mean ± σ).",
         "",
@@ -831,9 +1009,10 @@ def report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
     for name, job in results["jobs"].items():
         by_tool = job["tools"]
         ours, theirs = by_tool.get("pawket"), by_tool.get("yt-dlp")
-        row(job["label"], job_cell(ours), job_cell(theirs), job_cell(by_tool.get("yt-dlp+aria2c")),
+        row(job["label"], job_cell(ours, spread=True), job_cell(theirs, spread=True),
+            job_cell(by_tool.get("yt-dlp+aria2c"), spread=True),
             verdict(speed_ratio((ours or {}).get("median_wall_s"), (theirs or {}).get("median_wall_s"))),
-            job_cell(old_jobs.get(name)))
+            job_cell(old_jobs.get(name), spread=True))
     lines += ["", "Peak memory is the largest single process in each job (for Pawket, often the yt-dlp "
               "or FFmpeg it runs); CPU covers the whole process tree:", "",
               "| Job | pawket memory | yt-dlp memory | pawket CPU | yt-dlp CPU |",
@@ -845,16 +1024,29 @@ def report(results: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
         lines.append(f"| {job['label']} | {job_cell(ours, 'median_peak_rss_bytes', measure.mebibytes)} | "
                      f"{job_cell(theirs, 'median_peak_rss_bytes', measure.mebibytes)} | "
                      f"{job_cell(ours, 'median_cpu_s', cpu)} | {job_cell(theirs, 'median_cpu_s', cpu)} |")
-    lines += every_tool_table(results) + resume_table(results.get("resume"))
+    lines += every_tool_table(results) + resume_table(results.get("resume")) + resume_table(results.get("resume_hls"))
+    lines += conditions(results)
     return "\n".join(lines) + "\n"
+
+
+def conditions(results: dict[str, Any]) -> list[str]:
+    """Load and free disk at the start and end, which explain noisy runs."""
+    machine = results.get("host", {})
+    if "load_start" not in machine:
+        return []
+    def gib(count: int | None) -> str:
+        return "?" if count is None else f"{count / 1024 ** 3:.1f} GiB"
+    return ["", f"Machine load (1-minute average) {machine['load_start']:.2f} at the start and "
+            f"{machine.get('load_end', float('nan')):.2f} at the end; free disk {gib(machine.get('disk_free_start'))} "
+            f"and {gib(machine.get('disk_free_end'))}."]
 
 
 # --- Entry point -------------------------------------------------------------
 
 
 CSV_COLUMNS = ["mode", "measured_at", "measurement", "label", "kind", "url", "tool", "runs", "succeeded",
-               "median_s", "mean_s", "stddev_s", "min_s", "max_s", "cpu_s", "peak_rss_bytes", "bytes",
-               "samples_s", "failures", "mib_per_s", "connections", "served_bytes", "stopped_at_bytes",
+               "median_s", "mean_s", "stddev_s", "min_s", "max_s", "first_byte_s", "cpu_s", "peak_rss_bytes",
+               "bytes", "samples_s", "failures", "mib_per_s", "connections", "served_bytes", "stopped_at_bytes",
                "fetched_bytes"]
 
 
@@ -891,6 +1083,7 @@ def csv_text(results: dict[str, Any]) -> str:
                 "url": job.get("url", ""), "tool": tool, "runs": summary.get("runs"),
                 "succeeded": summary.get("succeeded"), "median_s": summary.get("median_wall_s"),
                 "min_s": summary.get("min_wall_s"), "max_s": summary.get("max_wall_s"),
+                "first_byte_s": summary.get("median_first_byte_s"),
                 "cpu_s": summary.get("median_cpu_s"), "peak_rss_bytes": summary.get("median_peak_rss_bytes"),
                 "bytes": summary.get("median_output_bytes"),
                 "samples_s": " ".join(str(sample) for sample in summary.get("samples", [])),
@@ -898,10 +1091,17 @@ def csv_text(results: dict[str, Any]) -> str:
                 "mib_per_s": summary.get("mib_per_s"), "connections": summary.get("median_connections"),
                 "served_bytes": summary.get("median_served_bytes"),
             })
-    resume = results.get("resume")
+    for measurement in ("resume", "resume_hls"):
+        write_resume(writer, base, measurement, results.get(measurement))
+    return out.getvalue()
+
+
+def write_resume(writer: csv.DictWriter, base: dict[str, Any], measurement: str,
+                 resume: dict[str, Any] | None) -> None:
     for tool, summary in (resume or {}).get("tools", {}).items():
         writer.writerow({
-            **base, "measurement": "resume", "label": resume.get("label", ""), "kind": "resume",
+            **base, "measurement": measurement.replace("_", "-"), "label": resume.get("label", ""),
+            "kind": "resume",
             "url": resume.get("url", ""), "tool": tool, "runs": summary.get("runs"),
             "succeeded": summary.get("succeeded"), "median_s": summary.get("median_wall_s"),
             "min_s": summary.get("min_wall_s"), "max_s": summary.get("max_wall_s"),
@@ -912,7 +1112,6 @@ def csv_text(results: dict[str, Any]) -> str:
             "stopped_at_bytes": summary.get("median_stopped_at_bytes"),
             "fetched_bytes": summary.get("median_fetched_bytes"),
         })
-    return out.getvalue()
 
 
 def build(features: bool) -> str:
@@ -975,6 +1174,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.runs < 1 or args.warmup < 0 or args.startup_runs < 2:
         parser.error("--runs must be 1 or more, --warmup 0 or more and --startup-runs 2 or more")
     return args
+
+
+def fails_the_run(failed: list[str]) -> list[str]:
+    """Which of these `job/tool` failures make the command exit with an
+    error: Pawket's own. Another tool failing a job is a result, reported in
+    the tables, and so is Pawket failing a job that no tool can do."""
+    pairs = [(entry, *entry.split("/", 1)) for entry in failed]
+    return [entry for entry, job, tool in pairs if tool.startswith("pawket") and job not in KNOWN_GAPS]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1044,6 +1251,8 @@ def main(argv: list[str] | None = None) -> int:
                 media = fixtures.ensure(args.fixtures, setup.ffmpeg, fixtures.SMOKE if args.smoke else fixtures.FULL)
                 server = fixtures.FixtureServer(Path(media["folder"])).__enter__()
                 setup.server = server
+                if args.smoke:
+                    server.stall_s = 5  # Enough to see a tool recover, without a minute's wait in CI.
                 setup.env[FIXTURE_VARIABLE] = server.origin
                 results["fixtures"] = {key: value for key, value in media.items() if key != "folder"}
                 cases = local_cases(server.origin, media)
@@ -1054,15 +1263,24 @@ def main(argv: list[str] | None = None) -> int:
                 cases = [case for case in cases if case.name in wanted]
             results["jobs"] = measure_jobs(setup, cases, args.runs, args.warmup, work, logs,
                                            lambda line: print(line, flush=True))
-            if args.local and (not args.only or "resume" in args.only.split(",")):
+            only = set(args.only.split(",")) if args.only else None
+            if args.local and (not only or "resume" in only):
                 # 50 Mbit/s for the seconds-long smoke file, so there is a half to stop at.
                 wanted = "big-50mbit" if args.smoke else "big-500mbit"
                 case = next(case for case in big_cases(server.origin, media) if case.name == wanted)
                 results["resume"] = resume_runs(setup, case, media["files"]["big.mp4"]["bytes"], min(3, args.runs),
                                                 work, logs, lambda line: print(line, flush=True))
+            if args.local and (not only or "resume-hls" in only):
+                case = resume_hls_case(server.origin, media)
+                if args.smoke:
+                    case = replace(case, url=case.url.replace("/500mbit/", "/50mbit/"))
+                results["resume_hls"] = resume_runs(setup, case, cmaf_bytes(media, playlists=True),
+                                                    min(3, args.runs), work, logs,
+                                                    lambda line: print(line, flush=True))
         finally:
             if server:
                 server.__exit__(None, None, None)
+            results["host"].update(conditions_now("end", work))
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     text = report(results)
     (output / "results.md").write_text(text)
@@ -1070,12 +1288,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{text}\nWrote {output / 'results.json'}, results.md and results.csv")
     failed = [f"{name}/{tool}" for name, job in results["jobs"].items()
               for tool, summary in job["tools"].items() if summary["succeeded"] < summary["runs"]]
-    failed += [f"resume/{tool}" for tool, summary in results.get("resume", {}).get("tools", {}).items()
-               if summary["succeeded"] < summary["runs"]]
+    for measurement in ("resume", "resume_hls"):
+        failed += [f"{measurement}/{tool}" for tool, summary in results.get(measurement, {}).get("tools", {}).items()
+                   if summary["succeeded"] < summary["runs"]]
     if failed:
         print(f"Some runs failed: {', '.join(failed)}. Logs are in {logs}.", file=sys.stderr)
-        return 1
-    return 0
+    return 1 if fails_the_run(failed) else 0
 
 
 if __name__ == "__main__":

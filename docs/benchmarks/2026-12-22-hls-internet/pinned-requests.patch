@@ -1,0 +1,49 @@
+--- a/crates/pawket-core/src/hls/fetch.rs
++++ b/crates/pawket-core/src/hls/fetch.rs
+@@ -33,7 +33,9 @@
+ 
+ /// Pieces at once: to start with, and at most. Separate sound is a fraction
+ /// of the bytes and gets half as many.
++#[allow(dead_code)]
+ const START: usize = 8;
++#[allow(dead_code)]
+ const MOST: usize = 16;
+ const RETRIES: u32 = 5;
+ /// The longest pause between tries, and the shortest after a server says it
+@@ -50,6 +52,17 @@
+ const KEY_LIMIT: u64 = 1024;
+ /// A piece this many times slower than usual is asked for again.
+ const CRAWL: f64 = 4.0;
++
++/// TEST ONLY: requests at once, exactly. No growth, and a hard cap on every
++/// media request of the save, second copies of slow pieces included.
++fn pin() -> usize {
++    static PIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *PIN.get_or_init(|| std::env::var("PAWKET_PIN").expect("PAWKET_PIN").parse().expect("a number"))
++}
++fn cap() -> &'static tokio::sync::Semaphore {
++    static CAP: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
++    CAP.get_or_init(|| tokio::sync::Semaphore::new(pin()))
++}
+ 
+ /// How long to wait for what.
+ #[derive(Clone, Copy, Debug)]
+@@ -321,6 +334,7 @@
+     /// One request. A server that ignores the range and sends the whole
+     /// file has the wanted bytes cut out of it.
+     async fn read(&self, part: &Part, flow: &AtomicU64, received: &AtomicU64) -> Result<Vec<u8>> {
++        let _slot = cap().acquire().await.expect("never closed");
+         let started = Instant::now();
+         let fetched = self
+             .connections
+@@ -436,8 +450,8 @@
+     /// For a track that gets one part in `share` of the usual connections.
+     fn new(share: usize) -> Self {
+         Self {
+-            current: START / share,
+-            most: MOST / share,
++            current: (pin() / share).max(1),
++            most: (pin() / share).max(1),
+             best: 0.0,
+             growing: true,
+             since: Instant::now(),

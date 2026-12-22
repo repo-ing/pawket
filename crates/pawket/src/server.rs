@@ -108,6 +108,8 @@ pub fn capabilities(engine: &Engine) -> Value {
     let providers: Vec<&str> = pawket_core::PROVIDERS
         .iter()
         .copied()
+        // Joining a stream's pieces takes FFmpeg.
+        .filter(|name| can_convert || !["hls", "soundcloud"].contains(name))
         .chain(ytdlp.as_ref().map(|_| "ytdlp"))
         .collect();
     let unsupported: &[&str] = match (ytdlp.is_some(), youtube_preview) {
@@ -120,9 +122,12 @@ pub fn capabilities(engine: &Engine) -> Value {
     } else {
         &[]
     };
-    let mut notes = vec!["Original formats preserve source bytes. A configured FFmpeg enables explicit conversion of supported sources.", "HTML support covers video, audio, source, and direct Open Graph media.", "X posts: progressive MP4 variants, GIFs (labelled video-only, no audio) and original photos via X's public embed endpoint.", "The opt-in YouTube preview only handles usable direct URLs from the public player response. Encrypted media, HLS, DASH and live streams are outside this build’s download support."];
+    let mut notes = vec!["Original formats preserve source bytes. A configured FFmpeg enables explicit conversion of supported sources.", "HTML support covers video, audio, source, and direct Open Graph media.", "X posts: progressive MP4 variants, GIFs (labelled video-only, no audio) and original photos via X's public embed endpoint.", "The opt-in YouTube preview only handles usable direct URLs from the public player response. Encrypted media, HLS, DASH and live streams from YouTube are outside this preview."];
+    if can_convert {
+        notes.push("Links to HLS playlists (.m3u8) and SoundCloud tracks are saved by Pawket’s own engine. When it can’t read a stream, a configured yt-dlp saves it instead and the result’s note says so. DRM and live streams are refused.");
+    }
     if ytdlp.is_some() {
-        notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud and its other supported sites, including HLS/DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");
+        notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud playlists and its other supported sites, including their HLS and DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");
     }
     if let Some(source) = engine.cookies_kind() {
         notes.push(if source == "file" {
@@ -137,7 +142,7 @@ pub fn capabilities(engine: &Engine) -> Value {
         "ytdlp_version": ytdlp,
         "playlists": ytdlp.is_some(),
         "accounts": engine.cookies_kind(),
-        "streaming_formats": ytdlp.is_some(),
+        "streaming_formats": ytdlp.is_some() || can_convert,
         "unsupported_providers": unsupported,
         "preview_providers": preview,
         "surfaces": ["web", "chrome_wasm", "cli", "mcp_stdio", "http_api"],
@@ -723,7 +728,13 @@ async fn download(
     };
     let id = Uuid::new_v4().simple().to_string();
     match perform_download(&state, &id, &info, &format, &Progress::default()).await {
-        Ok((result, url)) => Json(json!({"id":id,"filename":result.filename,"bytes":result.bytes,"url":url,"source_url":result.source_url})).into_response(),
+        Ok((result, url)) => {
+            let mut body = json!({"id":id,"filename":result.filename,"bytes":result.bytes,"url":url,"source_url":result.source_url});
+            if let Some(note) = result.note {
+                body["note"] = note.into();
+            }
+            Json(body).into_response()
+        }
         Err(error) => api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code(), error),
     }
 }
@@ -1020,6 +1031,7 @@ async fn publish_job(
     result: &DownloadResult,
     staged: StagedFile,
 ) -> Result<bool, StoreError> {
+    state.jobs.annotate(run, result.note.as_deref());
     if let Some((temporary, folder)) = staged {
         let name = available_filename(&folder, &result.filename)?;
         let path = folder.join(&name);
@@ -2061,6 +2073,7 @@ mod tests {
             path: source.to_string_lossy().into(),
             bytes: 5,
             source_url: "https://example.com/watch".into(),
+            note: None,
         };
         let temporary = tempfile::NamedTempFile::new_in(destination.path()).unwrap();
         std::fs::copy(&source, temporary.path()).unwrap();
@@ -2158,6 +2171,7 @@ mod tests {
             path: temporary.path().to_string_lossy().into(),
             bytes: 9,
             source_url: "https://example.com/watch".into(),
+            note: None,
         };
         assert!(publish_job(
             &state,

@@ -1,0 +1,13 @@
+mode,measured_at,measurement,label,kind,url,tool,runs,succeeded,median_s,mean_s,stddev_s,min_s,max_s,first_byte_s,cpu_s,peak_rss_bytes,bytes,samples_s,failures,mib_per_s,connections,served_bytes,stopped_at_bytes,fetched_bytes
+local,2026-12-22T21:42:42+00:00,program-size,Program on disk,footprint,,pawket,,,,,,,,,,,10917344,,,,,,,
+local,2026-12-22T21:42:42+00:00,program-size,Program on disk,footprint,,yt-dlp,,,,,,,,,,,136113369,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-version,Start: --version,startup,,pawket,,,0.0019388340000000002,0.0019659918,6.531562538703896e-05,0.001906375,0.0020683330000000003,,,,,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-version,Start: --version,startup,,yt-dlp,,,0.194188084,0.1944096252,0.0008524594825008974,0.193738083,0.195837542,,,,,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-help,Start: --help,startup,,pawket,,,0.0019455000000000002,0.0019501497999999998,2.4996173431147376e-05,0.0019239160000000001,0.001989625,,,,,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-help,Start: --help,startup,,yt-dlp,,,0.199085541,0.1994189916,0.0005029436529754544,0.19903320800000002,0.20001525,,,,,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-version-memory,Peak memory: --version,startup,,pawket,,,,,,,,,,3375104,,,,,,,,
+local,2026-12-22T21:42:42+00:00,startup-version-memory,Peak memory: --version,startup,,yt-dlp,,,,,,,,,,63324160,,,,,,,,
+local,2026-12-22T21:42:42+00:00,big-hls-50mbit,"1000.6 MiB from HLS (CMAF, 2 s segments), 50 Mbit/s per connection",mp4,http://127.0.0.1:53462/50mbit/cmaf/master.m3u8,pawket,3,3,11.1126,,,11.1083,11.3219,0.0097,4.5,97173504,1049696895,11.3219 11.1083 11.1126,,90.08413591534728,21,1049323677,,
+local,2026-12-22T21:42:42+00:00,big-hls-50mbit,"1000.6 MiB from HLS (CMAF, 2 s segments), 50 Mbit/s per connection",mp4,http://127.0.0.1:53462/50mbit/cmaf/master.m3u8,yt-dlp,3,3,174.9763,,,173.6499,175.6441,0.435,12.29,92160000,1049696895,175.6441 174.9763 173.6499,,5.721168917006978,2,1049373102,,
+local,2026-12-22T21:42:42+00:00,big-hls-50mbit,"1000.6 MiB from HLS (CMAF, 2 s segments), 50 Mbit/s per connection",mp4,http://127.0.0.1:53462/50mbit/cmaf/master.m3u8,vsd,3,3,36.3751,,,36.3327,36.4094,0.0333,6.56,71221248,1049696895,36.3751 36.4094 36.3327,,27.520720734043014,5,1049325215,,
+local,2026-12-22T21:42:42+00:00,big-hls-50mbit,"1000.6 MiB from HLS (CMAF, 2 s segments), 50 Mbit/s per connection",mp4,http://127.0.0.1:53462/50mbit/cmaf/master.m3u8,N_m3u8DL-RE,3,3,22.7618,,,22.751,22.7642,0.045,15.9,37355520,1049696975,22.751 22.7618 22.7642,,43.98022322781298,8,1049323677,,

@@ -17,6 +17,7 @@ mod worker;
 pub use cookies::CookieSource;
 pub(crate) use offer::{single, Abilities, Track};
 pub(crate) use parse::{MAX_ENTRIES, PROVIDER};
+pub(crate) use select::{is_item, plan};
 
 use crate::captions::MAX_CAPTION_BYTES;
 use crate::{
@@ -483,6 +484,11 @@ pub(crate) async fn download_with_options(
         if let Some(ffmpeg) = ffmpeg {
             command.arg("--ffmpeg-location").arg(ffmpeg);
         }
+        if info.provider == crate::hls::PROVIDER {
+            // yt-dlp leaves out pieces it can't fetch and calls the save a
+            // success; an error beats a file with a hole in it.
+            command.arg("--abort-on-unavailable-fragments");
+        }
         if skips_look_up(format, info) {
             command.args([
                 "--match-filter",
@@ -580,16 +586,7 @@ pub(crate) async fn download_with_options(
     let path = storage::commit_temporary(&file, directory, &title, &extension).await?;
     // `work` is removed on drop; the committed hard link keeps the file.
     drop(work);
-    Ok(DownloadResult {
-        filename: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path: path.to_string_lossy().into_owned(),
-        bytes,
-        source_url: info.source_url.clone(),
-    })
+    Ok(DownloadResult::new(&path, bytes, &info.source_url))
 }
 
 /// Whether a format ID spells out its own yt-dlp selection (such as

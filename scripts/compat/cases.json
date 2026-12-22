@@ -286,17 +286,44 @@
       }
     },
     {
+      "id": "hls-encrypted",
+      "provider": "HLS link",
+      "situation": "AES-128 video with sound",
+      "url": "https://playertest.longtailvideo.com/adaptive/oceans_aes/oceans_aes.m3u8",
+      "requires": [
+        "ffmpeg"
+      ],
+      "expect": {
+        "route": [
+          "hls"
+        ],
+        "kinds": [
+          "video"
+        ]
+      },
+      "save": {
+        "pick": "first",
+        "streams": [
+          "video",
+          "audio"
+        ],
+        "seconds": [
+          117,
+          119
+        ]
+      }
+    },
+    {
       "id": "soundcloud-track",
       "provider": "SoundCloud",
       "situation": "Audio track",
       "url": "https://soundcloud.com/ethmusic/lostin-powers-she-so-heavy",
       "requires": [
-        "yt-dlp",
         "ffmpeg"
       ],
       "expect": {
         "route": [
-          "ytdlp"
+          "soundcloud"
         ],
         "kinds": [
           "audio"

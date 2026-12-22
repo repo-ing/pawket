@@ -1,0 +1,956 @@
+{
+  "mode": "live",
+  "measured_at": "2026-12-18T05:42:25+00:00",
+  "host": {
+    "os": "Darwin",
+    "release": "25.5.0",
+    "machine": "arm64",
+    "cpu": "Apple M3",
+    "cores": 8,
+    "python": "3.14.5",
+    "os_version": "26.5",
+    "model": "Mac15,13",
+    "memory_bytes": 17179869184,
+    "load_start": 2.49,
+    "disk_free_start": 5592743936,
+    "load_end": 3.12,
+    "disk_free_end": 5570584576
+  },
+  "tools": {
+    "pawket": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket-2c7befe",
+      "bytes": 10259184,
+      "kind": "single executable"
+    },
+    "yt-dlp": {
+      "version": "2026.12.12",
+      "path": "yt-dlp_macos",
+      "bytes": 136113369,
+      "kind": "standalone build, Python included"
+    },
+    "ffmpeg": {
+      "version": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "path": "/opt/homebrew/Cellar/ffmpeg/9.0.2_1/bin/ffmpeg"
+    },
+    "aria2c": {
+      "version": "aria2 version 1.37.0",
+      "path": "/opt/homebrew/Cellar/aria2/1.37.0_1/bin/aria2c"
+    },
+    "curl": {
+      "version": "curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.68.1",
+      "path": "/usr/bin/curl"
+    },
+    "lux": {
+      "version": "lux: version 0.24.1, A fast and simple video downloader.",
+      "path": "bin/lux"
+    },
+    "hyperfine": {
+      "version": "hyperfine 1.20.0",
+      "path": "bin/hyperfine"
+    }
+  },
+  "settings": {
+    "runs": 5,
+    "warmup": 1,
+    "startup_runs": 20,
+    "startup_warmup": 3,
+    "smoke": false,
+    "pawket_flags": [
+      "--no-detect",
+      "--no-yt-dlp-update",
+      "--yt-dlp-dir <scratch>"
+    ],
+    "ytdlp_flags": [
+      "--ignore-config",
+      "--no-warnings",
+      "--no-playlist",
+      "--no-progress"
+    ],
+    "other_flags": {
+      "aria2c": [
+        "--no-conf",
+        "--auto-save-interval=10",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--http-accept-gzip=true",
+        "--file-allocation=none",
+        "-x16",
+        "-j16",
+        "-s16",
+        "--min-split-size",
+        "1M",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false"
+      ],
+      "curl": [
+        "-sS",
+        "--fail"
+      ],
+      "lux": [
+        "-m"
+      ],
+      "vsd": [
+        "save",
+        "-o <file>",
+        "-d <folder>"
+      ],
+      "N_m3u8DL-RE": [
+        "--auto-select",
+        "-M",
+        "format=mp4"
+      ]
+    }
+  },
+  "startup": {
+    "timer": "hyperfine",
+    "version": {
+      "pawket": {
+        "mean": 0.0019907706500000002,
+        "stddev": 0.00010061558842774082,
+        "median": 0.0019765,
+        "min": 0.001861833,
+        "max": 0.0022065410000000002
+      },
+      "yt-dlp": {
+        "mean": 0.2038320793,
+        "stddev": 0.001822794010618923,
+        "median": 0.20381220850000004,
+        "min": 0.19993375000000002,
+        "max": 0.20862987500000002
+      }
+    },
+    "help": {
+      "pawket": {
+        "mean": 0.0020373165499999995,
+        "stddev": 8.399894337021844e-05,
+        "median": 0.0020072915,
+        "min": 0.001909291,
+        "max": 0.0021975000000000002
+      },
+      "yt-dlp": {
+        "mean": 0.21282037085,
+        "stddev": 0.009911520473120378,
+        "median": 0.2080953335,
+        "min": 0.20521545900000002,
+        "max": 0.23801575000000003
+      }
+    },
+    "peak_rss_bytes": {
+      "pawket": 3244032,
+      "yt-dlp": 64045056
+    }
+  },
+  "jobs": {
+    "inspect-youtube": {
+      "label": "YouTube catalogue look-up (Pawket lists choices, resolves no stream URL)",
+      "kind": "inspect",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": null,
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.3745,
+            2.7833,
+            2.7597,
+            3.6973,
+            3.0916
+          ],
+          "median_wall_s": 2.7833,
+          "median_cpu_s": 1.54,
+          "median_peak_rss_bytes": 381108224,
+          "median_output_bytes": 644618,
+          "min_wall_s": 2.3745,
+          "max_wall_s": 3.6973,
+          "mib_per_s": 0.22087293158953905
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.1652,
+            0.8213,
+            0.7471,
+            0.74,
+            0.7246
+          ],
+          "median_wall_s": 0.7471,
+          "median_cpu_s": 0.01,
+          "median_peak_rss_bytes": 18268160,
+          "median_output_bytes": 8973,
+          "min_wall_s": 0.7246,
+          "max_wall_s": 1.1652,
+          "mib_per_s": 0.011454048509052713
+        }
+      }
+    },
+    "stream-youtube": {
+      "label": "YouTube: until a playable 1080p stream is resolved (its first bytes arrive)",
+      "kind": "stream",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.9176,
+            3.0122,
+            2.7538,
+            2.8601,
+            2.9853
+          ],
+          "median_wall_s": 2.9176,
+          "min_wall_s": 2.7538,
+          "max_wall_s": 3.0122
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            3.1209,
+            2.7735,
+            3.1298,
+            3.0465,
+            3.0887
+          ],
+          "median_wall_s": 3.0887,
+          "min_wall_s": 2.7735,
+          "max_wall_s": 3.1298
+        }
+      }
+    },
+    "inspect-file": {
+      "label": "Look up a 1080p MP4 file",
+      "kind": "inspect",
+      "url": "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
+      "pawket_format": null,
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.7578,
+            0.7889,
+            0.7365,
+            0.7731,
+            0.7361
+          ],
+          "median_wall_s": 0.7578,
+          "median_cpu_s": 0.49,
+          "median_peak_rss_bytes": 84901888,
+          "median_output_bytes": 2875,
+          "min_wall_s": 0.7361,
+          "max_wall_s": 0.7889,
+          "mib_per_s": 0.0036181230663340836
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.2245,
+            0.2273,
+            0.2327,
+            0.2696,
+            0.2327
+          ],
+          "median_wall_s": 0.2327,
+          "median_cpu_s": 0.0,
+          "median_peak_rss_bytes": 13402112,
+          "median_output_bytes": 3782,
+          "min_wall_s": 0.2245,
+          "max_wall_s": 0.2696,
+          "mib_per_s": 0.015499769078850183
+        }
+      }
+    },
+    "mp3-youtube": {
+      "label": "YouTube to MP3 128 kbps (2:30)",
+      "kind": "mp3",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-mp3-128",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.6406,
+            4.4223,
+            4.4486,
+            4.5099,
+            4.5422
+          ],
+          "median_wall_s": 4.5099,
+          "median_first_byte_s": 2.8559,
+          "median_cpu_s": 3.4,
+          "median_peak_rss_bytes": 385810432,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.4223,
+          "max_wall_s": 4.6406,
+          "mib_per_s": 0.5080062943014084
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            14.4593,
+            14.6306,
+            14.627,
+            14.6237,
+            14.7217
+          ],
+          "median_wall_s": 14.627,
+          "median_first_byte_s": 2.8694,
+          "median_cpu_s": 3.51,
+          "median_peak_rss_bytes": 393691136,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 14.4593,
+          "max_wall_s": 14.7217,
+          "mib_per_s": 0.15663209042660298
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.6884,
+            4.4863,
+            4.7591,
+            4.3986,
+            4.9338
+          ],
+          "median_wall_s": 4.6884,
+          "median_first_byte_s": 3.1091,
+          "median_cpu_s": 3.44,
+          "median_peak_rss_bytes": 392855552,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.3986,
+          "max_wall_s": 4.9338,
+          "mib_per_s": 0.48866512811831797
+        }
+      }
+    },
+    "mp3-youtube-quick": {
+      "label": "YouTube to MP3 128 kbps, Pawket's quick MP3 (`--format mp3`)",
+      "kind": "mp3",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "mp3",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.5172,
+            4.3269,
+            4.4648,
+            4.3782,
+            4.3233
+          ],
+          "median_wall_s": 4.3782,
+          "median_first_byte_s": 2.6922,
+          "median_cpu_s": 3.4,
+          "median_peak_rss_bytes": 396328960,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 4.3233,
+          "max_wall_s": 4.5172,
+          "mib_per_s": 0.5232875580535202
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            14.5811,
+            15.499,
+            14.5519,
+            14.6823,
+            14.5671
+          ],
+          "median_wall_s": 14.5811,
+          "median_first_byte_s": 2.908,
+          "median_cpu_s": 3.48,
+          "median_peak_rss_bytes": 399654912,
+          "median_output_bytes": 2402348,
+          "min_wall_s": 14.5519,
+          "max_wall_s": 15.499,
+          "mib_per_s": 0.1571251542524173
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            2.9925,
+            3.4624,
+            3.0147,
+            2.8811,
+            3.222
+          ],
+          "median_wall_s": 3.0147,
+          "median_first_byte_s": 2.4458,
+          "median_cpu_s": 1.47,
+          "median_peak_rss_bytes": 44122112,
+          "median_output_bytes": 2402304,
+          "min_wall_s": 2.8811,
+          "max_wall_s": 3.4624,
+          "mib_per_s": 0.7599481291670813
+        }
+      }
+    },
+    "mp4-youtube": {
+      "label": "YouTube to 1080p MP4 (2:30, ~38 MiB)",
+      "kind": "mp4",
+      "url": "https://www.youtube.com/watch?v=SkVqJ1SGeL0",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.7402,
+            4.5853,
+            4.6102,
+            5.1974,
+            4.6089
+          ],
+          "median_wall_s": 4.6102,
+          "median_first_byte_s": 2.9505,
+          "median_cpu_s": 1.76,
+          "median_peak_rss_bytes": 396967936,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 4.5853,
+          "max_wall_s": 5.1974,
+          "mib_per_s": 8.283609278801647
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            15.8557,
+            15.7474,
+            15.732,
+            15.6114,
+            15.8661
+          ],
+          "median_wall_s": 15.7474,
+          "median_first_byte_s": 2.9373,
+          "median_cpu_s": 2.01,
+          "median_peak_rss_bytes": 395509760,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 15.6114,
+          "max_wall_s": 15.8661,
+          "mib_per_s": 2.4251048107707525
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            4.1948,
+            4.2417,
+            6.5547,
+            5.4611,
+            4.6846
+          ],
+          "median_wall_s": 4.6846,
+          "median_first_byte_s": 2.9299,
+          "median_cpu_s": 1.82,
+          "median_peak_rss_bytes": 396935168,
+          "median_output_bytes": 40044169,
+          "min_wall_s": 4.1948,
+          "max_wall_s": 6.5547,
+          "mib_per_s": 8.152050441261014
+        }
+      }
+    },
+    "mp4-file": {
+      "label": "1080p MP4 file (0:52, 14 MiB)",
+      "kind": "mp4",
+      "url": "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
+      "pawket_format": "original",
+      "transport": "file",
+      "runs": 5,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.3391,
+            1.5345,
+            1.6556,
+            1.3177,
+            1.4537
+          ],
+          "median_wall_s": 1.4537,
+          "median_first_byte_s": 0.9429,
+          "median_cpu_s": 0.52,
+          "median_peak_rss_bytes": 98189312,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.3177,
+          "max_wall_s": 1.6556,
+          "mib_per_s": 9.59220676824923
+        },
+        "yt-dlp+aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.5636,
+            1.7829,
+            1.7263,
+            1.6952,
+            1.8267
+          ],
+          "median_wall_s": 1.7263,
+          "median_first_byte_s": 1.0245,
+          "median_cpu_s": 0.62,
+          "median_peak_rss_bytes": 85000192,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.5636,
+          "max_wall_s": 1.8267,
+          "mib_per_s": 8.077501580839893
+        },
+        "aria2c": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.8603,
+            0.9695,
+            0.95,
+            0.9655,
+            0.825
+          ],
+          "median_wall_s": 0.95,
+          "median_first_byte_s": 0.2575,
+          "median_cpu_s": 0.09,
+          "median_peak_rss_bytes": 21217280,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.825,
+          "max_wall_s": 0.9695,
+          "mib_per_s": 14.678095767372534
+        },
+        "curl": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            0.6698,
+            0.6965,
+            0.8197,
+            0.714,
+            0.5648
+          ],
+          "median_wall_s": 0.6965,
+          "median_first_byte_s": 0.2339,
+          "median_cpu_s": 0.11,
+          "median_peak_rss_bytes": 7716864,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.5648,
+          "max_wall_s": 0.8197,
+          "mib_per_s": 20.020374700651697
+        },
+        "lux": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.3881,
+            1.4083,
+            2.3308,
+            1.4705,
+            1.5189
+          ],
+          "median_wall_s": 1.4705,
+          "median_first_byte_s": 0.5374,
+          "median_cpu_s": 0.25,
+          "median_peak_rss_bytes": 29704192,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 1.3881,
+          "max_wall_s": 2.3308,
+          "mib_per_s": 9.482618822852029
+        },
+        "pawket": {
+          "runs": 5,
+          "succeeded": 5,
+          "failures": [],
+          "samples": [
+            1.1052,
+            1.079,
+            1.3061,
+            1.092,
+            0.9692
+          ],
+          "median_wall_s": 1.092,
+          "median_first_byte_s": 0.4232,
+          "median_cpu_s": 0.08,
+          "median_peak_rss_bytes": 17924096,
+          "median_output_bytes": 14621544,
+          "min_wall_s": 0.9692,
+          "max_wall_s": 1.3061,
+          "mib_per_s": 12.769405658428484
+        }
+      }
+    },
+    "mp4-x": {
+      "label": "X post to 1080p MP4 (1:07)",
+      "kind": "mp4",
+      "url": "https://x.com/nasa/status/2039473910987534599",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.7628,
+            3.4493,
+            3.5459
+          ],
+          "median_wall_s": 3.4493,
+          "median_first_byte_s": 0.7459,
+          "median_cpu_s": 0.86,
+          "median_peak_rss_bytes": 85540864,
+          "median_output_bytes": 13935130,
+          "min_wall_s": 2.7628,
+          "max_wall_s": 3.5459,
+          "mib_per_s": 3.8528326259769305
+        },
+        "yt-dlp+aria2c": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.8168,
+            2.6716,
+            3.0054
+          ],
+          "median_wall_s": 3.0054,
+          "median_first_byte_s": 0.8436,
+          "median_cpu_s": 0.95,
+          "median_peak_rss_bytes": 85524480,
+          "median_output_bytes": 13935130,
+          "min_wall_s": 2.6716,
+          "max_wall_s": 3.8168,
+          "mib_per_s": 4.421899107201114
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            1.7944,
+            1.9418,
+            2.1075
+          ],
+          "median_wall_s": 1.9418,
+          "median_first_byte_s": 0.853,
+          "median_cpu_s": 0.85,
+          "median_peak_rss_bytes": 85786624,
+          "median_output_bytes": 13935130,
+          "min_wall_s": 1.7944,
+          "max_wall_s": 2.1075,
+          "mib_per_s": 6.843946635483689
+        }
+      }
+    },
+    "mp4-tiktok": {
+      "label": "TikTok video to MP4, tallest up to 1080p: 1024p portrait (2:01)",
+      "kind": "mp4",
+      "url": "https://www.tiktok.com/@nasa/video/7689547576265149710",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.877,
+            3.6997,
+            2.8601
+          ],
+          "median_wall_s": 3.6997,
+          "median_first_byte_s": 1.6346,
+          "median_cpu_s": 0.61,
+          "median_peak_rss_bytes": 94158848,
+          "median_output_bytes": 6297343,
+          "min_wall_s": 2.8601,
+          "max_wall_s": 3.877,
+          "mib_per_s": 1.6232706113200215
+        },
+        "yt-dlp+aria2c": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.1417,
+            3.4203,
+            3.1101
+          ],
+          "median_wall_s": 3.1417,
+          "median_first_byte_s": 1.9281,
+          "median_cpu_s": 0.68,
+          "median_peak_rss_bytes": 91242496,
+          "median_output_bytes": 6297343,
+          "min_wall_s": 3.1101,
+          "max_wall_s": 3.4203,
+          "mib_per_s": 1.911581080529867
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.6318,
+            2.2628,
+            3.5097
+          ],
+          "median_wall_s": 2.6318,
+          "median_first_byte_s": 1.6256,
+          "median_cpu_s": 0.62,
+          "median_peak_rss_bytes": 91324416,
+          "median_output_bytes": 6297343,
+          "min_wall_s": 2.2628,
+          "max_wall_s": 3.5097,
+          "mib_per_s": 2.2819417435598006
+        }
+      }
+    },
+    "mp4-instagram": {
+      "label": "Instagram reel to MP4, tallest up to 1080p: 960p portrait",
+      "kind": "mp4",
+      "url": "https://www.instagram.com/reel/DWhqiudAoQr/",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.4686,
+            2.6314,
+            2.3969
+          ],
+          "median_wall_s": 2.4686,
+          "median_first_byte_s": 2.2216,
+          "median_cpu_s": 0.48,
+          "median_peak_rss_bytes": 89178112,
+          "median_output_bytes": 2081879,
+          "min_wall_s": 2.3969,
+          "max_wall_s": 2.6314,
+          "mib_per_s": 0.8042755133134276
+        },
+        "yt-dlp+aria2c": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.5681,
+            2.7975,
+            2.3785
+          ],
+          "median_wall_s": 2.5681,
+          "median_first_byte_s": 2.1899,
+          "median_cpu_s": 0.53,
+          "median_peak_rss_bytes": 85393408,
+          "median_output_bytes": 2081879,
+          "min_wall_s": 2.3785,
+          "max_wall_s": 2.7975,
+          "mib_per_s": 0.7731141825339852
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.588,
+            2.59,
+            2.4794
+          ],
+          "median_wall_s": 2.588,
+          "median_first_byte_s": 2.2127,
+          "median_cpu_s": 0.49,
+          "median_peak_rss_bytes": 87703552,
+          "median_output_bytes": 2081879,
+          "min_wall_s": 2.4794,
+          "max_wall_s": 2.59,
+          "mib_per_s": 0.7671694482865252
+        }
+      }
+    },
+    "mp4-twitch": {
+      "label": "Twitch clip to MP4, 720p (0:48)",
+      "kind": "mp4",
+      "url": "https://www.twitch.tv/nasa/clip/FitSnappyCaribouPhilosoraptor-F7IcTqcQWY2V9SrX",
+      "pawket_format": "ytdlp-1080p",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            1.5982,
+            1.6844,
+            2.3162
+          ],
+          "median_wall_s": 1.6844,
+          "median_first_byte_s": 0.9195,
+          "median_cpu_s": 0.48,
+          "median_peak_rss_bytes": 98795520,
+          "median_output_bytes": 24618790,
+          "min_wall_s": 1.5982,
+          "max_wall_s": 2.3162,
+          "mib_per_s": 13.938677109949552
+        },
+        "yt-dlp+aria2c": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.0935,
+            2.1127,
+            2.2012
+          ],
+          "median_wall_s": 2.1127,
+          "median_first_byte_s": 1.0639,
+          "median_cpu_s": 0.62,
+          "median_peak_rss_bytes": 83984384,
+          "median_output_bytes": 24618790,
+          "min_wall_s": 2.0935,
+          "max_wall_s": 2.2012,
+          "mib_per_s": 11.112939709376166
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            1.7656,
+            1.6261,
+            2.0444
+          ],
+          "median_wall_s": 1.7656,
+          "median_first_byte_s": 0.967,
+          "median_cpu_s": 0.51,
+          "median_peak_rss_bytes": 96436224,
+          "median_output_bytes": 24618790,
+          "min_wall_s": 1.6261,
+          "max_wall_s": 2.0444,
+          "mib_per_s": 13.297636907566279
+        }
+      }
+    },
+    "mp3-soundcloud": {
+      "label": "SoundCloud track to MP3 128 kbps (3:01)",
+      "kind": "mp3",
+      "url": "https://soundcloud.com/nasa/searching-for-impact-flashes",
+      "pawket_format": "ytdlp-mp3-128",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.2988,
+            3.0934,
+            3.0981
+          ],
+          "median_wall_s": 3.0981,
+          "median_first_byte_s": 1.1142,
+          "median_cpu_s": 2.06,
+          "median_peak_rss_bytes": 84361216,
+          "median_output_bytes": 2895387,
+          "min_wall_s": 3.0934,
+          "max_wall_s": 3.2988,
+          "mib_per_s": 0.8912740770009177
+        },
+        "yt-dlp+aria2c": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.2811,
+            3.4373,
+            3.3797
+          ],
+          "median_wall_s": 3.3797,
+          "median_first_byte_s": 1.255,
+          "median_cpu_s": 2.14,
+          "median_peak_rss_bytes": 84377600,
+          "median_output_bytes": 2895387,
+          "min_wall_s": 3.2811,
+          "max_wall_s": 3.4373,
+          "mib_per_s": 0.8170122253325866
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.7473,
+            3.2341,
+            3.015
+          ],
+          "median_wall_s": 3.2341,
+          "median_first_byte_s": 1.5195,
+          "median_cpu_s": 2.11,
+          "median_peak_rss_bytes": 83214336,
+          "median_output_bytes": 2895246,
+          "min_wall_s": 3.015,
+          "max_wall_s": 3.7473,
+          "mib_per_s": 0.8537527441569307
+        }
+      }
+    }
+  }
+}

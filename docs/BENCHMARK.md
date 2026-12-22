@@ -1,8 +1,58 @@
 # Benchmark results and reproduction
 
+## HLS engine (December 22, 2026)
+
+Pawket now saves HLS links and SoundCloud tracks with its own engine; until now it handed them to yt-dlp. "pawket before" is `main` with none of this work (0.3.8 plus parallel downloads of direct files); "pawket" is commit `c54e842`. Every saved file had to pass the same checks as the other tools' files: container, height, length, and the same video and audio packets as the source.
+
+**What made it faster**:
+
+- **No second program to start.** yt-dlp spends about 0.43 s starting up and reading the playlist before it asks for the first segment. Pawket asks for it about 8 ms after it starts.
+- **Many segments at once.** 8 connections to a host for the picture and 4 for separate sound, more while that makes it faster (up to 16 and 8).
+- **Joining while downloading.** FFmpeg reads the segments as they arrive, so the MP4, or the MP3, is nearly done when the last segment lands.
+
+**Offline** (medians of 5 interleaved runs after a warm-up; 3 runs without one for the failing segments, the capped 1000.6 MiB stream and the stopped save):
+
+| Job | pawket before | pawket | yt-dlp | vsd | N_m3u8DL-RE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p MP4 from HLS, video and audio joined | 737.2 ms | **109.9 ms** | 747.0 ms | 212.6 ms | 234.8 ms |
+| 1080p MP4 from HLS, fMP4 segments | 729.5 ms | **94.8 ms** | 726.2 ms | 203.6 ms | 200.1 ms |
+| 1080p MP4 from HLS, AES-128 encrypted | 870.9 ms | **111.3 ms** | 886.8 ms | 208.0 ms | 272.5 ms |
+| 1080p MP4 from HLS, byte ranges of one file | 732.9 ms | **119.5 ms** | 745.5 ms | 208.6 ms | 229.7 ms |
+| Segments that each fail once (503, cut off, one 60 s stall) | – | **1.67 s** | 40.84 s | failed | 48.19 s |
+| 1000.6 MiB, uncapped | – | **1.04 s** | 4.42 s | 2.58 s | 1.96 s |
+| 1000.6 MiB, 50 Mbit/s per connection | – | **11.11 s** | 174.98 s | 36.38 s | 22.76 s |
+| 1000.6 MiB stopped at half: the second run | – | **1.05 s** | 12.52 s (2 of 3 left a second file) | 4.10 s | 2.51 s |
+| The same: bytes sent in all | – | 1.06× | **1.00×** | **1.00×** | 1.01× |
+| Look up a 1080p HLS stream | 465.8 ms | **6.7 ms** | 463.6 ms | – | – |
+
+**Live**: a SoundCloud track (3:01) to a 128 kbps MP3 took 2.45 s, against 3.32 s for yt-dlp and 2.78 s for Pawket before (medians of 5 interleaved runs).
+
+**HLS over the internet, with equal requests.** The offline jobs measure the tools; over the internet the line is most of the time. Three public test streams, on a line of about 400 Mbit/s, with every tool held to the same number of media requests at once. Medians (fastest–slowest) of 5 interleaved runs:
+
+| Stream | Requests | pawket | vsd | N_m3u8DL-RE |
+| --- | ---: | ---: | ---: | ---: |
+| 720p TS (Mux, 169 MiB) | 8 | 3.12 s (2.85–3.30) | 3.53 s (3.31–4.15) | 4.13 s (3.49–4.66) |
+| 528p TS, AES-128 (JW Player, 31 MiB) | 8 | 0.92 s (0.75–1.51) | 0.92 s (0.86–2.65) | 1.52 s (1.28–1.85) |
+| 432p fMP4, separate audio (Apple, 91 MiB) | 8 | **2.91 s** (2.69–3.34) | 4.29 s (3.65–4.49) | 4.28 s (3.57–5.65) |
+| 720p TS (Mux, 169 MiB) | 16 | 3.43 s (3.13–4.09) | 3.62 s (3.48–3.71) | 4.37 s (3.55–4.60) |
+
+Pawket was 1.3–1.65× faster than N_m3u8DL-RE. Against vsd it was 1.5× faster on Apple's stream, and the other three rows are ties (within 15%). Every tool saved the same video and audio packets in every run. The [raw results](benchmarks/2026-12-22-hls-internet/) say how the requests were made equal, and where they couldn't be.
+
+**Where it still loses, or costs more**:
+
+- **Memory and connections.** 68.0 MiB and 14 connections on the main job, against 25.3 MiB and 8 for N_m3u8DL-RE and 65.5 MiB and 5 for vsd; 121.3 MiB on the uncapped 1000.6 MiB stream, against 34.9 MiB for N_m3u8DL-RE. At 50 Mbit/s per connection it opened 21, which is why it was twice as fast there. A site that limits connections takes that advantage away.
+- **Stopped saves** fetch up to a quarter second of finished segments again, plus the one it compares and those still arriving. When the media behind the link changed in between, it starts over: 1.32–1.35× the pieces of one clean save in our kill test.
+- **Over the internet** vsd ties it on two of three streams, and it used 102 MiB on the Mux stream, against 34 MiB for N_m3u8DL-RE.
+- **Live streams** are refused. yt-dlp can record them.
+- **DASH streams, YouTube at a chosen quality and the other yt-dlp sites** still take yt-dlp's time.
+
+**Read these with care.** The same jobs run earlier that day on a busier machine (load average 8.4 at the start, against 3.1 here) gave the same order on the main job: Pawket 118.2 ms, vsd 230.0 ms, N_m3u8DL-RE 298.1 ms, with one slow Pawket run of 438.1 ms. The local server's queue for new connections went from Python's default of 5 to 128 before these runs: with 5, it reset connections from a tool that opened several at once, N_m3u8DL-RE above all (1.21 s on the main job), so these times don't compare with the older ones below.
+
+[Raw results, commands and the site comparison](benchmarks/2026-12-22-hls-engine/).
+
 ## Native downloads (December 18, 2026)
 
-Pawket saves direct files, media found on web pages, X posts and the YouTube preview's files itself; YouTube at a chosen quality and HLS streams go to yt-dlp. These changes speed up the first group only. "pawket before" in the tables below is Pawket 0.3.8 (`b7578be`); "pawket" is commit `cc74f58`, which adds:
+Pawket saves direct files, media found on web pages, X posts and the YouTube preview's files itself; YouTube at a chosen quality and, in this build, HLS streams go to yt-dlp. These changes speed up the first group only. "pawket before" in the tables below is Pawket 0.3.8 (`b7578be`); "pawket" is commit `cc74f58`, which adds:
 
 - **Parallel parts** (`ebc45e8`, `cc74f58`). For a file over 8 MiB from a server that accepts byte ranges and gives its length, Pawket reads the first response alone for 100 ms after it arrives (or 32 MiB). At 100 MiB/s or more, about a gigabit link's line rate, that one stream carries the whole file. Slower, it carries on with its own part while the rest are fetched as 8 MiB parts, up to 8 at once, each written at its offset in one preallocated file. When a part gets 200 instead of 206, or a different length or file version, Pawket falls back to one stream. A part that ends short fails instead of leaving a hole. The YouTube preview fetches its video and audio files this way before joining them.
 - **Retries and resume** (`b509d76`). A part that fails with a network error, 408, 429 or a 5xx status is retried up to 3 times, waiting 0.5, 1 and 2 s, from the byte where it stopped; the other parts carry on. When the server gives an ETag or Last-Modified, finished parts are recorded in a `.pawket-resume-…` file beside the download, after they're synced to disk, so a stopped save resumes with only the missing parts. A changed ETag or Last-Modified starts again from zero.
@@ -16,7 +66,7 @@ On uncapped loopback, fetching in parts was slower than one stream: 3.13 s again
 - **Capped connections.** At 500 Mbit/s per connection, Pawket was the fastest tool measured: 3.16 s for 1 GiB, against 7.96 s for yt-dlp with aria2c, 8.74 s for lux, 8.92 s for aria2c alone and about 17 s for 0.3.8, yt-dlp and curl on one connection. At 50 Mbit/s per connection, aria2c was fastest: 11.92 s with 16 connections, against Pawket's 21.81 s with 8 parts.
 - **Uncapped.** Pawket took 2.32 s against 0.3.8's 1.63 s, on one stream each. In the separate before-and-after runs it took 1.49 s against 1.35 s ([ab-3](benchmarks/2026-12-17-native-download/ab-3-probe-100ms/results.md)). An attempt to cut the cost of its resume checkpoints made uncapped faster but 500 Mbit/s slower ([ab-4](benchmarks/2026-12-17-native-download/ab-4-time-only-checkpoints/results.md)), so it wasn't kept.
 - **Over the internet.** On the 14 MiB Sintel trailer, curl (700.2 ms) and aria2c (801.6 ms) were faster than Pawket (1.11 s) and 0.3.8 (988.7 ms).
-- **HLS** still goes through yt-dlp: N_m3u8DL-RE (555.3 ms) and vsd (613.6 ms) joined the 1080p stream faster than Pawket (920.0 ms) or yt-dlp (914.9 ms).
+- **HLS** still went through yt-dlp in this build: N_m3u8DL-RE (555.3 ms) and vsd (613.6 ms) joined the 1080p stream faster than Pawket (920.0 ms) or yt-dlp (914.9 ms).
 - **Kill and resume.** Stopped at half the 1 GiB file and run again, Pawket fetched 1.07× the file in all, with every SHA-256 matching. curl and lux fetched 1.00×, yt-dlp 1.01×, aria2c 1.04×, and yt-dlp with aria2c 1.51×. 0.3.8 failed all 3 rounds: it left its stopped `.pawket-part-…` file beside the new one.
 - **YouTube.** Pawket's catalogue look-up lists the choices without resolving a stream URL, which is less work than `yt-dlp -J`. The equal-work row, until a playable 1080p stream's first bytes arrive, is a tie: 2.84 s against 2.79 s. lux 0.24.1 couldn't read the YouTube test video ([its output](benchmarks/2026-12-17-native-download/lux-youtube.txt)).
 

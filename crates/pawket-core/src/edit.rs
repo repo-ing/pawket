@@ -118,7 +118,11 @@ impl Engine {
         drop(file);
         let title = format!("{} thumbnail", info.title);
         let path = storage::commit_temporary(&temporary, directory, &title, extension).await?;
-        Ok(result(&path, image.len() as u64, &info.source_url))
+        Ok(DownloadResult::new(
+            &path,
+            image.len() as u64,
+            &info.source_url,
+        ))
     }
 
     /// Cut `start_ms..end_ms` of a saved file into a new file.
@@ -229,20 +233,7 @@ impl Engine {
         }
         sniff::require_media(&temporary).await?;
         let path = storage::commit_temporary(&temporary, directory, name, extension).await?;
-        Ok(result(&path, bytes, ""))
-    }
-}
-
-fn result(path: &Path, bytes: u64, source_url: &str) -> DownloadResult {
-    DownloadResult {
-        filename: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path: path.to_string_lossy().into_owned(),
-        bytes,
-        source_url: source_url.into(),
+        Ok(DownloadResult::new(&path, bytes, ""))
     }
 }
 

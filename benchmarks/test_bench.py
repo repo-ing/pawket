@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -105,6 +107,155 @@ class FixtureServerTests(unittest.TestCase):
                 fixtures.pad(clip, 3 * MIB + 4)
 
 
+class StreamingServerTests(unittest.TestCase):
+    """Live playlists, faults and the first-media-byte timer."""
+
+    def live_root(self, folder: str, segments: int = 8) -> Path:
+        root = Path(folder)
+        (root / "hls-live").mkdir()
+        lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:2"]
+        for number in range(segments):
+            (root / "hls-live" / f"seg{number:03d}.ts").write_bytes(bytes([number]) * 100)
+            lines += ["#EXTINF:2.000000,", f"seg{number:03d}.ts"]
+        (root / "hls-live" / "index.m3u8").write_text("\n".join(lines + ["#EXT-X-ENDLIST"]) + "\n")
+        return root
+
+    def test_a_live_playlist_grows_keeps_a_window_and_ends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.live_root(folder)
+            opener = build_opener(ProxyHandler({}))
+            clock = [100.0]
+            with fixtures.FixtureServer(root) as server, mock.patch.object(fixtures.time, "monotonic",
+                                                                          lambda: clock[0]):
+                def playlist(session="a"):
+                    with opener.open(f"{server.origin}/live/{session}/index.m3u8") as answer:
+                        self.assertEqual(answer.headers["Cache-Control"], "no-cache")
+                        return answer.read().decode()
+
+                # A segment can't be fetched before its session has started.
+                with self.assertRaises(HTTPError) as caught:
+                    opener.open(f"{server.origin}/live/a/seg000.ts")
+                self.assertEqual(caught.exception.code, 404)
+                first = playlist()
+                self.assertIn("#EXT-X-MEDIA-SEQUENCE:0", first)
+                self.assertEqual([line for line in first.splitlines() if line.endswith(".ts")],
+                                 ["seg000.ts", "seg001.ts", "seg002.ts"])
+                self.assertNotIn("ENDLIST", first)
+                with self.assertRaises(HTTPError):
+                    opener.open(f"{server.origin}/live/a/seg003.ts")
+                clock[0] += 2 * fixtures.LIVE_SEGMENT_S
+                grown = playlist()
+                self.assertIn("seg004.ts", grown)
+                with opener.open(f"{server.origin}/live/a/seg004.ts") as answer:
+                    self.assertEqual(answer.read(), bytes([4]) * 100)
+                # Another session starts from the beginning.
+                self.assertNotIn("seg003.ts", playlist("b"))
+                clock[0] += 10 * fixtures.LIVE_SEGMENT_S
+                last = playlist()
+                self.assertIn("#EXT-X-MEDIA-SEQUENCE:3", last)
+                self.assertEqual(sum(line.endswith(".ts") for line in last.splitlines()), fixtures.LIVE_WINDOW)
+                self.assertTrue(last.rstrip().endswith("#EXT-X-ENDLIST"))
+
+    def test_faults_hit_a_segments_first_request_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "hls").mkdir()
+            for number in (0, 1, 2, 3, 6):
+                (root / "hls" / f"seg{number:03d}.ts").write_bytes(bytes(1000))
+            (root / "hls" / "index.m3u8").write_text("#EXTM3U\n")
+            opener = build_opener(ProxyHandler({}))
+            with fixtures.FixtureServer(root) as server:
+                server.stall_s = 0.3
+                base = f"{server.origin}/faults/s1/hls"
+                for name in ("seg000.ts", "seg006.ts"):
+                    with self.assertRaises(HTTPError) as caught:
+                        opener.open(f"{base}/{name}")
+                    self.assertEqual(caught.exception.code, 503, name)
+                with self.assertRaises(Exception):  # Cut off half-way: fewer bytes than promised.
+                    with opener.open(f"{base}/seg001.ts") as answer:
+                        answer.read()
+                started = time.monotonic()
+                with self.assertRaises(Exception):  # Headers, then nothing, then closed.
+                    with opener.open(f"{base}/seg002.ts", timeout=5) as answer:
+                        answer.read()
+                self.assertGreater(time.monotonic() - started, 0.25)
+                for name in ("seg000.ts", "seg001.ts", "seg002.ts", "seg003.ts", "index.m3u8"):
+                    with opener.open(f"{base}/{name}") as answer:
+                        self.assertEqual(answer.status, 200, name)
+                        answer.read()
+                # A new session gets the faults again; the plain path never does.
+                with self.assertRaises(HTTPError):
+                    opener.open(f"{server.origin}/faults/s2/hls/seg000.ts")
+                with opener.open(f"{server.origin}/hls/seg000.ts") as answer:
+                    self.assertEqual(len(answer.read()), 1000)
+
+    def test_the_first_media_byte_is_timed_from_arming(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "index.m3u8").write_text("#EXTM3U\n")
+            (root / "seg000.ts").write_bytes(bytes(10))
+            opener = build_opener(ProxyHandler({}))
+            with fixtures.FixtureServer(root) as server:
+                self.assertIsNone(server.first_media_after())
+                server.arm()
+                opener.open(f"{server.origin}/index.m3u8").read()
+                self.assertIsNone(server.first_media_after())  # A playlist isn't media.
+                time.sleep(0.05)
+                opener.open(f"{server.origin}/seg000.ts").read()
+                first = server.first_media_after()
+                self.assertGreater(first, 0.04)
+                opener.open(f"{server.origin}/seg000.ts").read()
+                self.assertEqual(server.first_media_after(), first)
+                server.arm()
+                self.assertIsNone(server.first_media_after())
+
+
+class ManifestTests(unittest.TestCase):
+    PART = """<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{seconds}S">
+  <Period id="0" start="PT0.0S">
+    <AdaptationSet id="0" contentType="video">
+      <Representation id="0"><SegmentTemplate initialization="init-$RepresentationID$.m4s"
+        media="chunk-$RepresentationID$-$Number%05d$.m4s" startNumber="1"/></Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"""
+
+    def test_durations_and_playlists_are_read(self):
+        self.assertEqual(fixtures.mpd_seconds('mediaPresentationDuration="PT1M0.5S"'), 60.5)
+        self.assertEqual(fixtures.mpd_seconds('mediaPresentationDuration="PT1H2M3S"'), 3723)
+        with self.assertRaises(ValueError):
+            fixtures.mpd_seconds("<MPD/>")
+        with tempfile.TemporaryDirectory() as folder:
+            playlist = Path(folder) / "index.m3u8"
+            playlist.write_text("#EXTM3U\n#EXTINF:4.000000,\nseg000.ts\n#EXTINF:2.5,\nseg001.ts\n#EXT-X-ENDLIST\n")
+            self.assertEqual(fixtures.playlist_segments(playlist), [(4.0, "seg000.ts"), (2.5, "seg001.ts")])
+
+    def test_two_manifests_become_one_with_two_periods(self):
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parts = []
+            for number, seconds in ((1, "30.0"), (2, "30.5")):
+                (root / f"p{number}").mkdir()
+                part = root / f"p{number}" / "manifest.mpd"
+                part.write_text(self.PART.format(seconds=seconds))
+                parts.append(part)
+            fixtures.two_periods(parts, root / "manifest.mpd")
+            tree = ET.parse(root / "manifest.mpd").getroot()
+            ns = {"d": "urn:mpeg:dash:schema:mpd:2011"}
+            self.assertEqual(tree.get("mediaPresentationDuration"), "PT60.500S")
+            periods = tree.findall("d:Period", ns)
+            self.assertEqual([(p.get("id"), p.get("start"), p.get("duration")) for p in periods],
+                             [("p1", "PT0.000S", "PT30.000S"), ("p2", "PT30.000S", "PT30.500S")])
+            templates = [p.find(".//d:SegmentTemplate", ns) for p in periods]
+            self.assertEqual([t.get("media") for t in templates],
+                             ["p1/chunk-$RepresentationID$-$Number%05d$.m4s",
+                              "p2/chunk-$RepresentationID$-$Number%05d$.m4s"])
+            self.assertEqual(templates[1].get("initialization"), "p2/init-$RepresentationID$.m4s")
+
+
 class CheckTests(unittest.TestCase):
     mp3 = bench.Case("mp3", "MP3", "mp3", "https://example.com/a", "x", 60)
     mp4 = bench.Case("mp4", "MP4", "mp4", "https://example.com/a", "x", 60)
@@ -123,6 +274,35 @@ class CheckTests(unittest.TestCase):
             saved.write_bytes(b"other")
             self.assertEqual(bench.check_saved("/missing/ffprobe", case, [saved]), "SHA-256 differs")
             self.assertEqual(bench.check_saved("/missing/ffprobe", case, []), "saved 0 files")
+
+    def test_a_stream_must_hold_the_sources_packets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            saved = Path(folder) / "video.mp4"
+            saved.write_bytes(b"media")
+            case = bench.Case("hls", "HLS", "mp4", "u", "x", 60, transport="hls", packets=("0,v,SHA256=a",))
+            with mock.patch.object(bench, "check_probe", return_value=None), \
+                    mock.patch.object(bench.subprocess, "run",
+                                      return_value=mock.Mock(stdout=b'{"streams": [], "format": {}}')), \
+                    mock.patch.object(bench.fixtures, "packet_hashes", return_value=["0,v,SHA256=a"]) as hashes:
+                self.assertIsNone(bench.check_saved("/bin/ffprobe", case, [saved], "/bin/ffmpeg"))
+                hashes.assert_called_once_with("/bin/ffmpeg", saved)
+                hashes.return_value = ["0,v,SHA256=b"]
+                self.assertEqual(bench.check_saved("/bin/ffprobe", case, [saved], "/bin/ffmpeg"),
+                                 "packets differ from the source")
+                hashes.side_effect = RuntimeError("bad")
+                self.assertEqual(bench.check_saved("/bin/ffprobe", case, [saved], "/bin/ffmpeg"),
+                                 "FFmpeg couldn't read its packets")
+
+    def test_a_live_recording_may_last_anywhere_in_its_range(self):
+        live = bench.Case("hls-live", "Live", "mp4", "u", "x", duration_range=(20.0, 31.0))
+        self.assertIsNone(bench.check_probe(live, probe(VIDEO, AAC, duration=24)))
+        self.assertIn("expected 20–31 s", bench.check_probe(live, probe(VIDEO, AAC, duration=12)))
+
+    def test_a_portrait_video_is_checked_against_its_own_height(self):
+        tiktok = bench.Case("mp4-tiktok", "TikTok", "mp4", "u", "ytdlp-1080p", height=1024)
+        self.assertIsNone(bench.check_probe(tiktok, probe({**VIDEO, "height": 1024}, AAC)))
+        self.assertIn("1024p", bench.check_probe(tiktok, probe(VIDEO, AAC)))
+        self.assertTrue(all(case.url.startswith("https://") for case in bench.SITE_CASES))
 
     def test_wrong_length_codec_rate_or_shape_fails(self):
         self.assertIn("lasts", bench.check_probe(self.mp3, probe(MP3, duration=30, container="mp3")))
@@ -210,11 +390,63 @@ class CommandTests(unittest.TestCase):
         nre = bench.command(tools, "N_m3u8DL-RE", self.case, out)
         self.assertEqual(nre[nre.index("--ffmpeg-binary-path") + 1], "/bin/ffmpeg")
 
+    def test_dash_goes_to_the_streaming_tools(self):
+        dash = bench.Case("mp4-dash", "DASH", "mp4", "http://127.0.0.1:1/dash/manifest.mpd", "ytdlp-1080p", 60,
+                          transport="dash")
+        full = setup(aria2c="/bin/aria2c", curl="/bin/curl", lux="/bin/lux", vsd="/bin/vsd", nre="/bin/nre")
+        self.assertEqual(bench.tools_for(dash, full), ["pawket", "yt-dlp", "yt-dlp+aria2c", "vsd", "N_m3u8DL-RE"])
+
+    def test_each_run_of_a_session_link_gets_its_own_session(self):
+        case = bench.Case("hls-live", "Live", "mp4", "http://127.0.0.1:1/live/{session}/index.m3u8")
+        first, second = bench.fresh(case), bench.fresh(case)
+        self.assertNotIn("{session}", first.url)
+        self.assertNotEqual(first.url, second.url)
+        self.assertIs(bench.fresh(self.case), self.case)
+
+    def test_the_streaming_jobs_cover_every_layout(self):
+        media = {"video_seconds": 60, "big_seconds": 3600, "live": {"seconds": 30.0, "segment_s": 2, "start": 3},
+                 "packets": {"clip": ["c"], "big": ["b"], "dash-2period-reset": ["p"]},
+                 "files": {"cmaf/init-stream0.m4s": {"bytes": 10}, "cmaf/chunk-stream0-00001.m4s": {"bytes": 90},
+                           "cmaf/master.m3u8": {"bytes": 5}, "cmaf/manifest.mpd": {"bytes": 7}}}
+        cases = {case.name: case for case in bench.stream_cases("http://h", media)}
+        self.assertEqual(bench.cmaf_bytes(media), 100)
+        self.assertEqual(bench.cmaf_bytes(media, playlists=True), 105)
+        self.assertEqual({case.transport for case in cases.values() if case.kind == "mp4"}, {"hls", "dash"})
+        self.assertEqual(cases["mp4-dash-2period-reset"].packets, ("p",))
+        self.assertEqual(cases["mp4-dash-2period"].packets, ("c",))
+        self.assertEqual(cases["big-dash-uncapped"].packets, ("b",))
+        self.assertEqual(cases["mp4-hls-aes"].packets, ("c",))
+        self.assertIn("{session}", cases["mp4-hls-faults"].url)
+        self.assertEqual(cases["hls-live"].duration_range, (22.0, 31.0))
+        self.assertIsNone(cases["hls-live"].packets)
+        self.assertEqual(cases["big-hls-50mbit"].url, "http://h/50mbit/cmaf/master.m3u8")
+        self.assertEqual(bench.resume_hls_case("http://h", media).url, "http://h/500mbit/cmaf/master.m3u8")
+
+    def test_data_on_disk_counts_and_a_sparse_file_does_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertFalse(bench.landed(root))
+            with (root / "big.part").open("wb") as sparse:
+                sparse.truncate(64 * MIB)
+            self.assertFalse(bench.landed(root))
+            (root / "big.part").write_bytes(b"x")
+            self.assertTrue(bench.landed(root))
+
     def test_a_case_can_ask_for_fewer_runs_than_the_suite(self):
         slow = bench.Case("big-50mbit", "Big", "mp4", "u", runs=3, warmup=0)
         self.assertEqual(bench.rounds_for(slow, 5, 1), (3, 0))
         self.assertEqual(bench.rounds_for(slow, 1, 0), (1, 0))
         self.assertEqual(bench.rounds_for(self.case, 5, 1), (5, 1))
+
+
+class ExitTests(unittest.TestCase):
+    def test_only_pawkets_own_failures_fail_the_run(self):
+        self.assertEqual(bench.fails_the_run(["mp4-hls/yt-dlp", "mp4-hls/pawket", "resume/pawket", "resume/vsd"]),
+                         ["mp4-hls/pawket", "resume/pawket"])
+
+    def test_a_job_no_tool_can_do_does_not_fail_the_run(self):
+        self.assertEqual(bench.fails_the_run(["mp4-dash-2period-reset/pawket", "mp4-dash-2period-reset/yt-dlp"]), [])
+        self.assertEqual(bench.fails_the_run(["mp4-dash-2period/pawket"]), ["mp4-dash-2period/pawket"])
 
 
 class StopTests(unittest.TestCase):
@@ -315,9 +547,9 @@ class ReportTests(unittest.TestCase):
                                                 "median_wall_s": 9.0, "median_stopped_at_bytes": 513 * MIB,
                                                 "median_fetched_bytes": 1536 * MIB}}}
         text = bench.report(results)
-        self.assertIn("| 1 GiB MP4 file, uncapped | pawket | **2.00 s (1.90 s–2.20 s)** | 512 | 500.0 ms | "
+        self.assertIn("| 1 GiB MP4 file, uncapped | pawket | **2.00 s (1.90 s–2.20 s)** | – | 512 | 500.0 ms | "
                       "9.0 MiB | 8 | 3/3 |", text)
-        self.assertIn("| 1 GiB MP4 file, uncapped | curl | 20.00 s (19.00 s–21.00 s) | 51.2 |", text)
+        self.assertIn("| 1 GiB MP4 file, uncapped | curl | 20.00 s (19.00 s–21.00 s) | – | 51.2 |", text)
         self.assertIn("| 1 GiB MP4 file, uncapped | lux | failed (exit 1) |", text)
         self.assertIn("1 GiB file at 500mbit", text)
         self.assertIn("| pawket | 50% | 1.05× | 2.00 s | 3/3 |", text)
@@ -326,6 +558,32 @@ class ReportTests(unittest.TestCase):
         by = {(row["measurement"], row["tool"]): row for row in rows}
         self.assertEqual(by[("big", "pawket")]["connections"], "8")
         self.assertEqual(by[("resume", "curl")]["fetched_bytes"], str(1536 * MIB))
+
+    def test_streams_show_first_byte_spread_packets_and_conditions(self):
+        results = self.results(before=False)
+        results["host"].update({"load_start": 3.21, "load_end": 4.5, "disk_free_start": 9 * 1024 ** 3,
+                                "disk_free_end": 8 * 1024 ** 3})
+        good = {"runs": 3, "succeeded": 3, "failures": [], "median_wall_s": 0.9, "min_wall_s": 0.8,
+                "max_wall_s": 1.2, "median_first_byte_s": 0.05, "median_cpu_s": 0.2,
+                "median_peak_rss_bytes": 20 * MIB}
+        results["jobs"]["mp3"]["tools"]["pawket"].update(min_wall_s=0.4, max_wall_s=0.6)
+        results["jobs"]["mp4-dash"] = {"label": "DASH", "kind": "mp4", "transport": "dash", "tools": {"pawket": good}}
+        results["resume_hls"] = {"label": "Stopped", "what": "1 GiB from HLS (CMAF)", "check": "packets",
+                                 "url": "u", "bytes": 1024 * MIB, "signal": "SIGINT", "runs": 3,
+                                 "tools": {"pawket": {**good, "median_stopped_at_bytes": 512 * MIB,
+                                                      "median_fetched_bytes": 1024 * MIB}}}
+        text = bench.report(results)
+        self.assertIn("| DASH | pawket | **900.0 ms (800.0 ms–1.20 s)** | 50.0 ms |", text)
+        self.assertIn("| Save an MP3 | 500.0 ms (400.0 ms–600.0 ms) | 1.50 s |", text)
+        self.assertIn("Kill and resume, 1 GiB from HLS (CMAF)", text)
+        self.assertIn("checked packet for packet against the source", text)
+        self.assertIn("| Tool | Stopped at | Sent in all | Second run | Packets matched |", text)
+        self.assertIn("load (1-minute average) 3.21 at the start and 4.50 at the end; free disk 9.0 GiB and 8.0 GiB",
+                      text)
+        rows = list(csv.DictReader(io.StringIO(bench.csv_text(results))))
+        by = {(row["measurement"], row["tool"]): row for row in rows}
+        self.assertEqual(by[("mp4-dash", "pawket")]["first_byte_s"], "0.05")
+        self.assertEqual(by[("resume-hls", "pawket")]["fetched_bytes"], str(1024 * MIB))
 
     def test_csv_keeps_every_figure_and_run(self):
         results = self.results(before=False)

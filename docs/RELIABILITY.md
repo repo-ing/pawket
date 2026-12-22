@@ -13,7 +13,7 @@ Each row is one real public link. Pawket finds its files through the same local 
 - **Blocked**: the site refused this network, for example with a bot check or "too many requests". Sites treat data-centre addresses, such as the weekly GitHub run, much more harshly than home connections. A blocked row says nothing about Pawket either way.
 - **Skipped**: the row needs FFmpeg or yt-dlp, and the run didn't have it.
 
-**Route** is the part of Pawket that answered: `x` (Pawket's own X reader), `direct_https` (a direct file link), `html_media` (Pawket's own web page scan) or `ytdlp` (yt-dlp). This latest run was on the owner's Mac on a home connection:
+**Route** is the part of Pawket that answered: `x` (Pawket's own X reader), `direct_https` (a direct file link), `html_media` (Pawket's own web page scan), `hls` and `soundcloud` (Pawket's own HLS engine) or `ytdlp` (yt-dlp). This latest run was on the owner's Mac on a home connection:
 
 <!-- compat:begin -->
 Run on 2026-12-17 · pawket 0.3.6 · yt-dlp 2026.12.12 · ffmpeg 9.0.2 · macOS 26.5.1 arm64 · network: home broadband, macOS
@@ -46,6 +46,13 @@ Run on 2026-12-17 · pawket 0.3.6 · yt-dlp 2026.12.12 · ffmpeg 9.0.2 · macOS 
 | Web page | Page with an audio file | Pass | `ytdlp` | 2.6 s | 7 formats; saved mp3, 6.1 s, 137.6 KB |
 | Web page | Page with no media | Pass |  | 0.7 s | `unsupported_source`: No files found on that page. Try a direct link to the video, audio or image. |
 <!-- compat:end -->
+
+The table above is from before Pawket had its own HLS engine, so it shows SoundCloud going through yt-dlp. Those two rows were run again on 2026-12-22 with the engine, on the same Mac, and both passed:
+
+| Provider | Situation | Result | Route | Time | What was checked |
+| --- | --- | --- | --- | ---: | --- |
+| HLS link (new row) | AES-128 video with sound | Pass | `hls` | 3.3 s | 19 formats; saved h264 1264×528 + aac, 118.1 s, 31.2 MB |
+| SoundCloud | Audio track | Pass | `soundcloud` | 2.6 s | 7 formats; saved aac, 143.2 s, 1.7 MB |
 
 ### Rerun it
 

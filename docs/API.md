@@ -71,6 +71,8 @@ Response shape:
 }
 ```
 
+A `note` is added when there is something to know about how the file was saved, for example that yt-dlp saved an HLS stream Pawket's own engine couldn't read. Finished jobs and the CLI's and MCP tools' results carry the same field.
+
 This means the local engine prepared the file. It does not mean the user's browser has completed saving its own copy. The web UI offers the returned attachment link; the Chrome popup hands it to the downloads API. Never label an accepted browser download as completed without observing completion.
 
 HTTP format IDs are bound to a retained inspection plan for the exact source and selected media. Plans expire after 10 minutes; up to 64 are retained. A media URL can also expire between inspection and download. Handle an expired plan or unavailable media as an actionable failure and inspect again; do not silently substitute a format. Omit format_id for a one-shot operation that inspects and chooses the first format immediately.

@@ -23,7 +23,7 @@ Both installers check the download against the release's `SHA256SUMS` before ins
 
 Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find media**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
 
-On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, to enable YouTube, TikTok, SoundCloud, Vimeo, playlists and the audio formats, install [FFmpeg](https://ffmpeg.org/) and [yt-dlp](https://github.com/yt-dlp/yt-dlp). Pawket finds them on your PATH by itself (`--no-detect` turns that off).
+On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
 
 | | Command |
 | --- | --- |
@@ -41,14 +41,16 @@ Deno lets yt-dlp handle YouTube's player checks. Releases are not code-signed ye
 | Direct file links, web pages with `<video>`/`<audio>` | Original file | Same, plus every audio format, no-sound and MP4 versions |
 | YouTube videos, Shorts | Opt-in preview for videos with direct files | Every quality up to 4K, all audio formats |
 | YouTube playlists and channels | No | First 50 entries as a checklist |
-| TikTok, SoundCloud, Dailymotion, Bilibili and most other yt-dlp sites | No | Yes |
+| HLS links (`.m3u8`) to video or sound that has ended | No | Yes, with Pawket’s own engine; needs only FFmpeg |
+| SoundCloud tracks | No | Yes, with Pawket’s own engine; needs only FFmpeg. SoundCloud playlists need yt-dlp. |
+| TikTok, Dailymotion, Bilibili and most other yt-dlp sites | No | Yes |
 | Vimeo | No | Public videos through Vimeo's embeddable player, no login |
 | Public Instagram Reels | No | Available public posts can download directly. Some posts require login. |
 | Reddit, private or members-only videos | No | May require your browser's login (`--cookies-from-browser`) |
 | DRM-protected video, live streams | No | No |
 | Files over 256 MiB | Yes | Yes |
 
-Real links for X, direct files, web pages, YouTube, Vimeo, SoundCloud, TikTok and Dailymotion are saved and checked every week; see [Reliability](RELIABILITY.md). Playlists, Instagram, signed-in media, live streams and files over 256 MiB are not checked there yet.
+Real links for X, HLS, direct files, web pages, YouTube, Vimeo, SoundCloud, TikTok and Dailymotion are saved and checked every week; see [Reliability](RELIABILITY.md). Playlists, Instagram, signed-in media, live streams and files over 256 MiB are not checked there yet.
 
 ### How X works
 
@@ -152,9 +154,26 @@ For direct files and X posts the CLI and MCP IDs are `original-as-mp3` (192 kbps
 
 Set `PAWKET_YOUTUBE_PREVIEW=true` or pass `--youtube-preview` to read direct files from a public YouTube video's player response. The same engine serves all five interfaces. Choose a combined MP4 where YouTube offers one. With FFmpeg enabled, Pawket can also join compatible direct MP4 video and M4A audio tracks or encode audio as MP3. Video-only originals are labeled **no sound**. The preview covers direct files and leaves player challenges, HLS/DASH, live streams, and playlists unsupported. Fixture tests cover the parser. Live compatibility still needs verification on a direct network.
 
+### HLS streams and SoundCloud (Pawket’s own engine)
+
+With FFmpeg configured, Pawket saves HLS links itself, without yt-dlp: `.m3u8` links, links that answer with a playlist, and SoundCloud tracks, whose public pages lead to one.
+
+```sh
+pawket get https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8
+pawket get https://soundcloud.com/nasa/searching-for-impact-flashes --format mp3
+```
+
+- **What it reads:** MPEG-TS and fMP4 segments, plain AAC and MP3 segments, byte ranges, AES-128 encryption with an ordinary key, separate audio, every quality in a master playlist, and discontinuities such as ads, which are put on one timeline so picture and sound stay together.
+- **Choices** have the same names as yt-dlp’s, starting with `hls-`: `hls-best`, `hls-1080p`, `hls-1080p-mute`, `hls-audio-m4a`, `hls-mp3-320`, `hls-mp3-128`, `hls-wav`, `hls-flac`, `hls-opus`. The `ytdlp-` names work too.
+- **When a piece is slow or fails:** a piece that crawls is asked for a second time on another connection, and the first copy to arrive is used. One that fails is tried again up to a limit. A piece that is missing on the site is an error; Pawket never leaves a hole in the file.
+- **When links expire part-way,** Pawket reads the playlist (or the SoundCloud page) again and carries on with the new links. If the link you pasted has expired too, it says so: paste a fresh one and it continues from where it stopped.
+- **Stopped saves carry on.** Save the same link into the same folder again. Pawket first fetches the last piece it had and compares it byte for byte; if the stream has changed since, it starts over, so old and new pieces never mix.
+- **When the engine can’t read a stream,** yt-dlp saves it instead, if you have it, and the result has a `note` that says so and why. Login cookies always mean yt-dlp.
+- **Refused:** live streams, DRM, and SoundCloud tracks that play only a preview without a paid account.
+
 ### yt-dlp backend (all other sites)
 
-Pass `--yt-dlp /path/to/yt-dlp` or set `PAWKET_YTDLP` to let a local [yt-dlp](https://github.com/yt-dlp/yt-dlp) handle links the built-in providers don't cover: YouTube (including player challenges; yt-dlp needs a JavaScript runtime such as Deno for this), TikTok, SoundCloud, Dailymotion, Bilibili and the rest of yt-dlp's supported sites, including HLS/DASH streams. With FFmpeg configured as well, Pawket offers every available height joined into one MP4 with sound (H.264/AAC preferred), the best audio file, and MP3.
+Pass `--yt-dlp /path/to/yt-dlp` or set `PAWKET_YTDLP` to let a local [yt-dlp](https://github.com/yt-dlp/yt-dlp) handle links the built-in providers don't cover: YouTube (including player challenges; yt-dlp needs a JavaScript runtime such as Deno for this), TikTok, Dailymotion, Bilibili and the rest of yt-dlp's supported sites, including their HLS and DASH streams. With FFmpeg configured as well, Pawket offers every available height joined into one MP4 with sound (H.264/AAC preferred), the best audio file, and MP3.
 
 ```sh
 pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
@@ -162,7 +181,7 @@ pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
 
 - **Choices:** every video quality comes with sound, without sound (`-mute`) and, where the site has no H.264 at that height, re-encoded so it plays everywhere (`-h264`, slower). Audio comes as the original track (`ytdlp-audio-<ext>`), MP3 at 320/192/128 kbps (`ytdlp-mp3-320`, `ytdlp-mp3`, `ytdlp-mp3-128`), `ytdlp-wav`, `ytdlp-flac` and `ytdlp-opus` (when FFmpeg has libopus). Pawket's own FFmpeg step does every conversion. Direct files and X posts get the same audio choices plus `-muted`.
 - **Playlists and channels** list their first 50 entries as numbered items with the same video and audio choices. The web page shows them as a checklist; Save applies the chosen format to every ticked entry.
-- **Order:** X posts use the built-in adapter first (yt-dlp only if that fails). Other links go to yt-dlp first. When only yt-dlp's generic page scan matches, Pawket's own direct-file and HTML result is used if it finds anything, which keeps exact bytes.
+- **Order:** X posts, HLS links and SoundCloud tracks use the built-in readers first (yt-dlp only if they fail). Other links go to yt-dlp first. When only yt-dlp's generic page scan matches, Pawket's own direct-file and HTML result is used if it finds anything, which keeps exact bytes.
 - **Same limits:** every connection yt-dlp makes (redirects, embedded players, stream segments) goes through a loopback proxy inside Pawket that only allows HTTPS on port 443 to public addresses, resolved and pinned per connection. yt-dlp is limited to its native downloaders so no external tool fetches around the proxy. Existing files are preserved. yt-dlp runs with `--ignore-config --no-plugin-dirs` and without `PYTHON*` variables, so local config can't add cookies, `--exec`, plugins or output paths (this needs a yt-dlp recent enough to have `--no-plugin-dirs`). Public YouTube audio shortcuts can reuse one extractor. Pawket loads its own embedded worker code from a private temporary directory for that process. Concurrent saves and signed-in sessions use separate processes.
 - **Signed-in media:** add `--cookies-from-browser chrome` (or `firefox`, `safari`, `brave`, `edge`, `chromium`, `opera`, `vivaldi`, `whale`, optionally `:PROFILE`) to use that browser's logins, or `--cookies cookies.txt` for a Netscape-format cookies file. This covers private and members-only videos, age-restricted videos, and sites that block logged-out visitors, such as Reddit and Instagram. On macOS, Chromium browsers ask for Keychain access the first time; Safari needs Full Disk Access for the app running Pawket. Your logins then apply to every link Pawket opens, so only paste links you trust.
 - **Vimeo without a login:** Vimeo links go through Vimeo's public embeddable player (`player.vimeo.com`), which still serves logged-out visitors. Videos Vimeo encrypts for that player are refused as DRM.
@@ -336,7 +355,7 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/pawket-core` | URL policy, extraction (`parse.rs` HTML, `x/` X posts, `youtube.rs` preview), `ytdlp/` backend (guard proxy, offers, selection, logins, Vimeo route), `convert.rs` FFmpeg conversions, `choice.rs` picker descriptions, network streaming, filenames and atomic saves |
+| `crates/pawket-core` | URL policy, extraction (`parse.rs` HTML, `x/` X posts, `youtube.rs` preview), `ytdlp/` backend (guard proxy, offers, selection, logins, Vimeo route), `hls/` engine (playlists, SoundCloud, segment fetching, resume, timelines, joining), `convert.rs` FFmpeg conversions, `choice.rs` picker descriptions, network streaming, filenames and atomic saves |
 | `crates/pawket` | Native executable, local API/server, CLI, MCP |
 | `crates/pawket-browser` | Shared Rust/WASM UI: `picker.rs` (DOM-free picker rules, unit tested), `browser/picker_view.rs` (the picker), state, validation and Chrome handoff |
 | `crates/xtask` | Rust build orchestration |
@@ -351,6 +370,7 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 - HTML and X embed JSON are capped at 2 MiB and X HLS playlists (read only to detect audio) at 64 KiB.
 - Original bytes are streamed to a temporary file and committed without overwriting an existing destination.
 - Direct files over 8 MiB, from servers that offer byte ranges and state the length, can come in 8 MiB parts, up to 8 at a time, all from the address checked for the first request. The first response reads the first MiB (or a quarter second) alone: if it already arrives at 100 MiB/s or more, about a gigabit link's speed, more connections can't help and it carries the whole file. Otherwise the rest comes in parts. A part is used only if it is exactly the range asked for, from the same version of the file; otherwise the file is fetched again as one stream. A part that fails, or a single stream that breaks, is tried three more times, carrying on where it stopped. When the server names the file's version (ETag or Last-Modified), a save that stops part-way keeps two hidden `.pawket-resume-…` files in the output folder, and saving the same link again fetches only the missing parts. Finished parts are recorded once eight are waiting or a second has passed, after they are synced to disk, so a stopped save loses at most 64 MiB of finished parts, plus those still arriving. A changed version, length or part size starts again from zero. Resume files left alone for a day are removed by a later save in that folder.
+- HLS playlists, keys and segments come over the same checked connections: every address in a playlist, and every redirect, must be public HTTPS on port 443. Playlists are capped at 16 MiB. FFmpeg gets only open files and pipes, never an address from a playlist, and may read only the containers HLS uses. An HLS save starts with 8 connections to a host (4 for separate sound), adds more while that makes it faster (up to 16, and 8 for sound), and halves them when the site answers 429 or 503. Its progress is recorded about four times a second, less often on a slow disk, in hidden `.pawket-stream-…` files that a finished save removes and that are cleared after a day.
 - The local HTTP API checks Host, Origin, and its pairing token; completed file links use unguessable download tickets.
 - Queue recovery stores the original pasted link, including its query string, selected-format identity and final local path when applicable. The queue does not store extracted CDN links, cookies, pairing codes or download tickets. A signed media link pasted directly is still an original source link and is retained locally; if it expires, paste a fresh link.
 - There are no analytics, external font requests, cloud accounts, or hard-coded API keys. Logins are opt-in: only `--cookies-from-browser` or `--cookies` hands yt-dlp your sessions.
