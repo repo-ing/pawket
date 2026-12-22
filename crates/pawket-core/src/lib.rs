@@ -10,6 +10,7 @@ mod edit;
 mod facts;
 #[cfg(any(test, feature = "bench-fixtures"))]
 mod fixture;
+mod hls;
 mod network;
 mod parse;
 mod providers;
@@ -120,7 +121,8 @@ pub struct MediaInfo {
     pub source_url: String,
     pub title: String,
     pub formats: Vec<MediaFormat>,
-    /// Provider that produced this result: `direct_https`, `html_media` or `x`.
+    /// Provider that produced this result: `direct_https`, `html_media`, `x`
+    /// or `hls`.
     #[serde(default)]
     pub provider: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -161,7 +163,7 @@ impl Progress {
 }
 
 /// Providers this build implements, in the order they are tried.
-pub const PROVIDERS: [&str; 3] = ["direct_https", "html_media", "x"];
+pub const PROVIDERS: [&str; 4] = ["direct_https", "html_media", "x", "hls"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadResult {
@@ -169,6 +171,10 @@ pub struct DownloadResult {
     pub path: String,
     pub bytes: u64,
     pub source_url: String,
+    /// Something about how the file was saved that is worth telling the
+    /// person, e.g. that yt-dlp saved a stream Pawket's own engine couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -459,7 +465,12 @@ impl Engine {
             .ok_or(PawketError::FormatUnavailable)?
             .clone();
         if !original && info.provider != ytdlp::PROVIDER {
-            format.id = "quick-mp3".into();
+            let quick = if info.provider == hls::PROVIDER {
+                hls::QUICK_MP3
+            } else {
+                "quick-mp3"
+            };
+            format.id = quick.into();
         }
         Ok((info, format))
     }
@@ -467,8 +478,9 @@ impl Engine {
     /// Inspect a public HTTPS media file or an HTML page containing media.
     pub async fn inspect(&self, input: &str) -> Result<MediaInfo> {
         let mut info = self.inspect_originals(input).await?;
-        // yt-dlp results already list their own conversions.
-        if self.can_convert() && info.provider != ytdlp::PROVIDER {
+        // yt-dlp and HLS results already list their own conversions.
+        let listed = [ytdlp::PROVIDER, hls::PROVIDER].contains(&info.provider.as_str());
+        if self.can_convert() && !listed {
             convert::add_formats(&mut info, self.encoders);
         }
         for format in info.formats.iter_mut().filter(|f| f.choice.is_none()) {
@@ -491,6 +503,12 @@ impl Engine {
 
     async fn inspect_originals(&self, input: &str) -> Result<MediaInfo> {
         let source = network::validate_url(input)?;
+        if hls::is_link(&source) && self.hls_obstacle().is_none() {
+            match self.inspect_stream(&source).await {
+                Err(error) if hls::falls_back(&error) => {}
+                answer => return answer,
+            }
+        }
         if let Some(backend) = self.ytdlp.get() {
             return self.inspect_routed(source, &backend).await;
         }
@@ -510,8 +528,11 @@ impl Engine {
         if let Some(name) = providers::unsupported_provider(&source) {
             return Err(PawketError::UnsupportedProvider(name));
         }
-        let (final_url, response) = network::fetch(source).await?;
+        let (final_url, response) = network::fetch(source.clone()).await?;
         let mime = normalized_mime(&response);
+        if hls::is_mime(&mime) && self.can_convert() {
+            return self.inspect_stream(&source).await;
+        }
         let length = response.content_length();
         if let Some(format) = parse::direct_format(&final_url, &mime, length) {
             return Ok(MediaInfo {
@@ -560,6 +581,9 @@ impl Engine {
         directory: &Path,
         selection: Option<&str>,
     ) -> Result<DownloadResult> {
+        if let Some(saved) = self.save_link(input, directory, selection).await? {
+            return Ok(saved);
+        }
         if selection == Some(QUICK_MP3) {
             let (info, format) = self.mp3_selection(input).await?;
             return self.download_format(&info, &format, directory).await;
@@ -656,6 +680,19 @@ impl Engine {
         directory: &Path,
         progress: &Progress,
     ) -> Result<DownloadResult> {
+        let stream = network::validate_url(&format.url).ok().filter(|url| {
+            info.provider == hls::PROVIDER || info.provider == ytdlp::PROVIDER && hls::is_link(url)
+        });
+        if let Some(link) = stream {
+            let saved = self
+                .save_stream(link, &format.id, &info.title, directory, progress)
+                .await?;
+            match saved {
+                Some(saved) => return Ok(saved),
+                None if info.provider == hls::PROVIDER => return Err(PawketError::NotMedia),
+                None => {}
+            }
+        }
         if info.provider == ytdlp::PROVIDER {
             let backend = self.ytdlp.get().ok_or(PawketError::FormatUnavailable)?;
             if ytdlp::is_quick_audio(format) && backend.cookies().is_none() {
@@ -768,17 +805,123 @@ impl Engine {
             }
         };
         let path = storage::commit_temporary(&temp_path, directory, &info.title, extension).await?;
-        let filename = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        Ok(DownloadResult {
-            filename,
+        Ok(DownloadResult::new(&path, bytes, &info.source_url))
+    }
+
+    /// What keeps the HLS engine from being used at all, if anything.
+    fn hls_obstacle(&self) -> Option<PawketError> {
+        let signed_in = self.ytdlp.get().is_some_and(|b| b.cookies().is_some());
+        if !self.can_convert() {
+            Some(PawketError::ConverterUnavailable)
+        } else if signed_in {
+            Some(PawketError::CookiesUnavailable(
+                "Pawket’s HLS engine doesn’t use them.".into(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    async fn inspect_stream(&self, link: &Url) -> Result<MediaInfo> {
+        hls::inspect(link, network::Connections::shared(), self.abilities()).await
+    }
+
+    /// Save a link to an HLS playlist without looking it up first: the save
+    /// reads the playlists itself. None when the link or the selection isn't
+    /// for the HLS engine.
+    async fn save_link(
+        &self,
+        input: &str,
+        directory: &Path,
+        selection: Option<&str>,
+    ) -> Result<Option<DownloadResult>> {
+        let link = network::validate_url(input)?;
+        let id = match selection {
+            None => hls::BEST,
+            Some(QUICK_MP3) => hls::QUICK_MP3,
+            Some(id) => id,
+        };
+        if !hls::is_link(&link) || !hls::names_selection(id) || !self.can_convert() {
+            return Ok(None);
+        }
+        self.save_stream(link, id, "", directory, &Progress::default())
+            .await
+    }
+
+    /// Save an HLS stream with Pawket's own engine, or with yt-dlp when the
+    /// engine can't, which the result's note then says. None when the link
+    /// doesn't lead to a playlist.
+    async fn save_stream(
+        &self,
+        link: Url,
+        id: &str,
+        title: &str,
+        directory: &Path,
+        progress: &Progress,
+    ) -> Result<Option<DownloadResult>> {
+        let source_url = link.to_string();
+        let origin = hls::Origin::Playlist(link);
+        let reason = match (self.hls_obstacle(), &self.ffmpeg) {
+            (None, Some(ffmpeg)) => {
+                let job = hls::Job {
+                    connections: network::Connections::shared(),
+                    ffmpeg,
+                    directory,
+                    progress,
+                };
+                match hls::save(&job, &origin, id, title).await {
+                    Ok((path, bytes)) => {
+                        return Ok(Some(DownloadResult::new(&path, bytes, &source_url)))
+                    }
+                    Err(failure) if !failure.found => return Ok(None),
+                    Err(failure) if failure.kept || !hls::falls_back(&failure.error) => {
+                        return Err(failure.error)
+                    }
+                    Err(failure) => failure.error,
+                }
+            }
+            (obstacle, _) => obstacle.unwrap_or(PawketError::ConverterUnavailable),
+        };
+        let Some(backend) = self.ytdlp.get() else {
+            return Err(reason);
+        };
+        let format = MediaFormat {
+            id: hls::ytdlp_id(id),
+            url: source_url.clone(),
+            ..Default::default()
+        };
+        let info = MediaInfo {
+            source_url,
+            title: title.into(),
+            provider: hls::PROVIDER.into(),
+            ..Default::default()
+        };
+        let ffmpeg = self.ffmpeg.as_deref();
+        let saved = ytdlp::download_with_options(
+            &backend, ffmpeg, &info, &format, directory, progress, false,
+        )
+        .await?;
+        hls::discard(directory, &origin);
+        Ok(Some(DownloadResult {
+            note: Some(hls::fallback_note(&reason)),
+            ..saved
+        }))
+    }
+}
+
+impl DownloadResult {
+    fn new(path: &Path, bytes: u64, source_url: &str) -> Self {
+        Self {
+            filename: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             path: path.to_string_lossy().into_owned(),
             bytes,
-            source_url: info.source_url.clone(),
-        })
+            source_url: source_url.into(),
+            note: None,
+        }
     }
 }
 

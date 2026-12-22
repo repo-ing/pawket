@@ -26,6 +26,8 @@ futures-util = "0.3"
 serde_json = "1"
 scraper = "0.24"
 tempfile = "3"
+# HLS AES-128 segments: the block cipher; CBC is done by hand.
+aes = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

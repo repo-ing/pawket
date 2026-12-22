@@ -4,7 +4,7 @@ use reqwest::header::LOCATION;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use url::{Host, Url};
@@ -224,29 +224,38 @@ impl Connections {
 
     /// GET `url`, checking it and every redirect hop against the address
     /// rules and `allowed` before any connection is made.
-    pub(crate) async fn fetch(&self, mut url: Url, allowed: fn(&Url) -> bool) -> Result<Fetched> {
-        // Never silently bypass an operator-configured outbound proxy. The
-        // direct transport below is safe only when direct egress is permitted.
-        if [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
-        {
-            return Err(PawketError::ProxyUnsupported);
-        }
+    pub(crate) async fn fetch(&self, url: Url, allowed: fn(&Url) -> bool) -> Result<Fetched> {
+        self.get(url, allowed, None, false).await
+    }
+
+    /// Like `fetch`, for bytes `first..=last` of `url` when `range` is
+    /// given. With `separate`, the request goes over a connection of its
+    /// own (HTTP/1.1), as one of several fetched side by side; see
+    /// `Pinned::parts_client`.
+    pub(crate) async fn get(
+        &self,
+        mut url: Url,
+        allowed: fn(&Url) -> bool,
+        range: Option<(u64, u64)>,
+        separate: bool,
+    ) -> Result<Fetched> {
+        refuse_proxies()?;
         for redirects in 0..=MAX_REDIRECTS {
             url = validate_url(url.as_str())?;
             if !allowed(&url) {
                 return Err(PawketError::BlockedAddress);
             }
             let pinned = self.pinned(&url).await?;
-            let response = pinned.client.get(url.clone()).send().await?;
+            let client = if separate {
+                pinned.separate_client()?
+            } else {
+                pinned.client.clone()
+            };
+            let mut request = client.get(url.clone());
+            if let Some((first, last)) = range {
+                request = request.header(reqwest::header::RANGE, format!("bytes={first}-{last}"));
+            }
+            let response = request.send().await?;
             if response.status().is_redirection() {
                 if redirects == MAX_REDIRECTS {
                     return Err(PawketError::RedirectLimit);
@@ -271,6 +280,25 @@ impl Connections {
     }
 }
 
+/// Never silently bypass an operator-configured outbound proxy. The direct
+/// transport is safe only when direct egress is permitted.
+fn refuse_proxies() -> Result<()> {
+    let configured = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()));
+    if configured {
+        return Err(PawketError::ProxyUnsupported);
+    }
+    Ok(())
+}
+
 /// Where a redirect points, checked like any link the user gives.
 pub(crate) fn redirect_target(from: &Url, response: &reqwest::Response) -> Result<Url> {
     let location = response
@@ -292,6 +320,8 @@ pub(crate) fn redirect_target(from: &Url, response: &reqwest::Response) -> Resul
 #[derive(Clone)]
 pub(crate) struct Pinned {
     client: reqwest::Client,
+    /// Built on first use and shared while the host's check is fresh.
+    separate: Arc<OnceLock<reqwest::Client>>,
     host: Arc<str>,
     addresses: Arc<[SocketAddr]>,
     timeouts: Timeouts,
@@ -307,6 +337,7 @@ impl Pinned {
         let host: Arc<str> = host.to_ascii_lowercase().into();
         Ok(Self {
             client: pinned_client(&host, &addresses, timeouts).build()?,
+            separate: Arc::default(),
             host,
             addresses,
             timeouts,
@@ -322,6 +353,16 @@ impl Pinned {
         Ok(pinned_client(&self.host, &self.addresses, self.timeouts)
             .http1_only()
             .build()?)
+    }
+
+    /// One `parts_client` for the host, kept so that requests made one
+    /// after another reuse its connections.
+    fn separate_client(&self) -> Result<reqwest::Client> {
+        if let Some(client) = self.separate.get() {
+            return Ok(client.clone());
+        }
+        let client = self.parts_client()?;
+        Ok(self.separate.get_or_init(|| client).clone())
     }
 }
 
