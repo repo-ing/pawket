@@ -23,7 +23,7 @@ Both installers check the download against the release's `SHA256SUMS` before ins
 
 Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find media**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
 
-On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
+On its own Pawket saves direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, X videos, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
 
 | | Command |
 | --- | --- |
@@ -37,14 +37,14 @@ Deno lets yt-dlp handle YouTube's player checks. Releases are not code-signed ye
 
 | Source | Without extras | With FFmpeg and yt-dlp |
 | --- | --- | --- |
-| X posts (video, GIF, photos) | Every quality X offers, original files | Same, plus audio formats and video without sound |
+| X posts (video, GIF, photos) | Not at the moment: since December 18, 2026, X refuses the look-up Pawket's own reader uses | Videos and GIFs, plus audio formats and video without sound; photos can't be saved |
 | Direct file links, web pages with `<video>`/`<audio>` | Original file | Same, plus every audio format, no-sound and MP4 versions |
 | YouTube videos, Shorts | Opt-in preview for videos with direct files | Every quality up to 4K, all audio formats |
 | YouTube playlists and channels | No | First 50 entries as a checklist |
 | HLS links (`.m3u8`) to video or sound that has ended | No | Yes, with Pawket’s own engine; needs only FFmpeg |
 | SoundCloud tracks | No | Yes, with Pawket’s own engine; needs only FFmpeg. SoundCloud playlists need yt-dlp. |
 | TikTok, Dailymotion, Bilibili and most other yt-dlp sites | No | Yes |
-| Vimeo | No | Public videos through Vimeo's embeddable player, no login |
+| Vimeo | No | Public videos through Vimeo's embeddable player; since December 2026 Vimeo refuses some of them without a login |
 | Public Instagram Reels | No | Available public posts can download directly. Some posts require login. |
 | Reddit, private or members-only videos | No | May require your browser's login (`--cookies-from-browser`) |
 | DRM-protected video, live streams | No | No |
@@ -184,7 +184,7 @@ pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
 - **Order:** X posts, HLS links and SoundCloud tracks use the built-in readers first (yt-dlp only if they fail). Other links go to yt-dlp first. When only yt-dlp's generic page scan matches, Pawket's own direct-file and HTML result is used if it finds anything, which keeps exact bytes.
 - **Same limits:** every connection yt-dlp makes (redirects, embedded players, stream segments) goes through a loopback proxy inside Pawket that only allows HTTPS on port 443 to public addresses, resolved and pinned per connection. yt-dlp is limited to its native downloaders so no external tool fetches around the proxy. Existing files are preserved. yt-dlp runs with `--ignore-config --no-plugin-dirs` and without `PYTHON*` variables, so local config can't add cookies, `--exec`, plugins or output paths (this needs a yt-dlp recent enough to have `--no-plugin-dirs`). Public YouTube audio shortcuts can reuse one extractor. Pawket loads its own embedded worker code from a private temporary directory for that process. Concurrent saves and signed-in sessions use separate processes.
 - **Signed-in media:** add `--cookies-from-browser chrome` (or `firefox`, `safari`, `brave`, `edge`, `chromium`, `opera`, `vivaldi`, `whale`, optionally `:PROFILE`) to use that browser's logins, or `--cookies cookies.txt` for a Netscape-format cookies file. This covers private and members-only videos, age-restricted videos, and sites that block logged-out visitors, such as Reddit and Instagram. On macOS, Chromium browsers ask for Keychain access the first time; Safari needs Full Disk Access for the app running Pawket. Your logins then apply to every link Pawket opens, so only paste links you trust.
-- **Vimeo without a login:** Vimeo links go through Vimeo's public embeddable player (`player.vimeo.com`), which still serves logged-out visitors. Videos Vimeo encrypts for that player are refused as DRM.
+- **Vimeo without a login:** Vimeo links go through Vimeo's public embeddable player (`player.vimeo.com`), which still serves some public videos to logged-out visitors but refuses others. Videos Vimeo encrypts for that player are refused as DRM.
 - **Not supported:** DRM and live streams.
 
 ### Keeping yt-dlp up to date

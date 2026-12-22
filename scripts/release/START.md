@@ -12,10 +12,10 @@ terminal window open while you use it, and press Ctrl+C there to stop it.
 
 ## More sites and formats
 
-On its own, Pawket saves X posts, direct file links and media on ordinary web
-pages. Install FFmpeg to add HLS links, SoundCloud tracks, MP3, WAV, FLAC, Opus
-and "plays everywhere" video, and yt-dlp as well to add YouTube, TikTok, Vimeo,
-playlists and more.
+On its own, Pawket saves direct file links and media on ordinary web pages.
+Install FFmpeg to add HLS links, SoundCloud tracks, MP3, WAV, FLAC, Opus and
+"plays everywhere" video, and yt-dlp as well to add YouTube, TikTok, X videos,
+Vimeo, playlists and more.
 Pawket finds them automatically when they're on your PATH.
 
 - **macOS:** `brew install ffmpeg yt-dlp deno`
