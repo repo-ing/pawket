@@ -160,6 +160,21 @@ fn protected_and_text_only_posts_give_clear_errors() {
 }
 
 #[test]
+fn a_refusal_by_x_does_not_blame_the_link() {
+    let refused = explain(PawketError::Http(403));
+    assert_eq!(refused.code(), "source_unavailable");
+    assert!(refused.to_string().contains("X is refusing"));
+
+    let missing = explain(PawketError::Http(404));
+    assert!(missing.to_string().contains("doesn’t exist"));
+
+    assert!(matches!(
+        explain(PawketError::Http(500)),
+        PawketError::Http(500)
+    ));
+}
+
+#[test]
 fn hls_only_video_is_reported_not_hidden() {
     let json = r#"{"__typename":"Tweet","text":"clip","user":{"screen_name":"a"},
             "mediaDetails":[{"type":"video","video_info":{"variants":[
