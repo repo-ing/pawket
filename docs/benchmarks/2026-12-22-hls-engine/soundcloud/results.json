@@ -1,0 +1,222 @@
+{
+  "mode": "live",
+  "measured_at": "2026-12-22T21:32:37+00:00",
+  "host": {
+    "os": "Darwin",
+    "release": "27.3.0",
+    "machine": "arm64",
+    "cpu": "Apple M3",
+    "cores": 8,
+    "python": "3.14.5",
+    "os_version": "27.3",
+    "model": "Mac15,13",
+    "memory_bytes": 17179869184,
+    "load_start": 5.56,
+    "disk_free_start": 24378327040,
+    "load_end": 3.92,
+    "disk_free_end": 24374185984
+  },
+  "tools": {
+    "pawket": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket",
+      "bytes": 10917344,
+      "kind": "single executable"
+    },
+    "yt-dlp": {
+      "version": "2026.12.12",
+      "path": "bin/yt-dlp_macos",
+      "bytes": 136113369,
+      "kind": "standalone build, Python included"
+    },
+    "ffmpeg": {
+      "version": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "path": "/opt/homebrew/Cellar/ffmpeg/9.0.2_1/bin/ffmpeg"
+    },
+    "pawket-before": {
+      "version": "pawket 0.3.8",
+      "path": "bin/pawket-before",
+      "bytes": 10530544,
+      "kind": "single executable"
+    },
+    "hyperfine": {
+      "version": "hyperfine 1.20.0",
+      "path": "bin/hyperfine"
+    }
+  },
+  "settings": {
+    "runs": 5,
+    "warmup": 1,
+    "startup_runs": 5,
+    "startup_warmup": 3,
+    "smoke": false,
+    "pawket_flags": [
+      "--no-detect",
+      "--no-yt-dlp-update",
+      "--yt-dlp-dir <scratch>"
+    ],
+    "ytdlp_flags": [
+      "--ignore-config",
+      "--no-warnings",
+      "--no-playlist",
+      "--no-progress"
+    ],
+    "other_flags": {
+      "aria2c": [
+        "--no-conf",
+        "--auto-save-interval=10",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--http-accept-gzip=true",
+        "--file-allocation=none",
+        "-x16",
+        "-j16",
+        "-s16",
+        "--min-split-size",
+        "1M",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false"
+      ],
+      "curl": [
+        "-sS",
+        "--fail"
+      ],
+      "lux": [
+        "-m"
+      ],
+      "vsd": [
+        "save",
+        "-o <file>",
+        "-d <folder>"
+      ],
+      "N_m3u8DL-RE": [
+        "--auto-select",
+        "-M",
+        "format=mp4"
+      ]
+    }
+  },
+  "startup": {
+    "timer": "hyperfine",
+    "version": {
+      "pawket": {
+        "mean": 0.0024003998000000004,
+        "stddev": 0.00013108027417083016,
+        "median": 0.0023658330000000003,
+        "min": 0.002244541,
+        "max": 0.00260025
+      },
+      "pawket-before": {
+        "mean": 0.0023887248,
+        "stddev": 0.00013803622182673641,
+        "median": 0.002339833,
+        "min": 0.002301375,
+        "max": 0.002630875
+      },
+      "yt-dlp": {
+        "mean": 0.2120201834,
+        "stddev": 0.021652134790673905,
+        "median": 0.204185792,
+        "min": 0.19874945900000002,
+        "max": 0.250492333
+      }
+    },
+    "help": {
+      "pawket": {
+        "mean": 0.0020932496000000004,
+        "stddev": 4.47600642012498e-05,
+        "median": 0.0020740000000000003,
+        "min": 0.0020548330000000003,
+        "max": 0.0021689160000000003
+      },
+      "pawket-before": {
+        "mean": 0.0020470418,
+        "stddev": 3.6207310114119335e-05,
+        "median": 0.002056959,
+        "min": 0.002006417,
+        "max": 0.0020930000000000002
+      },
+      "yt-dlp": {
+        "mean": 0.20259706680000003,
+        "stddev": 0.0017535001800680526,
+        "median": 0.203076375,
+        "min": 0.200635834,
+        "max": 0.20463900000000002
+      }
+    },
+    "peak_rss_bytes": {
+      "pawket": 3342336,
+      "pawket-before": 3375104,
+      "yt-dlp": 63438848
+    }
+  },
+  "jobs": {
+    "mp3-soundcloud": {
+      "label": "SoundCloud track to MP3 128 kbps (3:01)",
+      "kind": "mp3",
+      "url": "https://soundcloud.com/nasa/searching-for-impact-flashes",
+      "pawket_format": "ytdlp-mp3-128",
+      "transport": "",
+      "runs": 3,
+      "warmup": 1,
+      "tools": {
+        "pawket-before": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.2686,
+            2.7788,
+            2.7162
+          ],
+          "median_wall_s": 2.7788,
+          "median_first_byte_s": 1.0907,
+          "median_cpu_s": 2.07,
+          "median_peak_rss_bytes": 82968576,
+          "median_output_bytes": 2895246,
+          "min_wall_s": 2.7162,
+          "max_wall_s": 3.2686,
+          "mib_per_s": 0.9936381711090866
+        },
+        "yt-dlp": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            3.0801,
+            3.5332,
+            3.3187
+          ],
+          "median_wall_s": 3.3187,
+          "median_first_byte_s": 1.2209,
+          "median_cpu_s": 2.19,
+          "median_peak_rss_bytes": 83656704,
+          "median_output_bytes": 2895387,
+          "min_wall_s": 3.0801,
+          "max_wall_s": 3.5332,
+          "mib_per_s": 0.8320294747812526
+        },
+        "pawket": {
+          "runs": 3,
+          "succeeded": 3,
+          "failures": [],
+          "samples": [
+            2.4605,
+            2.4479,
+            2.4121
+          ],
+          "median_wall_s": 2.4479,
+          "median_first_byte_s": 1.1573,
+          "median_cpu_s": 1.45,
+          "median_peak_rss_bytes": 19496960,
+          "median_output_bytes": 2895664,
+          "min_wall_s": 2.4121,
+          "max_wall_s": 2.4605,
+          "mib_per_s": 1.1281181362564596
+        }
+      }
+    }
+  }
+}
