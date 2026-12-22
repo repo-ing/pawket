@@ -2,7 +2,8 @@
 //!
 //! Uses X's public, unauthenticated embed endpoint
 //! (`cdn.syndication.twimg.com/tweet-result`), the same JSON that powers
-//! embedded posts on other websites. It returns the post's media with direct
+//! embedded posts on other websites, asked for the way X's embed widget asks
+//! (see `signature`). It returns the post's media with direct
 //! progressive MP4 variants on `video.twimg.com` and original photos on
 //! `pbs.twimg.com`. No login, cookies, API key or third-party service is used.
 //! Every returned URL is revalidated by the shared network policy.
@@ -13,14 +14,17 @@ use crate::{
 };
 use hls::playlist_has_audio;
 use serde::Deserialize;
+use signature::{signature, EMBED_ORIGIN};
 use token::syndication_token;
 use url::Url;
 
 mod hls;
+mod signature;
 mod token;
 
 const POST_HOSTS: [&str; 2] = ["x.com", "twitter.com"];
 const SYNDICATION_ENDPOINT: &str = "https://cdn.syndication.twimg.com/tweet-result";
+const SYNDICATION_HOST: &str = "cdn.syndication.twimg.com";
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_POST_ID_DIGITS: usize = 20;
 const MAX_PLAYLIST_BYTES: u64 = 64 * 1024;
@@ -57,8 +61,12 @@ pub async fn inspect(source: &Url, post_id: &str) -> Result<MediaInfo> {
         .query_pairs_mut()
         .append_pair("id", post_id)
         .append_pair("lang", "en")
-        .append_pair("token", &syndication_token(post_id));
-    let (_, response) = network::fetch(endpoint).await.map_err(explain)?;
+        .append_pair("token", &syndication_token(post_id))
+        .extend_pairs(signature(post_id));
+    let only_x: fn(&Url) -> bool = |url| url.host_str() == Some(SYNDICATION_HOST);
+    let response = network::fetch_from(endpoint, EMBED_ORIGIN, only_x)
+        .await
+        .map_err(explain)?;
     let body = network::read_limited(response, MAX_HTML_BYTES).await?;
     let post: Post = serde_json::from_slice(&body)
         .map_err(|_| unavailable("X sent back something unexpected. Please try again later."))?;
@@ -153,8 +161,9 @@ fn unavailable(message: &str) -> PawketError {
 }
 
 /// What an HTTP error from the embed endpoint means for the person saving.
-/// Since 2026-12-18 X answers 403 for every post unless its own embed widget
-/// asks, so a 403 says nothing about the link. yt-dlp still saves most videos.
+/// X answers 403 for every post when it doesn't take the request for its embed
+/// widget's, so a 403 says nothing about the link: X has probably changed the
+/// signature. yt-dlp still saves most videos then.
 fn explain(error: PawketError) -> PawketError {
     match error {
         PawketError::Http(404) => unavailable("That X post doesn’t exist, or it was deleted."),

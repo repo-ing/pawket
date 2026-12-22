@@ -155,6 +155,19 @@ pub async fn fetch_scoped(url: Url, allowed: fn(&Url) -> bool) -> Result<(Url, r
     Ok((fetched.url, fetched.response))
 }
 
+/// Like `fetch_scoped`, naming in the `Origin` header the page that asks.
+/// Every host in `allowed` gets to see it.
+pub(crate) async fn fetch_from(
+    url: Url,
+    origin: &'static str,
+    allowed: fn(&Url) -> bool,
+) -> Result<reqwest::Response> {
+    let fetched = Connections::shared()
+        .send(url, allowed, None, false, Some(origin))
+        .await?;
+    Ok(fetched.response)
+}
+
 /// How long a host's checked addresses, and the connections open to them,
 /// are reused before the host is looked up and checked again.
 const REUSE_FOR: Duration = Duration::from_secs(120);
@@ -234,10 +247,21 @@ impl Connections {
     /// `Pinned::parts_client`.
     pub(crate) async fn get(
         &self,
+        url: Url,
+        allowed: fn(&Url) -> bool,
+        range: Option<(u64, u64)>,
+        separate: bool,
+    ) -> Result<Fetched> {
+        self.send(url, allowed, range, separate, None).await
+    }
+
+    async fn send(
+        &self,
         mut url: Url,
         allowed: fn(&Url) -> bool,
         range: Option<(u64, u64)>,
         separate: bool,
+        origin: Option<&'static str>,
     ) -> Result<Fetched> {
         refuse_proxies()?;
         for redirects in 0..=MAX_REDIRECTS {
@@ -254,6 +278,9 @@ impl Connections {
             let mut request = client.get(url.clone());
             if let Some((first, last)) = range {
                 request = request.header(reqwest::header::RANGE, format!("bytes={first}-{last}"));
+            }
+            if let Some(origin) = origin {
+                request = request.header(reqwest::header::ORIGIN, origin);
             }
             let response = request.send().await?;
             if response.status().is_redirection() {
@@ -453,6 +480,24 @@ mod tests {
 
     async fn body(fetched: Fetched) -> Vec<u8> {
         read_limited(fetched.response, 1 << 24).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_request_that_names_its_page_sends_an_origin() {
+        let server = TestServer::start(|_: &_| Reply::ok(b"{}".to_vec())).await;
+        let connections = quick();
+        for origin in [None, Some("https://embed.example")] {
+            connections
+                .send(server.url("/post"), |_| true, None, false, origin)
+                .await
+                .unwrap();
+        }
+        let sent: Vec<Option<String>> = server
+            .requests()
+            .iter()
+            .map(|request| request.header("origin").map(str::to_owned))
+            .collect();
+        assert_eq!(sent, [None, Some("https://embed.example".to_owned())]);
     }
 
     #[tokio::test]

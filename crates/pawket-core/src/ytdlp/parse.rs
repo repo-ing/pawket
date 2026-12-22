@@ -361,6 +361,7 @@ pub(crate) fn error_from(stderr: &str, has_cookies: bool) -> PawketError {
         "login required",
         "requires login",
         "authentication is required",
+        "http error 401",
         "account credentials",
         "private video",
         "video is private",
@@ -726,6 +727,11 @@ mod tests {
                 "{stderr}"
             );
         }
+        // Vimeo's player, for a video it shows only to people with a login.
+        let refused = "ERROR: [vimeo] 1: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)";
+        assert!(error_from(refused, false)
+            .to_string()
+            .contains("needs a signed-in account"));
         let login = "ERROR: [vimeo] 1: The web client only works when logged-in.";
         assert!(error_from(login, false)
             .to_string()

@@ -9,7 +9,7 @@
 [![Downloads](https://img.shields.io/github/downloads/repo-ing/pawket/total)](https://github.com/repo-ing/pawket/releases)
 [![License: MIT](https://img.shields.io/github/license/repo-ing/pawket)](LICENSE)
 
-Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages, HLS links and SoundCloud tracks by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube, X videos and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
+Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages, X posts, HLS links and SoundCloud tracks by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
@@ -191,7 +191,7 @@ python3 benchmarks/bench.py --live            # over the internet
 | HLS, 1080p with separate audio (local server) | 110 ms | 747 ms |
 | Large direct files | Up to 8 connections when one is slow; resumes where it stopped | One connection, resumes; or aria2c with `--downloader aria2c` |
 | Ways to use it | Web app, command line, Chrome extension, MCP server, HTTP API | Command line, Python library |
-| Sites | Direct files, web pages, HLS links and SoundCloud tracks natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
+| Sites | Direct files, web pages, X posts, HLS links and SoundCloud tracks natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
 | Where it connects | Public HTTPS addresses only, DNS pinned per connection, yt-dlp's traffic included | Wherever a link or page points |
 | Keeping current | Keeps the yt-dlp it found up to date, checked against yt-dlp's `SHA2-256SUMS` | `yt-dlp -U` |
 

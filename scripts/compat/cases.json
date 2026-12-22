@@ -236,7 +236,7 @@
       "id": "vimeo-public",
       "provider": "Vimeo",
       "situation": "Public video through the player",
-      "url": "https://vimeo.com/22444573",
+      "url": "https://vimeo.com/336812686",
       "requires": [
         "yt-dlp",
         "ffmpeg"
@@ -257,9 +257,25 @@
           "audio"
         ],
         "seconds": [
-          34,
-          37
+          40,
+          42
         ]
+      }
+    },
+    {
+      "id": "vimeo-guarded",
+      "provider": "Vimeo",
+      "situation": "Public video Vimeo guards from visitors without a login",
+      "url": "https://vimeo.com/22444573",
+      "requires": [
+        "yt-dlp"
+      ],
+      "note": "Saved without a login until December 2026.",
+      "expect": {
+        "error": [
+          "source_unavailable"
+        ],
+        "message": "signed-in account"
       }
     },
     {

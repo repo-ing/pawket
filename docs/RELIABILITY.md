@@ -18,40 +18,41 @@ Each row is one real public link. Pawket finds its files through the same local 
 <!-- compat:begin -->
 Run on 2026-12-22 · pawket 0.4.0 · yt-dlp 2026.12.12 · ffmpeg 9.0.2 · macOS 27.3 arm64 · network: home broadband
 
-**16 of 24 passed**, 8 failed.
+**25 of 25 passed**.
 
 | Provider | Situation | Result | Route | Time | What was checked |
 | --- | --- | --- | --- | ---: | --- |
-| X | Video with sound | **Failed** | `ytdlp` | 1.3 s | 15 formats; route 'ytdlp', expected x |
-| X | Video without sound | **Failed** | `ytdlp` | 1.6 s | 12 formats; route 'ytdlp', expected x; has_audio should be false on every video |
-| X | GIF | **Failed** | `ytdlp` | 0.9 s | 8 formats; route 'ytdlp', expected x; has_audio should be false on every video |
-| X | Photo | **Failed** |  | 0.9 s | source_unavailable: X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine. |
-| X | Protected account | **Failed** |  | 0.8 s | `source_unavailable` is right, but the message does not match /signed in/: X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine. |
-| X | Deleted or missing post | **Failed** |  | 0.9 s | `source_unavailable` is right, but the message does not match /doesn.t exist\|deleted/: X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine. |
-| X | Post with no media | **Failed** |  | 0.9 s | `source_unavailable` is right, but the message does not match /no video, GIF or photo/: X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine. |
-| YouTube | Video with sound, several qualities | Pass | `ytdlp` | 4.7 s | 11 formats; saved h264 192×144 + aac, 19.1 s, 506.0 KB |
-| YouTube | Short, saved as MP3 | Pass | `ytdlp` | 3.3 s | 22 formats; saved mp3, 3.3 s, 54.1 KB |
+| X | Video with sound | Pass | `x` | 0.7 s | 14 formats; saved h264 480×270 + aac, 9.3 s, 206.3 KB |
+| X | Video without sound | Pass | `x` | 1.3 s | 3 formats; saved h264 480×270, 60.0 s, 2.0 MB |
+| X | GIF | Pass | `x` | 0.7 s | 1 format; saved h264 320×320, 0.4 s, 10.9 KB |
+| X | Photo | Pass | `x` | 0.6 s | 1 format; saved mjpeg 1386×1415, 216.2 KB |
+| X | Protected account | Pass |  | 1.0 s | `source_unavailable`: X only shows this post to people who are signed in. You’re unable to view this post because this account owner limits who can view their posts. |
+| X | Deleted or missing post | Pass |  | 1.1 s | `source_unavailable`: That X post doesn’t exist, or it was deleted. |
+| X | Post with no media | Pass |  | 1.2 s | `source_unavailable`: That X post has no video, GIF or photo to save. |
+| YouTube | Video with sound, several qualities | Pass | `ytdlp` | 4.2 s | 11 formats; saved h264 192×144 + aac, 19.1 s, 506.0 KB |
+| YouTube | Short, saved as MP3 | Pass | `ytdlp` | 5.6 s | 22 formats; saved mp3, 3.3 s, 54.1 KB |
 | YouTube | Audio only, original track | Pass | `ytdlp` | 2.8 s | 11 formats; saved opus, 19.0 s, 252.2 KB |
-| YouTube | Missing video | Pass |  | 1.6 s | `source_unavailable`: Couldn’t read that link: This video is unavailable |
-| Vimeo | Public video through the player | **Failed** |  | 1.4 s | source_unavailable: Couldn’t read that link: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>) |
-| Vimeo | DRM-protected video | Pass | `ytdlp` | 4.6 s | 15 formats; saving refused with `source_unavailable`: This video is DRM-protected, so it can't be saved. |
-| HLS link | AES-128 video with sound | Pass | `hls` | 1.7 s | 19 formats; saved h264 1264×528 + aac, 118.1 s, 31.2 MB |
-| SoundCloud | Audio track | Pass | `soundcloud` | 2.5 s | 7 formats; saved aac, 143.2 s, 1.7 MB |
-| TikTok | Video with sound | Pass | `ytdlp` | 4.6 s | 12 formats; saved h264 576×1024 + aac, 10.5 s, 3.0 MB |
-| Dailymotion | Video with sound | Pass | `ytdlp` | 4.9 s | 14 formats; saved aac + h264 512×288, 186.9 s, 10.9 MB |
-| Direct file | MP4 link | Pass | `direct_https` | 0.5 s | 8 formats; saved h264 320×176 + aac + aac, 10.0 s, 788.5 KB |
-| Direct file | MP3 link | Pass | `direct_https` | 0.5 s | 7 formats; saved mp3, 1.5 s, 28.9 KB |
-| Direct file | Link that redirects to the file | Pass | `direct_https` | 1.0 s | 7 formats; saved vorbis, 6.1 s, 104.8 KB |
-| Direct file | File that does not exist | Pass |  | 1.2 s | `http_error`: That site answered with an error (404). The link may be wrong or private. |
-| Web page | Page with several video files | Pass | `ytdlp` | 1.0 s | 21 formats |
-| Web page | Page with an audio file | Pass | `ytdlp` | 2.6 s | 7 formats; saved mp3, 6.1 s, 137.6 KB |
-| Web page | Page with no media | Pass |  | 1.1 s | `unsupported_source`: No files found on that page. Try a direct link to the video, audio or image. |
+| YouTube | Missing video | Pass |  | 1.4 s | `source_unavailable`: Couldn’t read that link: This video is unavailable |
+| Vimeo | Public video through the player | Pass | `ytdlp` | 3.8 s | 17 formats; saved h264 426×240 + aac, 40.7 s, 1.5 MB |
+| Vimeo | Public video Vimeo guards from visitors without a login | Pass |  | 1.1 s | `source_unavailable`: That one needs a signed-in account. Start Pawket with --cookies-from-browser <browser> to use your logins. |
+| Vimeo | DRM-protected video | Pass | `ytdlp` | 3.4 s | 15 formats; saving refused with `source_unavailable`: This video is DRM-protected, so it can't be saved. |
+| HLS link | AES-128 video with sound | Pass | `hls` | 2.6 s | 19 formats; saved h264 1264×528 + aac, 118.1 s, 31.2 MB |
+| SoundCloud | Audio track | Pass | `soundcloud` | 2.7 s | 7 formats; saved aac, 143.2 s, 1.7 MB |
+| TikTok | Video with sound | Pass | `ytdlp` | 4.1 s | 12 formats; saved h264 576×1024 + aac, 10.5 s, 3.0 MB |
+| Dailymotion | Video with sound | Pass | `ytdlp` | 5.0 s | 14 formats; saved aac + h264 512×288, 186.9 s, 10.9 MB |
+| Direct file | MP4 link | Pass | `direct_https` | 0.6 s | 8 formats; saved h264 320×176 + aac + aac, 10.0 s, 788.5 KB |
+| Direct file | MP3 link | Pass | `direct_https` | 0.4 s | 7 formats; saved mp3, 1.5 s, 28.9 KB |
+| Direct file | Link that redirects to the file | Pass | `direct_https` | 1.2 s | 7 formats; saved vorbis, 6.1 s, 104.8 KB |
+| Direct file | File that does not exist | Pass |  | 1.5 s | `http_error`: That site answered with an error (404). The link may be wrong or private. |
+| Web page | Page with several video files | Pass | `ytdlp` | 1.3 s | 21 formats |
+| Web page | Page with an audio file | Pass | `ytdlp` | 2.7 s | 7 formats; saved mp3, 6.1 s, 137.6 KB |
+| Web page | Page with no media | Pass |  | 0.9 s | `unsupported_source`: No files found on that page. Try a direct link to the video, audio or image. |
 <!-- compat:end -->
 
-None of the eight failures is new in 0.4.0: the published 0.3.8 failed the same eight links on the same day.
+Two sites changed what they allow in December 2026:
 
-- **X (7 rows):** since December 18, 2026, X refuses the public look-up Pawket's own reader uses. Videos and GIFs are still found, through yt-dlp, but those rows fail because they expect Pawket's own reader. Photos can't be saved, and Pawket can't tell a protected, deleted or text-only post from the refusal, so it says that X refused.
-- **Vimeo (1 row):** Vimeo now refuses this public video without a login (401), to yt-dlp on its own as well. It still serves some others: of two more public videos tried that day, Pawket could read one.
+- **X:** since December 18, 2026, X answers only requests that look like its own embed widget's. 0.3.8 fails all seven X rows for that reason; 0.4.0 signs its requests the way the widget does. When X changes the signature, these rows will fail again until Pawket follows.
+- **Vimeo:** in December 2026 Vimeo started guarding some public videos from visitors without a login. The video this table used to save is one of them, so it's now the row that checks Pawket says a login is needed, and another public video took its place.
 
 ### Rerun it
 

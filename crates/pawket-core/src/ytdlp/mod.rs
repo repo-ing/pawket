@@ -243,7 +243,18 @@ pub(crate) async fn inspect(
     source: &Url,
     abilities: Abilities,
 ) -> Result<(MediaInfo, bool)> {
-    let (url, route_args) = routed_link(source.as_str()).await?;
+    by_route(backend, source.as_str(), |url, args| {
+        look_up(backend, url, args, abilities)
+    })
+    .await
+}
+
+async fn look_up(
+    backend: &Backend,
+    url: Url,
+    route_args: Vec<String>,
+    abilities: Abilities,
+) -> Result<(MediaInfo, bool)> {
     let proxy = GuardProxy::start().await?;
     let mut command = backend.command(&proxy);
     command
@@ -291,7 +302,19 @@ pub(crate) async fn caption_text(
     if !crate::captions::is_plain_language(lang) {
         return Err(PawketError::FormatUnavailable);
     }
-    let (url, route_args) = routed_link(source.as_str()).await?;
+    by_route(backend, source.as_str(), |url, args| {
+        fetch_captions(backend, url, args, lang, automatic)
+    })
+    .await
+}
+
+async fn fetch_captions(
+    backend: &Backend,
+    url: Url,
+    route_args: Vec<String>,
+    lang: &str,
+    automatic: bool,
+) -> Result<String> {
     let work = tempfile::Builder::new()
         .prefix("pawket-captions-")
         .tempdir()?;
@@ -371,13 +394,34 @@ async fn checked_link(link: &str) -> Result<Url> {
 
 /// A checked link moved to the site's public route where it has one (for
 /// example Vimeo's player), with the arguments that route needs.
-async fn routed_link(link: &str) -> Result<(Url, Vec<String>)> {
+async fn routed_link(link: &str, signed_in: bool) -> Result<(Url, Vec<String>)> {
     let source = checked_link(link).await?;
-    let (url, args) = routes::public_route(&source);
+    let (url, args) = routes::public_route(&source, signed_in);
     if url != source {
         checked_link(url.as_str()).await?;
     }
     Ok((url, args))
+}
+
+/// Run `attempt` with the link's route and its arguments. With a login that
+/// is the site's own page; when the page refuses, because the login is for
+/// another site, the public route gets a turn too.
+async fn by_route<T, F, Attempt>(backend: &Backend, link: &str, attempt: F) -> Result<T>
+where
+    F: Fn(Url, Vec<String>) -> Attempt,
+    Attempt: std::future::Future<Output = Result<T>>,
+{
+    let signed_in = backend.cookies().is_some();
+    let (page, args) = routed_link(link, signed_in).await?;
+    let refused = match attempt(page.clone(), args).await {
+        Err(error @ PawketError::SourceUnavailable(_)) if signed_in => error,
+        answer => return answer,
+    };
+    let (public, args) = routed_link(link, false).await?;
+    if public == page {
+        return Err(refused);
+    }
+    attempt(public, args).await.map_err(|_| refused)
 }
 
 /// Bytes across the files of one run; yt-dlp restarts its counter for each
@@ -432,12 +476,37 @@ pub(crate) async fn download_with_options(
     progress: &Progress,
     direct_audio: bool,
 ) -> Result<DownloadResult> {
+    by_route(backend, &format.url, |url, args| {
+        save(
+            backend,
+            ffmpeg,
+            info,
+            format,
+            directory,
+            progress,
+            direct_audio,
+            (url, args),
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save(
+    backend: &Backend,
+    ffmpeg: Option<&Path>,
+    info: &MediaInfo,
+    format: &MediaFormat,
+    directory: &Path,
+    progress: &Progress,
+    direct_audio: bool,
+    (url, route_args): (Url, Vec<String>),
+) -> Result<DownloadResult> {
     let plan = select::plan(&format.id, ffmpeg.is_some()).ok_or(if ffmpeg.is_none() {
         PawketError::ConverterUnavailable
     } else {
         PawketError::FormatUnavailable
     })?;
-    let (url, route_args) = routed_link(&format.url).await?;
     tokio::fs::create_dir_all(directory).await?;
     let work = tempfile::Builder::new()
         .prefix(".pawket-ytdlp-")
@@ -810,6 +879,71 @@ mod tests {
             .unwrap();
         assert_eq!(original.ytdlp_version().as_deref(), Some("2026.11.23"));
         assert_eq!(other.ytdlp_version().as_deref(), Some("2026.12.12"));
+    }
+
+    /// A stand-in for yt-dlp that writes down each link it's given, and
+    /// answers only for links holding `serves`; others get Vimeo's refusal.
+    #[cfg(unix)]
+    async fn vimeo_backend(dir: &Path, serves: &str, login: bool) -> Backend {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("yt-dlp");
+        let script = format!(
+            r#"#!/bin/sh
+for link; do :; done
+[ "$link" = --version ] && echo 2026.12.12 && exit
+echo "$link" >> '{}/asked'
+case "$link" in
+*{serves}*) echo '{{"title":"Clip","extractor_key":"Vimeo","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360}}' ;;
+*) echo 'ERROR: [vimeo] 1: Unable to download webpage: HTTP Error 401: Unauthorized' >&2; exit 1 ;;
+esac
+"#,
+            dir.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = check_executable(path).await.unwrap();
+        if login {
+            backend.with_cookies(CookieSource::browser("firefox").unwrap())
+        } else {
+            backend
+        }
+    }
+
+    /// Looks a video up and says which links yt-dlp was given.
+    #[cfg(unix)]
+    async fn vimeo_look_up(serves: &str, login: bool) -> (Result<MediaInfo>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = vimeo_backend(dir.path(), serves, login).await;
+        let source = Url::parse("https://vimeo.com/76979871").unwrap();
+        let answer = inspect(&backend, &source, Abilities::default()).await;
+        let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap();
+        (
+            answer.map(|(info, _)| info),
+            asked.lines().collect::<Vec<_>>().join(" "),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "looks vimeo.com's address up, so it needs a network"]
+    async fn a_login_uses_vimeos_own_page_and_then_its_player() {
+        const PAGE: &str = "https://vimeo.com/76979871";
+        const PLAYER: &str = "https://player.vimeo.com/video/76979871";
+        let (info, asked) = vimeo_look_up("player.", false).await;
+        assert!(info.is_ok());
+        assert_eq!(asked, PLAYER);
+        // Saving a choice goes back to the page that listed it.
+        let (info, asked) = vimeo_look_up("//vimeo.com/", true).await;
+        assert_eq!(info.unwrap().formats[0].url, PAGE);
+        assert_eq!(asked, PAGE);
+        // The login is for another site: the player still gets its turn.
+        let (info, asked) = vimeo_look_up("player.", true).await;
+        assert_eq!(info.unwrap().formats[0].url, PLAYER);
+        assert_eq!(asked, format!("{PAGE} {PLAYER}"));
+        for login in [false, true] {
+            let error = vimeo_look_up("nothing", login).await.0.unwrap_err();
+            assert!(error.to_string().contains("signed-in account"), "{error}");
+        }
     }
 
     #[cfg(unix)]

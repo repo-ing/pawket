@@ -1,5 +1,6 @@
 //! Public routes for sites whose main pages now need a login in yt-dlp,
-//! but whose own embeddable players still serve anonymous visitors.
+//! but whose own embeddable players still serve anonymous visitors. Vimeo's
+//! player does so only for some videos; for the others it wants a login.
 
 use crate::providers::host_matches;
 use url::Url;
@@ -11,9 +12,10 @@ const MAX_VIMEO_HASH_CHARS: usize = 20;
 /// Vimeo paths that list several videos rather than one.
 const VIMEO_COLLECTIONS: [&str; 5] = ["showcase", "album", "user", "ondemand", "upload"];
 
-/// The link to give yt-dlp, plus any extra arguments that route needs.
-pub(crate) fn public_route(url: &Url) -> (Url, Vec<String>) {
-    if let Some(player) = vimeo_player(url) {
+/// The link to give yt-dlp, plus any extra arguments that route needs. With
+/// a login (`signed_in`) a site's own page is the better route.
+pub(crate) fn public_route(url: &Url, signed_in: bool) -> (Url, Vec<String>) {
+    if let Some(player) = vimeo_player(url).filter(|_| !signed_in) {
         return (player, vec!["--referer".into(), VIMEO_REFERER.into()]);
     }
     if is_vimeo_player(url) {
@@ -72,8 +74,19 @@ mod tests {
     use super::*;
 
     fn route(input: &str) -> (String, Vec<String>) {
-        let (url, args) = public_route(&Url::parse(input).unwrap());
+        let (url, args) = public_route(&Url::parse(input).unwrap(), false);
         (url.to_string(), args)
+    }
+
+    #[test]
+    fn a_login_keeps_vimeos_own_page() {
+        for link in [
+            "https://vimeo.com/76979871",
+            "https://player.vimeo.com/video/76979871",
+        ] {
+            let url = Url::parse(link).unwrap();
+            assert_eq!(public_route(&url, true).0, url);
+        }
     }
 
     #[test]
