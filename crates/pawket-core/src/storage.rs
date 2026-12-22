@@ -2,6 +2,38 @@ use crate::{PawketError, Result};
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
+/// A file whose lock ends when this is dropped. Closing the file isn't
+/// enough: a program started at that moment has a copy of it for an instant,
+/// and the lock would last as long.
+pub(crate) struct Locked(std::fs::File);
+
+impl Locked {
+    /// Nothing when someone else holds the lock.
+    pub(crate) fn new(file: std::fs::File) -> Option<Self> {
+        file.try_lock().is_ok().then_some(Self(file))
+    }
+}
+
+impl std::ops::Deref for Locked {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &std::fs::File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut std::fs::File {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// How the names of temporary files start.
 pub(crate) const TEMPORARY: &str = ".pawket-part-";
 

@@ -297,6 +297,9 @@ impl Drop for Store {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(record);
         }
+        // Closing the file isn't enough: a program started at this moment
+        // has a copy of it for an instant, and the lock would last as long.
+        let _ = self.file.unlock();
     }
 }
 
@@ -574,6 +577,19 @@ mod tests {
             assert_eq!(fed(&second), expected, "stopped after {stop}");
             drop(second);
         }
+    }
+
+    #[test]
+    fn a_program_started_meanwhile_does_not_hold_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = open(dir.path(), "one");
+        first.add(segment(0, b"new"), false, 0).unwrap();
+        first.add(segment(6_000, b"new"), false, 0).unwrap();
+        // What a new process has until it runs its own program.
+        let inherited = first.file().try_clone().unwrap();
+        first.keep();
+        assert_eq!(open(dir.path(), "one").next(), 1);
+        drop(inherited);
     }
 
     #[test]
