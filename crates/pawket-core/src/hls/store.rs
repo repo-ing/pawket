@@ -22,10 +22,11 @@ use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempPath;
 
 pub(super) const PREFIX: &str = ".pawket-stream-";
-/// Resume files untouched for this long belong to saves nobody finished.
+/// Files untouched for this long belong to saves nobody finished.
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often progress is recorded, and at most what share of the time the
-/// disk may spend on it.
+/// When progress is first recorded, how often after that, and at most what
+/// share of the time the disk may spend on it.
+const FIRST_CHECKPOINT: Duration = Duration::from_millis(250);
 const CHECKPOINT: Duration = Duration::from_secs(1);
 const CHECKPOINT_SHARE: u32 = 10;
 /// How much of the file one read hands to FFmpeg.
@@ -63,10 +64,7 @@ pub(super) struct Store {
     feed: Arc<Feed>,
     /// The length of the file a resumed save must match before it goes on.
     unverified: Option<u64>,
-    recorded: usize,
-    saved: Instant,
-    wait: Duration,
-    recording: Option<JoinHandle<Duration>>,
+    recorder: Option<Recorder>,
 }
 
 /// What became of a segment handed to a store.
@@ -94,7 +92,7 @@ impl Store {
         if file.try_lock().is_err() {
             // Another save of this stream into this folder is under way.
             let (file, temporary) = tempfile::Builder::new()
-                .prefix(".pawket-part-")
+                .prefix(crate::storage::TEMPORARY)
                 .tempfile_in(directory)?
                 .into_parts();
             let path = temporary.to_path_buf();
@@ -150,10 +148,7 @@ impl Store {
             clock,
             feed: Arc::default(),
             unverified: None,
-            recorded: 0,
-            saved: Instant::now(),
-            wait: CHECKPOINT,
-            recording: None,
+            recorder: None,
         }
     }
 
@@ -188,6 +183,13 @@ impl Store {
 
     pub(super) fn file(&self) -> Arc<File> {
         self.file.clone()
+    }
+
+    /// Where to put the joined file: one name per stream, so that a save
+    /// that was killed leaves one file at most, which the next replaces.
+    pub(super) fn joined(&self) -> Option<PathBuf> {
+        let known = self.record.is_some();
+        known.then(|| self.path.with_extension("joined"))
     }
 
     pub(super) fn shifts(&self) -> Arc<Shifts> {
@@ -260,47 +262,28 @@ impl Store {
         Ok(held == data)
     }
 
-    /// Record what is done, when it is time to. The disk syncs in the
-    /// background while segments keep arriving, and a segment is never
-    /// recorded before its bytes are on their way to the disk.
+    /// Have what is done recorded when it is next time to.
     fn checkpoint(&mut self) {
-        if self.saved.elapsed() < self.wait {
-            return;
-        }
-        if let Some(recording) = self.recording.take_if(|r| r.is_finished()) {
-            let took = recording.join().unwrap_or_default();
-            self.wait = CHECKPOINT.max(took * CHECKPOINT_SHARE);
-        }
-        if self.recording.is_some() {
-            return;
-        }
-        let (Some(path), Some(state)) = (self.record.clone(), self.resume_at.clone()) else {
+        let (Some(path), Some(state)) = (&self.record, &self.resume_at) else {
             return;
         };
-        let file = self.file.clone();
-        self.recorded = state.done;
-        self.saved = Instant::now();
-        self.recording = Some(std::thread::spawn(move || {
-            let started = Instant::now();
-            // A failed checkpoint only means less to carry on from.
-            let _ = write_record(&file, &path, &state);
-            started.elapsed()
-        }));
+        self.recorder
+            .get_or_insert_with(|| Recorder::start(self.file.clone(), path.clone()))
+            .note(state.clone());
     }
 
-    fn settle(&mut self) {
-        if let Some(recording) = self.recording.take() {
-            let _ = recording.join();
-        }
+    /// Stop recording: how many segments the record on disk covers.
+    fn settle(&mut self) -> usize {
+        self.recorder.take().map_or(0, Recorder::stop)
     }
 
     /// The save stopped before the end and trying again can help: leave the
     /// file for next time. Otherwise it goes when the store is dropped.
     pub(super) fn keep(mut self) {
-        self.settle();
+        let recorded = self.settle();
         // A file nothing was added to keeps the record it came with.
         if let (Some(record), Some(state)) = (&self.record, &self.resume_at) {
-            if state.done != self.recorded {
+            if state.done != recorded {
                 let _ = write_record(&self.file, record, state);
             }
         }
@@ -315,6 +298,60 @@ impl Drop for Store {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(record);
         }
+    }
+}
+
+/// Records progress in the background while segments keep arriving. It takes
+/// the latest there is each time: segments come in bursts, and recording at
+/// the first of one would leave out the rest.
+struct Recorder {
+    shared: Arc<(Mutex<Pending>, Condvar)>,
+    thread: JoinHandle<usize>,
+}
+
+#[derive(Default)]
+struct Pending {
+    state: Option<Record>,
+    stopped: bool,
+}
+
+impl Recorder {
+    fn start(file: Arc<File>, path: PathBuf) -> Self {
+        let shared: Arc<(Mutex<Pending>, Condvar)> = Arc::default();
+        let own = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let (pending, stop) = &*own;
+            let (mut wait, mut recorded) = (FIRST_CHECKPOINT, 0);
+            loop {
+                let state = {
+                    let (mut pending, _) = stop
+                        .wait_timeout_while(super::lock(pending), wait, |p| !p.stopped)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if pending.stopped {
+                        return recorded;
+                    }
+                    pending.state.take()
+                };
+                let Some(state) = state else { continue };
+                let started = Instant::now();
+                // A failed checkpoint only means less to carry on from.
+                if write_record(&file, &path, &state).is_ok() {
+                    recorded = state.done;
+                }
+                wait = CHECKPOINT.max(started.elapsed() * CHECKPOINT_SHARE);
+            }
+        });
+        Self { shared, thread }
+    }
+
+    fn note(&self, state: Record) {
+        super::lock(&self.shared.0).state = Some(state);
+    }
+
+    fn stop(self) -> usize {
+        super::lock(&self.shared.0).stopped = true;
+        self.shared.1.notify_all();
+        self.thread.join().unwrap_or_default()
     }
 }
 
@@ -351,7 +388,7 @@ pub(super) fn discard(directory: &Path, tag: &str) {
 }
 
 fn clear_abandoned(directory: &Path) {
-    each_file(directory, PREFIX, |entry| {
+    let clear = |entry: &std::fs::DirEntry| {
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -361,7 +398,9 @@ fn clear_abandoned(directory: &Path) {
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
-    });
+    };
+    each_file(directory, PREFIX, clear);
+    each_file(directory, crate::storage::TEMPORARY, clear);
 }
 
 fn each_file(directory: &Path, prefix: &str, mut act: impl FnMut(&std::fs::DirEntry)) {

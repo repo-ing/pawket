@@ -671,6 +671,10 @@ def parse_range(header: str, size: int) -> tuple[int, int] | None:
 
 class FixtureServer(ThreadingHTTPServer):
     daemon_threads = True
+    # Python's default of 5 waiting connections resets a downloader that opens
+    # more at once, which no real web server would do. That costs whichever
+    # tool is hit its own retry pause, so it measures luck.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         # Downloaders drop connections they no longer need; that's normal.

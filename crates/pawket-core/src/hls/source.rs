@@ -37,8 +37,8 @@ pub(super) struct Track {
 /// Everything a save needs to know about a link.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Source {
-    /// Where the link led.
-    pub url: Url,
+    /// What to call it when nobody chose a name.
+    pub title: String,
     pub tracks: Vec<Track>,
     /// The second track is the sound for the first.
     pub separate_sound: bool,
@@ -140,11 +140,13 @@ pub(super) async fn load(
     origin: &Origin,
     wanted: &Wanted,
 ) -> Result<Source> {
-    let (url, text) = read(connections, &origin.playlist(connections).await?).await?;
+    let (url, title) = origin.playlist(connections).await?;
+    let (url, text) = read(connections, &url).await?;
+    let title = title.unwrap_or_else(|| super::title(&url));
     if !playlist::is_master(&text) {
         let track = Track::new(playlist::media(&text, &url)?, "main".into())?;
         return Ok(Source {
-            url,
+            title,
             tracks: vec![track],
             separate_sound: false,
             expects_video: false,
@@ -194,7 +196,7 @@ pub(super) async fn load(
         _ => (vec![media(&variant.uri, named(variant)).await?], false),
     };
     Ok(Source {
-        url,
+        title,
         tracks,
         separate_sound,
         expects_video: expects_video && wanted.tracks != Tracks::AudioOnly,

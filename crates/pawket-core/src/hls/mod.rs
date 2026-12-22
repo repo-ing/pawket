@@ -8,6 +8,7 @@
 //! - `store` keeps each track's pieces in order in a file that a later save
 //!   can carry on from. `clock` (with `ts` and `mp4`) puts pieces from
 //!   either side of a discontinuity on one timeline on the way in.
+//! - `soundcloud` finds the stream behind a SoundCloud track's page.
 //! - `join` feeds those files to FFmpeg as they grow, which copies the
 //!   streams into the finished file.
 //!
@@ -20,6 +21,7 @@ mod join;
 mod mp4;
 mod playlist;
 mod sniff;
+mod soundcloud;
 mod source;
 mod store;
 mod ts;
@@ -104,12 +106,35 @@ struct Wanted {
 pub(crate) enum Origin {
     /// A link to the playlist itself.
     Playlist(Url),
+    /// A link to a SoundCloud track's page.
+    SoundCloud(Url),
 }
 
 impl Origin {
-    async fn playlist(&self, _connections: &Connections) -> Result<Url> {
+    /// What a link is to this engine, going by the link alone.
+    pub(crate) fn of(link: &Url) -> Option<Self> {
+        if soundcloud::is_track(link) {
+            Some(Self::SoundCloud(link.clone()))
+        } else {
+            is_link(link).then(|| Self::Playlist(link.clone()))
+        }
+    }
+
+    pub(crate) fn link(&self) -> &Url {
         match self {
-            Self::Playlist(url) => Ok(url.clone()),
+            Self::Playlist(link) | Self::SoundCloud(link) => link,
+        }
+    }
+
+    /// The playlist's address now, and the stream's name if the site gave it
+    /// one.
+    async fn playlist(&self, connections: &Connections) -> Result<(Url, Option<String>)> {
+        match self {
+            Self::Playlist(link) => Ok((link.clone(), None)),
+            Self::SoundCloud(link) => {
+                let page = soundcloud::read(connections, link).await?;
+                Ok((page.playlist(connections).await?, Some(page.title)))
+            }
         }
     }
 
@@ -117,12 +142,8 @@ impl Origin {
     /// differ in their query, which holds the tokens sites sign them with.
     fn tag(&self) -> String {
         let mut hash = Fnv::default();
-        match self {
-            Self::Playlist(url) => {
-                hash.feed(url.host_str().unwrap_or_default().as_bytes());
-                hash.feed(url.path().as_bytes());
-            }
-        }
+        hash.feed(self.link().host_str().unwrap_or_default().as_bytes());
+        hash.feed(self.link().path().as_bytes());
         hash.hex()
     }
 }
@@ -151,8 +172,13 @@ impl Fnv {
     }
 }
 
+/// Whether this engine lists and saves what `provider` finds.
+pub(crate) fn is_provider(provider: &str) -> bool {
+    [PROVIDER, soundcloud::PROVIDER].contains(&provider)
+}
+
 /// Whether a link says it is an HLS playlist.
-pub(crate) fn is_link(url: &Url) -> bool {
+fn is_link(url: &Url) -> bool {
     let named = |text: &str| text.to_ascii_lowercase().contains(".m3u8");
     named(url.path()) || url.query().is_some_and(named)
 }
@@ -205,9 +231,12 @@ pub(crate) fn names_selection(id: &str) -> bool {
     plan(id).is_some()
 }
 
+/// A conversion to run on what was saved, and its kbps.
+type Post = (Conversion, Option<u32>);
+
 /// What a format ID asks for, by this engine's name for it or yt-dlp's:
 /// the tracks to save, and a conversion to run on them afterwards.
-fn plan(id: &str) -> Option<(Wanted, Option<(Conversion, Option<u32>)>)> {
+fn plan(id: &str) -> Option<(Wanted, Option<Post>)> {
     let id = ytdlp_id(id);
     if ytdlp::is_item(&id) {
         return None;
@@ -228,10 +257,51 @@ fn plan(id: &str) -> Option<(Wanted, Option<(Conversion, Option<u32>)>)> {
     Some((Wanted { tracks, cap }, post))
 }
 
-/// List what can be saved from a playlist. Reads the best quality's own
-/// playlist too, which is what says whether the stream has ended and how
-/// long it is.
+/// List what can be saved from a link.
 pub(crate) async fn inspect(
+    origin: &Origin,
+    connections: &Connections,
+    abilities: ytdlp::Abilities,
+) -> Result<MediaInfo> {
+    match origin {
+        Origin::Playlist(link) => inspect_playlist(link, connections, abilities).await,
+        Origin::SoundCloud(link) => {
+            let page = soundcloud::read(connections, link).await?;
+            let base = MediaFormat {
+                url: link.to_string(),
+                duration_ms: page.duration_ms,
+                ..Default::default()
+            };
+            Ok(MediaInfo {
+                source_url: link.to_string(),
+                formats: offers(&base, &[page.track()], abilities),
+                title: page.title,
+                provider: soundcloud::PROVIDER.into(),
+                thumbnail_url: page.artwork,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// The picker's choices for a stream, under this engine's names.
+fn offers(
+    base: &MediaFormat,
+    tracks: &[ytdlp::Track],
+    abilities: ytdlp::Abilities,
+) -> Vec<MediaFormat> {
+    let mut formats = ytdlp::single(base, tracks, abilities);
+    for format in &mut formats {
+        if let Some(choice) = format.id.strip_prefix(YTDLP_PREFIX) {
+            format.id = format!("{PREFIX}{choice}");
+        }
+    }
+    formats
+}
+
+/// Reads the best quality's own playlist too, which is what says whether the
+/// stream has ended and how long it is.
+async fn inspect_playlist(
     link: &Url,
     connections: &Connections,
     abilities: ytdlp::Abilities,
@@ -258,16 +328,10 @@ pub(crate) async fn inspect(
         duration_ms: Some((seconds * 1000.0).round() as u64),
         ..Default::default()
     };
-    let mut formats = ytdlp::single(&base, &tracks, abilities);
-    for format in &mut formats {
-        if let Some(choice) = format.id.strip_prefix(YTDLP_PREFIX) {
-            format.id = format!("{PREFIX}{choice}");
-        }
-    }
     Ok(MediaInfo {
         source_url: url.to_string(),
         title: title(&url),
-        formats,
+        formats: offers(&base, &tracks, abilities),
         provider: PROVIDER.into(),
         ..Default::default()
     })
@@ -376,6 +440,15 @@ async fn save_with(
     waits: Waits,
 ) -> std::result::Result<(PathBuf, u64), Failure> {
     let (wanted, post) = plan(id).ok_or(PawketError::FormatUnavailable)?;
+    // Sound is encoded as it arrives. The quick MP3 has a faster way of its
+    // own once it has the whole file.
+    let quick = id.ends_with("quick-mp3");
+    let (encode, post) = match post {
+        Some((conversion, kbps)) if conversion.audio_format().is_some() && !quick => {
+            (Some(Output::Encoded(conversion, kbps)), None)
+        }
+        post => (None, post),
+    };
     let mut changed = false;
     loop {
         let source = source::load(job.connections, origin, &wanted)
@@ -385,28 +458,29 @@ async fn save_with(
                 ..error.into()
             })?;
         let mut stores = open_stores(job.directory, &origin.tag(), &source)?;
-        let (error, begun) = match run(job, origin, &wanted, &source, &mut stores, waits).await {
-            Ok((file, bytes, output)) => {
-                let title = if name.is_empty() {
-                    title(&source.url)
-                } else {
-                    name.to_owned()
-                };
-                // The stores go after this: a save stopped while converting
-                // still has everything it fetched.
-                return Ok(finish(job, file, bytes, output, post, &title, id).await?);
-            }
-            // Its files go, and the stream as it is now is saved instead.
-            Err(Trouble::Changed) if !changed => {
-                changed = true;
-                continue;
-            }
-            Err(Trouble::Changed) => (PawketError::Unsupported, false),
-            Err(Trouble::Failed(error)) => {
-                let begun = stores.iter().any(|store| store.length() > 0);
-                (error, begun)
-            }
-        };
+        let (error, begun) =
+            match run(job, origin, &wanted, &source, encode, &mut stores, waits).await {
+                Ok((file, bytes, output)) => {
+                    let title = if name.is_empty() {
+                        source.title.clone()
+                    } else {
+                        name.to_owned()
+                    };
+                    // The stores go after this: a save stopped while converting
+                    // still has everything it fetched.
+                    return Ok(finish(job, file, bytes, output, post, &title, id).await?);
+                }
+                // Its files go, and the stream as it is now is saved instead.
+                Err(Trouble::Changed) if !changed => {
+                    changed = true;
+                    continue;
+                }
+                Err(Trouble::Changed) => (PawketError::Unsupported, false),
+                Err(Trouble::Failed(error)) => {
+                    let begun = stores.iter().any(|store| store.length() > 0);
+                    (error, begun)
+                }
+            };
         let kept = begun && (is_passing(&error) || is_refusal(&error));
         if !kept {
             return Err(error.into());
@@ -432,7 +506,11 @@ pub(crate) fn discard(directory: &Path, origin: &Origin) {
 
 struct Shared {
     shifts: Arc<Shifts>,
+    /// Each track's file, and how much of it is there to read.
+    files: Vec<Arc<std::fs::File>>,
     feeds: Vec<Arc<Feed>>,
+    /// Where the joined file goes, if it has a name of its own.
+    joined: Option<PathBuf>,
     stop: watch::Sender<bool>,
     /// The first thing that went wrong; what it stopped fails after it.
     trouble: Mutex<Option<Trouble>>,
@@ -480,6 +558,7 @@ async fn run(
     origin: &Origin,
     wanted: &Wanted,
     source: &Source,
+    encode: Option<Output>,
     stores: &mut Vec<Store>,
     waits: Waits,
 ) -> std::result::Result<(TempPath, u64, Output), Trouble> {
@@ -493,11 +572,12 @@ async fn run(
     let (fed, all_fed) = watch::channel(false);
     let shared = Shared {
         shifts: stores[0].shifts(),
+        files: stores.iter().map(Store::file).collect(),
         feeds: stores.iter().map(Store::feed).collect(),
+        joined: stores[0].joined(),
         stop,
         trouble: Mutex::default(),
     };
-    let files: Vec<_> = stores.iter().map(Store::file).collect();
 
     let fetching = async {
         let tracks = std::mem::take(stores).into_iter().enumerate();
@@ -523,7 +603,7 @@ async fn run(
         left
     };
     let joining = async {
-        let joined = join(job, wanted, source, &shared, &files, &mut found, all_fed);
+        let joined = join(job, wanted, source, encode, &shared, &mut found, all_fed);
         let mut stopped = stopped.clone();
         let joined = tokio::select! {
             joined = joined => joined,
@@ -548,8 +628,8 @@ async fn join(
     job: &Job<'_>,
     wanted: &Wanted,
     source: &Source,
+    encode: Option<Output>,
     shared: &Shared,
-    files: &[Arc<std::fs::File>],
     contents: &mut [watch::Receiver<Option<sniff::Contents>>],
     mut all_fed: watch::Receiver<bool>,
 ) -> Result<(TempPath, u64, Output)> {
@@ -572,19 +652,26 @@ async fn join(
             found = holds;
         }
         inputs.push(Input {
-            file: files[at].clone(),
+            file: shared.files[at].clone(),
             feed: shared.feeds[at].clone(),
             spliced_ts: spliced && holds.is_some_and(|h| h.container == sniff::Container::Ts),
         });
     }
     let has_video = found.is_none_or(|found| found.video);
-    let output = match wanted.tracks {
+    let output = encode.unwrap_or(match wanted.tracks {
         Tracks::VideoOnly => Output::VideoOnly,
         Tracks::Both if has_video => Output::Video,
         _ if found.is_some_and(|found| found.mp3) => Output::Mp3,
         _ => Output::Audio,
-    };
-    let join = Join::start(job.ffmpeg, inputs, output, job.directory).await?;
+    });
+    let join = Join::start(
+        job.ffmpeg,
+        inputs,
+        output,
+        job.directory,
+        shared.joined.as_deref(),
+    )
+    .await?;
     let fed = async move {
         let _ = all_fed.wait_for(|fed| *fed).await;
     };
@@ -598,7 +685,7 @@ async fn finish(
     file: TempPath,
     bytes: u64,
     output: Output,
-    post: Option<(Conversion, Option<u32>)>,
+    post: Option<Post>,
     title: &str,
     id: &str,
 ) -> Result<(PathBuf, u64)> {

@@ -84,7 +84,7 @@ pub(super) fn unwrap_near(value: i64, reference: i64) -> i64 {
 /// Move every timestamp and clock reference in a segment by `ticks`.
 pub(super) fn shift(data: &mut [u8], ticks: i64) {
     let moved = |b: &[u8]| (read_stamp(b) + ticks).rem_euclid(WRAP);
-    for packet in data.chunks_exact_mut(PACKET) {
+    for packet in data.as_chunks_mut::<PACKET>().0 {
         if packet[0] != SYNC {
             continue;
         }
@@ -114,7 +114,7 @@ pub(super) fn spans(data: &[u8]) -> Spans {
     let mut audio: Vec<i64> = Vec::new();
     // The packet ID and data so far of the last stretch of sound.
     let mut sound: (u16, Vec<u8>) = Default::default();
-    for packet in data.chunks_exact(PACKET) {
+    for packet in data.as_chunks::<PACKET>().0 {
         let id = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
         match pes_header(packet) {
             Some((0xe0..=0xef, pts, dts, _)) => {
@@ -142,14 +142,18 @@ pub(super) fn spans(data: &[u8]) -> Spans {
 }
 
 pub(super) fn has_video(data: &[u8]) -> bool {
-    data.chunks_exact(PACKET)
-        .filter_map(pes_header)
+    data.as_chunks::<PACKET>()
+        .0
+        .iter()
+        .filter_map(|packet| pes_header(packet))
         .any(|(stream, ..)| matches!(stream, 0xe0..=0xef))
 }
 
 /// The start of the first stretch of sound.
 pub(super) fn first_sound(data: &[u8]) -> Option<&[u8]> {
-    data.chunks_exact(PACKET)
+    data.as_chunks::<PACKET>()
+        .0
+        .iter()
         .find_map(|packet| match pes_header(packet)? {
             (0xc0..=0xdf, _, _, body) => packet.get(body..),
             _ => None,

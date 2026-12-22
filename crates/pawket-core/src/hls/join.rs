@@ -1,4 +1,5 @@
-//! Joining a save's tracks into one file with FFmpeg, streams copied.
+//! Joining a save's tracks into one file with FFmpeg: streams copied, or
+//! the sound encoded when that is what was asked for.
 //!
 //! FFmpeg starts with the download, not after it: each track's file is
 //! handed to it through a pipe as the file grows, so the join finishes
@@ -8,7 +9,8 @@
 //! containers HLS uses. No path or address from a playlist reaches it.
 
 use super::store::{sync, Feed};
-use crate::{storage, PawketError, Result};
+use crate::convert::{encode_args, ENCODE_TIMEOUT};
+use crate::{storage, Conversion, PawketError, Result};
 use std::fs::File;
 use std::future::Future;
 use std::path::Path;
@@ -18,8 +20,8 @@ use std::time::Duration;
 use tempfile::TempPath;
 use tokio::process::{Child, Command};
 
-/// How long FFmpeg may take after the last byte. Copying is quick; this only
-/// catches one that hangs.
+/// How long a copy may take after the last byte. It is quick; this only
+/// catches an FFmpeg that hangs.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FORMATS: &str = "mpegts,mov,aac,mp3,ac3,eac3";
 
@@ -32,6 +34,8 @@ pub(super) enum Output {
     /// Sound in an MP4 container (`.m4a`).
     Audio,
     Mp3,
+    /// The sound, encoded as this at so many kbps.
+    Encoded(Conversion, Option<u32>),
 }
 
 impl Output {
@@ -40,6 +44,7 @@ impl Output {
             Self::Video | Self::VideoOnly => "mp4",
             Self::Audio => "m4a",
             Self::Mp3 => "mp3",
+            Self::Encoded(conversion, _) => conversion.extension(),
         }
     }
 }
@@ -55,6 +60,8 @@ pub(super) struct Input {
 pub(super) struct Join {
     child: Child,
     output: TempPath,
+    /// How long FFmpeg may take after the last byte.
+    patience: Duration,
 }
 
 impl Join {
@@ -63,8 +70,15 @@ impl Join {
         inputs: Vec<Input>,
         output: Output,
         directory: &Path,
+        name: Option<&Path>,
     ) -> Result<Self> {
-        let (file, path) = storage::create_temporary(directory).await?;
+        let (file, path) = match name {
+            Some(name) => storage::create_named(name)?,
+            None => {
+                let (file, path) = storage::create_temporary(directory).await?;
+                (file.into_std().await, path)
+            }
+        };
         let separate_sound = inputs.len() > 1;
         let mut command = Command::new(ffmpeg);
         command.args([
@@ -88,17 +102,27 @@ impl Join {
             pipes.push((input, reader, writer));
         }
         command.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
-        command.args(match (output, separate_sound) {
+        let maps = match (output, separate_sound) {
             (Output::Video, true) => &["-map", "0:V:0", "-map", "1:a:0"][..],
             (Output::Video, false) => &["-map", "0:V:0", "-map", "0:a:0?"],
             (Output::VideoOnly, _) => &["-map", "0:V:0"],
             (Output::Audio | Output::Mp3, _) => &["-map", "0:a:0"],
-        });
-        let format = if output == Output::Mp3 { "mp3" } else { "mp4" };
+            (Output::Encoded(..), _) => &[],
+        };
+        let format = match output {
+            Output::Mp3 => "mp3",
+            Output::Encoded(conversion, _) => conversion.extension(),
+            _ => "mp4",
+        };
+        if let Output::Encoded(conversion, kbps) = output {
+            command.arg("-xerror").args(encode_args(conversion, kbps));
+        } else {
+            command.args(maps).args(["-c", "copy"]);
+        }
         command
-            .args(["-c", "copy", "-f", format, "-fd", "1", "fd:"])
+            .args(["-f", format, "-fd", "1", "fd:"])
             .stdin(Stdio::null())
-            .stdout(Stdio::from(file.into_std().await))
+            .stdout(Stdio::from(file))
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut writers = Vec::new();
@@ -122,15 +146,19 @@ impl Join {
         Ok(Self {
             child,
             output: path,
+            patience: match output {
+                Output::Encoded(..) => ENCODE_TIMEOUT,
+                _ => FINISH_TIMEOUT,
+            },
         })
     }
 
     /// Wait for FFmpeg to finish: the file and its size. `fed` resolves
-    /// when every feed has ended; a copy finishes soon after that.
+    /// when every feed has ended.
     pub(super) async fn finish(mut self, fed: impl Future<Output = ()>) -> Result<(TempPath, u64)> {
         let overdue = async {
             fed.await;
-            tokio::time::sleep(FINISH_TIMEOUT).await;
+            tokio::time::sleep(self.patience).await;
         };
         let status = tokio::select! {
             status = self.child.wait() => status.map_err(|_| PawketError::ConverterUnavailable)?,

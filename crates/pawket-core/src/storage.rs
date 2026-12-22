@@ -2,6 +2,9 @@ use crate::{PawketError, Result};
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
+/// How the names of temporary files start.
+pub(crate) const TEMPORARY: &str = ".pawket-part-";
+
 pub fn safe_basename(title: &str) -> String {
     let mut name: String = title
         .chars()
@@ -38,7 +41,7 @@ pub fn safe_basename(title: &str) -> String {
 pub async fn create_temporary(directory: &Path) -> Result<(tokio::fs::File, TempPath)> {
     tokio::fs::create_dir_all(directory).await?;
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".pawket-part-");
+    builder.prefix(TEMPORARY);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -48,6 +51,18 @@ pub async fn create_temporary(directory: &Path) -> Result<(tokio::fs::File, Temp
     let temporary = builder.tempfile_in(directory)?;
     let (file, path) = temporary.into_parts();
     Ok((tokio::fs::File::from_std(file), path))
+}
+
+/// A temporary file with a name of its own, in place of one a stopped save
+/// left. That one is unlinked first: a program that outlived the save may
+/// still be writing to it.
+pub(crate) fn create_named(path: &Path) -> Result<(std::fs::File, TempPath)> {
+    let _ = std::fs::remove_file(path);
+    let file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    Ok((file, TempPath::from_path(path)))
 }
 
 pub async fn commit_temporary(

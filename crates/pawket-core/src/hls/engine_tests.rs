@@ -388,7 +388,8 @@ KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:2,\ns/0.ts\n#EXT-X-ENDLIST
             assert!(failure.error.to_string().contains(reason));
             assert!(!falls_back(&failure.error), "yt-dlp doesn't get it either");
             let connections = Connections::shared();
-            let error = inspect(&link, connections, Default::default())
+            let origin = Origin::Playlist(link);
+            let error = inspect(&origin, connections, Default::default())
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains(reason));
@@ -424,6 +425,128 @@ KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:2,\ns/0.ts\n#EXT-X-ENDLIST
             assert!(files(dir.path()).is_empty());
         }
         assert_eq!(inside.connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_soundcloud_track_is_saved_from_its_page_and_asks_again_when_links_expire() {
+        use super::super::soundcloud::tests::{page, stream};
+        let aac = [super::super::ts::tests::AAC_FRAME; 20].concat();
+        let (body, port) = (aac.clone(), Arc::new(std::sync::atomic::AtomicU16::new(0)));
+        let own_port = port.clone();
+        // Each visit's links work for five pieces.
+        let state = Mutex::new((0usize, 0usize));
+        let server = TestServer::start(move |request| {
+            let origin = format!(
+                "http://127.0.0.1:{}",
+                own_port.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            let mut state = state.lock().unwrap();
+            let (visit, used) = &mut *state;
+            let path = request.path.as_str();
+            if path == "/artist/track" {
+                (*visit, *used) = (*visit + 1, 0);
+                let mime = "audio/mp4; codecs=\"mp4a.40.2\"";
+                let ask = format!("{origin}/ask/{visit}");
+                let streams = serde_json::json!([stream("aac_160k", "hls", mime, &ask)]);
+                Reply::ok(page(streams).into_bytes())
+            } else if path == format!("/ask/{visit}?client_id=client&track_authorization=a.b-c") {
+                let url = format!("{origin}/{visit}/playlist.m3u8");
+                Reply::ok(serde_json::json!({ "url": url }).to_string().into_bytes())
+            } else if path == format!("/{visit}/playlist.m3u8") {
+                Reply::ok(playlist(12, |n| format!("{n}.aac")))
+            } else if path.starts_with(&format!("/{visit}/")) && *used < 5 {
+                *used += 1;
+                Reply::ok(body.clone())
+            } else {
+                Reply::status(403)
+            }
+        })
+        .await;
+        port.store(server.port, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let origin = Origin::SoundCloud(server.url("/artist/track?si=shared"));
+        let connections = Connections::new(crate::network::TIMEOUTS, Duration::from_secs(60));
+        let progress = Progress::default();
+        let ffmpeg = stand_in();
+        let job = Job {
+            connections: &connections,
+            ffmpeg: &ffmpeg,
+            directory: dir.path(),
+            progress: &progress,
+        };
+        let abilities = ytdlp::Abilities {
+            merge: true,
+            opus: false,
+        };
+        let info = inspect(&origin, &connections, abilities).await.unwrap();
+        assert_eq!(info.provider, "soundcloud");
+        let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids[..2], ["hls-audio-m4a", "hls-mp3-320"]);
+        assert_eq!(info.formats[0].duration_ms, Some(6000));
+
+        let (path, _) = save_with(&job, &origin, BEST, "", HURRIED).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), aac.repeat(12));
+        assert_eq!(path.extension().unwrap(), "m4a");
+        assert!(path.to_string_lossy().contains("Flickermood"));
+        assert_eq!(counts(&server)["/artist/track"], 1 + 3);
+    }
+
+    /// A yt-dlp that notes its arguments and saves a small file where told.
+    fn write_ytdlp(directory: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, calls) = (directory.join("yt-dlp"), directory.join("calls"));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nwhile [ \"$#\" -gt 0 ]; do\n  \
+             if [ \"$1\" = \"-P\" ]; then printf '\\000\\000\\000\\040ftypisom video' \
+             > \"$2/v.mp4\"; fi\n  shift\ndone\n",
+            calls.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (path, calls)
+    }
+
+    #[tokio::test]
+    async fn what_the_engine_cannot_read_goes_to_yt_dlp_and_the_result_says_so() {
+        let tools = tempfile::tempdir().unwrap();
+        let (ytdlp, calls) = write_ytdlp(tools.path());
+        let engine = crate::Engine::new()
+            .unwrap()
+            .with_ffmpeg_known(stand_in(), false)
+            .await
+            .unwrap()
+            .with_ytdlp_known(ytdlp, "2026.12.12".into())
+            .await
+            .unwrap();
+        let server = TestServer::start(|request| match request.path.as_str() {
+            // Encryption the engine doesn't know, without a DRM system.
+            "/odd.m3u8" => Reply::ok(
+                b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\n#EXTINF:2,\ns/0.ts\n\
+#EXT-X-ENDLIST\n"
+                    .to_vec(),
+            ),
+            "/live.m3u8" => Reply::ok(b"#EXTM3U\n#EXTINF:2,\ns/0.ts\n".to_vec()),
+            "/plain.m3u8" => Reply::ok(playlist(3, |n| format!("s/{n}.ts"))),
+            _ => Reply::ok(piece("film", number(request).unwrap())),
+        })
+        .await;
+        let out = tempfile::tempdir().unwrap();
+        let link = |path: &str| server.url(path).to_string();
+
+        let saved = engine
+            .download(&link("/plain.m3u8"), out.path(), None)
+            .await;
+        assert_eq!(saved.unwrap().note, None);
+        let live = engine.download(&link("/live.m3u8"), out.path(), None).await;
+        assert!(live.unwrap_err().to_string().contains("live"));
+        assert!(!calls.exists(), "neither needed yt-dlp");
+
+        let saved = engine.download(&link("/odd.m3u8"), out.path(), None).await;
+        let note = saved.unwrap().note.unwrap();
+        assert!(note.starts_with("Saved with yt-dlp"), "{note}");
+        let arguments = std::fs::read_to_string(&calls).unwrap();
+        assert!(arguments.contains("--abort-on-unavailable-fragments\n"));
+        assert_eq!(files(out.path()), ["plain.mp4", "v.mp4"]);
     }
 
     #[tokio::test]
@@ -472,8 +595,8 @@ small.m3u8
         merge: true,
         opus: false,
     };
-    let link = server.url("/show/film.m3u8");
-    let info = inspect(&link, Connections::shared(), abilities)
+    let origin = Origin::Playlist(server.url("/show/film.m3u8"));
+    let info = inspect(&origin, Connections::shared(), abilities)
         .await
         .unwrap();
     assert_eq!(

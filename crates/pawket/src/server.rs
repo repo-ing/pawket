@@ -109,7 +109,7 @@ pub fn capabilities(engine: &Engine) -> Value {
         .iter()
         .copied()
         // Joining a stream's pieces takes FFmpeg.
-        .filter(|name| *name != "hls" || can_convert)
+        .filter(|name| can_convert || !["hls", "soundcloud"].contains(name))
         .chain(ytdlp.as_ref().map(|_| "ytdlp"))
         .collect();
     let unsupported: &[&str] = match (ytdlp.is_some(), youtube_preview) {
@@ -124,7 +124,7 @@ pub fn capabilities(engine: &Engine) -> Value {
     };
     let mut notes = vec!["Original formats preserve source bytes. A configured FFmpeg enables explicit conversion of supported sources.", "HTML support covers video, audio, source, and direct Open Graph media.", "X posts: progressive MP4 variants, GIFs (labelled video-only, no audio) and original photos via X's public embed endpoint.", "The opt-in YouTube preview only handles usable direct URLs from the public player response. Encrypted media, HLS, DASH and live streams from YouTube are outside this preview."];
     if can_convert {
-        notes.push("Links to HLS playlists (.m3u8) are saved by Pawket’s own engine. When it can’t read a stream, a configured yt-dlp saves it instead and the result’s note says so. DRM and live streams are refused.");
+        notes.push("Links to HLS playlists (.m3u8) and SoundCloud tracks are saved by Pawket’s own engine. When it can’t read a stream, a configured yt-dlp saves it instead and the result’s note says so. DRM and live streams are refused.");
     }
     if ytdlp.is_some() {
         notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud and its other supported sites, including HLS/DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");

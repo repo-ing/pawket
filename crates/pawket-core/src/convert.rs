@@ -10,7 +10,7 @@ use tokio::{fs::File, process::Command, time::timeout};
 mod parallel_mp3;
 
 /// Re-encoding long or high-resolution video to H.264 can take a while.
-const ENCODE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const ENCODE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// MP3 bitrates offered, best first. The middle one is the default.
 pub(crate) const MP3_KBPS: [u32; 3] = [320, 192, 128];
 pub(crate) const DEFAULT_MP3_KBPS: u32 = 192;
@@ -198,7 +198,7 @@ pub(crate) async fn check_executable(executable: PathBuf) -> Result<(PathBuf, En
 }
 
 /// Encoder arguments for one conversion of a single input.
-fn encode_args(conversion: Conversion, kbps: Option<u32>) -> Vec<String> {
+pub(crate) fn encode_args(conversion: Conversion, kbps: Option<u32>) -> Vec<String> {
     let audio = |codec: &str| vec!["-map".into(), "0:a:0".into(), "-c:a".into(), codec.into()];
     let mut args = match conversion {
         Conversion::Mp3 => audio("libmp3lame"),
