@@ -58,6 +58,19 @@ Pawket only fetches public HTTPS addresses, so `--local` runs a second build mad
 
 Five more public posts, one on each of the other sites Pawket is most used for (`SITE_CASES` in `bench.py`): X, TikTok, Instagram and Twitch saved as the tallest video up to 1080p with sound (the TikTok and Instagram videos are portrait, so 1024p and 960p), and a SoundCloud track as MP3. Pawket and yt-dlp take these. Vimeo and Reddit links needed a login for yt-dlp 2026.12.12 when the posts were chosen, so neither is a job yet.
 
+## HLS over the internet, with equal requests
+
+`bench.py` runs each tool as it comes. [`internet_hls.py`](internet_hls.py) instead holds Pawket, vsd and N_m3u8DL-RE to the same number of media requests at once, on three public test streams, and compares the length, tracks and packets of every file. A round downloads about 0.9 GiB.
+
+Pawket adapts its requests as it runs, so this needs a test build with [a patch that pins them](../docs/benchmarks/2026-12-22-hls-internet/pinned-requests.patch):
+
+```sh
+git worktree add ../pawket-pinned && cd ../pawket-pinned
+git apply docs/benchmarks/2026-12-22-hls-internet/pinned-requests.patch
+cargo build --release --locked -p pawket
+python3 benchmarks/internet_hls.py --pawket target/release/pawket --requests 8 --output 8.json
+```
+
 ## The other downloaders
 
 They run with their own defaults, plus the switch each documents for fetching one file over several connections where that is off by default:

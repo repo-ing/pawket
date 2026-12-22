@@ -27,10 +27,22 @@ Pawket now saves HLS links and SoundCloud tracks with its own engine; until now 
 
 **Live**: a SoundCloud track (3:01) to a 128 kbps MP3 took 2.45 s, against 3.32 s for yt-dlp and 2.78 s for Pawket before (medians of 5 interleaved runs).
 
+**HLS over the internet, with equal requests.** The offline jobs measure the tools; over the internet the line is most of the time. Three public test streams, on a line of about 400 Mbit/s, with every tool held to the same number of media requests at once. Medians (fastest–slowest) of 5 interleaved runs:
+
+| Stream | Requests | pawket | vsd | N_m3u8DL-RE |
+| --- | ---: | ---: | ---: | ---: |
+| 720p TS (Mux, 169 MiB) | 8 | 3.12 s (2.85–3.30) | 3.53 s (3.31–4.15) | 4.13 s (3.49–4.66) |
+| 528p TS, AES-128 (JW Player, 31 MiB) | 8 | 0.92 s (0.75–1.51) | 0.92 s (0.86–2.65) | 1.52 s (1.28–1.85) |
+| 432p fMP4, separate audio (Apple, 91 MiB) | 8 | **2.91 s** (2.69–3.34) | 4.29 s (3.65–4.49) | 4.28 s (3.57–5.65) |
+| 720p TS (Mux, 169 MiB) | 16 | 3.43 s (3.13–4.09) | 3.62 s (3.48–3.71) | 4.37 s (3.55–4.60) |
+
+Pawket was 1.3–1.65× faster than N_m3u8DL-RE. Against vsd it was 1.5× faster on Apple's stream, and the other three rows are ties (within 15%). Every tool saved the same video and audio packets in every run. The [raw results](benchmarks/2026-12-22-hls-internet/) say how the requests were made equal, and where they couldn't be.
+
 **Where it still loses, or costs more**:
 
 - **Memory and connections.** 68.0 MiB and 14 connections on the main job, against 25.3 MiB and 8 for N_m3u8DL-RE and 65.5 MiB and 5 for vsd; 121.3 MiB on the uncapped 1000.6 MiB stream, against 34.9 MiB for N_m3u8DL-RE. At 50 Mbit/s per connection it opened 21, which is why it was twice as fast there. A site that limits connections takes that advantage away.
 - **Stopped saves** fetch up to a quarter second of finished segments again, plus the one it compares and those still arriving. When the media behind the link changed in between, it starts over: 1.32–1.35× the pieces of one clean save in our kill test.
+- **Over the internet** vsd ties it on two of three streams, and it used 102 MiB on the Mux stream, against 34 MiB for N_m3u8DL-RE.
 - **Live streams** are refused. yt-dlp can record them.
 - **DASH streams, YouTube at a chosen quality and the other yt-dlp sites** still take yt-dlp's time.
 

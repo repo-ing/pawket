@@ -194,8 +194,8 @@ esac
 printf '\nStart it:   '; quote "$bin_dir/pawket"; printf ' serve --open\n'
 cat <<'NEXT'
 
-For YouTube, TikTok, SoundCloud, playlists, MP3, WAV and FLAC, also install
-FFmpeg and yt-dlp. Pawket finds them on its own.
+For HLS links, SoundCloud, MP3, WAV and FLAC, also install FFmpeg. For YouTube,
+TikTok and playlists, add yt-dlp. Pawket finds them on its own.
   macOS:   brew install ffmpeg yt-dlp deno
   Linux:   your package manager's ffmpeg, plus yt-dlp (pipx install yt-dlp)
 

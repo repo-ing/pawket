@@ -9,7 +9,7 @@
 [![Downloads](https://img.shields.io/github/downloads/repo-ing/pawket/total)](https://github.com/repo-ing/pawket/releases)
 [![License: MIT](https://img.shields.io/github/license/repo-ing/pawket)](LICENSE)
 
-Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages and X posts by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
+Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages, X posts, HLS links and SoundCloud tracks by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
@@ -147,6 +147,17 @@ Rows marked † were measured on December 22, 2026 with [Pawket's own HLS engine
 | Stopped at half of the 1000.6 MiB HLS stream, then run again: bytes sent in all † | 1.06× | **vsd, 1.00×** | – |
 | Stopped at half of the 1 GiB file, then run again: bytes sent in all | 1.07× | **curl and lux, 1.00×** | failed in 3 of 3: left its partial file beside the new one |
 
+**HLS over the internet**, on three public test streams and a line of about 400 Mbit/s, with every tool held to the same number of media requests at once (medians of 5 interleaved runs, December 22, 2026). The local lead of about 2× shrinks here, because the line is most of the time:
+
+| Stream | Requests | pawket | vsd | N_m3u8DL-RE |
+| --- | ---: | ---: | ---: | ---: |
+| 720p (Mux, 169 MiB) | 8 | 3.12 s | 3.53 s | 4.13 s |
+| 528p, AES-128 (JW Player, 31 MiB) | 8 | 0.92 s | 0.92 s | 1.52 s |
+| 432p, separate audio (Apple, 91 MiB) | 8 | **2.91 s** | 4.29 s | 4.28 s |
+| 720p (Mux, 169 MiB) | 16 | 3.43 s | 3.62 s | 4.37 s |
+
+Pawket was 1.3–1.65× faster than N_m3u8DL-RE. Against vsd it won clearly on Apple's stream; the other three are ties. Pawket was pinned to these counts in a test build; as shipped it starts at 8 and adapts, up to 16. [Raw results and limits of this test](docs/benchmarks/2026-12-22-hls-internet/)
+
 Pawket now fetches a large direct file in 8 MiB parts, up to 8 at once, when the first 100 ms show that one connection is slow. That made it the fastest tool here at 500 Mbit/s per connection. It isn't the fastest everywhere:
 
 - At 50 Mbit/s per connection, aria2c, which opens 16 connections, took 11.92 s against Pawket's 21.81 s.
@@ -155,6 +166,7 @@ Pawket now fetches a large direct file in 8 MiB parts, up to 8 at once, when the
 - YouTube at a chosen quality and DASH streams still go through yt-dlp, so they take yt-dlp's time.
 - An HLS save uses more memory and connections than the others: 68 MiB and 14 connections on the 1080p job, against 25 MiB and 8 for N_m3u8DL-RE and 66 MiB and 5 for vsd. On the 1000.6 MiB stream it was 121 MiB against N_m3u8DL-RE's 35 MiB.
 - A stopped HLS save fetches a little again: 1.06× the stream in all, against 1.00× for vsd and yt-dlp and 1.01× for N_m3u8DL-RE. If the stream changed in between, Pawket starts over.
+- Over the internet, vsd ties Pawket on two of the three HLS test streams.
 - Pawket refuses live HLS streams; yt-dlp can record them.
 - lux 0.24.1 couldn't read the YouTube test video, so it ran on plain files only.
 
@@ -176,13 +188,14 @@ python3 benchmarks/bench.py --live            # over the internet
 | Memory (`--version`) | 3.1 MiB | 61.1 MiB |
 | YouTube catalogue look-up | 669 ms: lists the choices, resolves no stream URL | 2.70 s for `-J`, which resolves every stream URL |
 | YouTube to MP3 | 3.03 s with `--format mp3` | 4.41 s |
+| HLS, 1080p with separate audio (local server) | 110 ms | 747 ms |
 | Large direct files | Up to 8 connections when one is slow; resumes where it stopped | One connection, resumes; or aria2c with `--downloader aria2c` |
 | Ways to use it | Web app, command line, Chrome extension, MCP server, HTTP API | Command line, Python library |
-| Sites | Direct files, web pages and X posts natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
+| Sites | Direct files, web pages, X posts, HLS links and SoundCloud tracks natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
 | Where it connects | Public HTTPS addresses only, DNS pinned per connection, yt-dlp's traffic included | Wherever a link or page points |
 | Keeping current | Keeps the yt-dlp it found up to date, checked against yt-dlp's `SHA2-256SUMS` | `yt-dlp -U` |
 
-Figures from the live benchmark above. Pawket uses yt-dlp for most sites, so it complements yt-dlp: it adds a fast native path for direct media, an app and extension for people who don't use a terminal, and a guarded way to let agents save media.
+Figures from the benchmarks above, live unless marked local. Pawket uses yt-dlp for most sites, so it complements yt-dlp: it adds a fast native path for direct media, an app and extension for people who don't use a terminal, and a guarded way to let agents save media.
 
 ## Update Pawket
 

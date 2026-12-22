@@ -127,7 +127,7 @@ pub fn capabilities(engine: &Engine) -> Value {
         notes.push("Links to HLS playlists (.m3u8) and SoundCloud tracks are saved by Pawket’s own engine. When it can’t read a stream, a configured yt-dlp saves it instead and the result’s note says so. DRM and live streams are refused.");
     }
     if ytdlp.is_some() {
-        notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud and its other supported sites, including HLS/DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");
+        notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud playlists and its other supported sites, including their HLS and DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");
     }
     if let Some(source) = engine.cookies_kind() {
         notes.push(if source == "file" {
