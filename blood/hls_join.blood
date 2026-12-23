@@ -5,8 +5,9 @@
 /// 2, the output as 1), with the `fd` protocol alone allowed and only the containers HLS uses. No
 /// path or address from a playlist reaches it.
 ///
-/// The Rust version starts FFmpeg with the download and feeds it the files as they grow. Here it
-/// runs once every track is whole.
+/// FFmpeg starts with the download, not after it: the first track is handed to it through a pipe as
+/// its file grows, so the join finishes moments after the last segment arrives. Separate sound is a
+/// fraction of the bytes; FFmpeg starts once that is whole and reads it from its file.
 namespace pawket_blood
 
 /// How long a copy may take. It is quick; this only catches an FFmpeg that hangs.
@@ -68,24 +69,130 @@ priv fn hls_join_args(inputs: Vec<HlsInput>, output: HlsOutput) -> Vec<str> {
     args
 }
 
-/// Joins `inputs` into `name`, or a new temporary file in `directory`: the file and its size. The
-/// caller removes the file.
-priv fn hls_join_files(ffmpeg: str, inputs: Vec<HlsInput>, output: HlsOutput, directory: str, name: Option<str>, progress: Progress) -> (str, u64)
+/// What the task that writes the tracks down tells the one that joins them, after each piece.
+priv struct HlsNews { track: u64, length: u64, contents: Option<HlsContents>, whole: bool }
+
+/// What to make of the tracks, decided before it is known what they hold.
+priv struct HlsJoinPlan {
+    ffmpeg: str,
+    directory: str,
+    /// Where the joined file goes, or None for a new temporary file.
+    name: Option<str>,
+    /// Each track's file, and whether it is put together from runs either side of a discontinuity.
+    paths: Vec<str>,
+    spliced: Vec<bool>,
+    wanted: HlsTracks,
+    expects_video: bool,
+    encode: Option<HlsOutput>,
+}
+
+/// How much of the first track goes to FFmpeg at a time.
+priv const HLS_FEED_BYTES: u64 = 1_048_576
+
+/// The kind of file to make. The first track decides, unless the playlist already did.
+priv fn hls_join_output(plan: HlsJoinPlan, first: Option<HlsContents>) -> HlsOutput {
+    if plan.encode is .Some(output) { return output.clone() }
+    if plan.wanted is .VideoOnly { return HlsOutput.VideoOnly }
+    let (video, mp3) = (true, false)
+    if !plan.expects_video && first is .Some(h) { video = h.video; mp3 = h.mp3 }
+    if plan.wanted is .Both && video { HlsOutput.Video } else if mp3 { HlsOutput.Mp3 } else { HlsOutput.Audio }
+}
+
+/// Joins the tracks as they arrive: the file, its size and what kind it is. The caller removes the
+/// file. The end of `news` means every track is whole; cancelling the scope gives up.
+priv fn hls_join_live(plan: HlsJoinPlan, news: std.sync.Channel<HlsNews>, progress: Progress) -> (str, u64, HlsOutput)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PawketError } {
-    let path = if name is .Some(own) { hls_new_file(own)?; own.clone() } else { convert_empty_file(directory)? }
-    let encodes = output is .Encoded { .. }
-    let second: Option<str> = .None
-    if inputs.len() > 1 { second = .Some(inputs[1].path.clone()) }
-    let run = FdRun { program: ffmpeg.clone(), args: hls_join_args(inputs, output), input: inputs[0].path.clone(), output: .Some(path.clone()), second }
+    let holds: Vec<Option<HlsContents>> = []
+    let whole: Vec<bool> = []
+    for _ in plan.paths { holds.push(.None); whole.push(false) }
+    let ready: u64 = 0
+    let open = true
+    while open && (holds[0] is .None || whole.view_of()[1..].any({ w => !w })) { open = hls_join_hear(news, mut holds, mut whole, mut ready) }
+    if std.tasks.scope_cancelled() || holds[0] is .None { fail PawketError.ConversionFailed }
+    let inputs: Vec<HlsInput> = []
+    for at in 0..plan.paths.len() {
+        let is_ts = if holds[at] is .Some(h) { h.container is .Ts } else { false }
+        inputs.push(HlsInput { path: plan.paths[at].clone(), spliced_ts: plan.spliced[at] && is_ts })
+    }
+    let output = hls_join_output(plan, holds[0])
+    let path = if plan.name is .Some(own) { hls_new_file(own)?; own.clone() } else { convert_empty_file(plan.directory)? }
     let bytes = try {
-        let bytes = convert_run_to_file(run, if encodes { CONVERT_ENCODE_TIMEOUT_MS } else { HLS_COPY_TIMEOUT_MS }, progress)?
+        let child = hls_join_start(plan.ffmpeg, inputs, output, path)?
+        let fed = try hls_join_feed(mut child, plan.paths[0], news, mut holds, mut whole, mut ready, progress)
+        let ended = fed is .Ok(_) && hls_join_wait(mut child, if output is .Encoded { .. } { CONVERT_ENCODE_TIMEOUT_MS } else { HLS_COPY_TIMEOUT_MS }, progress)
+        if !ended {
+            std.sys.IoChild.abort(move child)
+            fail PawketError.ConversionFailed
+        }
+        let exit = try { std.sys.IoChild.close_exit(move child)? } catch { _ => fail PawketError.ConversionFailed }
+        if exit is .Code(code) && (code == CONVERT_SHELL_NOT_RUNNABLE || code == CONVERT_SHELL_NOT_FOUND) { fail PawketError.ConverterUnavailable }
+        let bytes = try { std.sys.Fs.stat(path)?.len } catch { e => fail storage_error(e) }
+        if !(exit is .Code(0)) || bytes == 0 { fail PawketError.ConversionFailed }
         hls_settle(path)?
         bytes
     } catch { e => {
         std.sys.Fs.remove(path) ?? ()
         fail e
     } }
-    (path, bytes)
+    (path, bytes, output)
+}
+
+/// Takes in the next piece of news, if one comes soon. False once there won't be more.
+priv fn hls_join_hear(news: std.sync.Channel<HlsNews>, mut holds: Vec<Option<HlsContents>>, mut whole: Vec<bool>, mut ready: u64) -> bool {
+    match news.recv_timeout(HLS_LOOK_NS) {
+        .Ok(heard) => {
+            if holds[heard.track] is .None { holds[heard.track] = heard.contents }
+            whole[heard.track] = heard.whole
+            if heard.track == 0 { ready = heard.length }
+            true
+        },
+        .Err(why) => why is .Timeout,
+    }
+}
+
+priv fn hls_join_start(ffmpeg: str, inputs: Vec<HlsInput>, output: HlsOutput, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { PawketError } {
+    let second: Option<str> = .None
+    if inputs.len() > 1 { second = .Some(inputs[1].path.clone()) }
+    let run = FdRun { program: ffmpeg.clone(), args: hls_join_args(inputs, output), input: "", output: .Some(path.clone()), second }
+    let tool = run.tool(0)
+    let cmd = std.sys.command(tool.program)
+    for a in tool.args { cmd.args.push(a.clone()) }
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => fail PawketError.ConverterUnavailable }
+}
+
+/// Hands the file at `path` to FFmpeg as it grows, until it is whole or FFmpeg wants no more.
+priv fn hls_join_feed(mut child: std.sys.IoChild, path: str, news: std.sync.Channel<HlsNews>, mut holds: Vec<Option<HlsContents>>, mut whole: Vec<bool>, mut ready: u64, progress: Progress)
+    needs { std.sys.Fs, std.sys.Process } fails { PawketError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail storage_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    let open = true
+    loop {
+        while at < ready {
+            if std.tasks.scope_cancelled() || progress.stopped() { fail PawketError.ConversionFailed }
+            let size = if ready - at < HLS_FEED_BYTES { ready - at } else { HLS_FEED_BYTES }
+            let bytes = hls_read_at(fd, at, size)?
+            // An FFmpeg that is gone says why with its exit code.
+            let took = try { child.write_all(bytes)?; true } catch { _ => false }
+            if !took { child.close_stdin(); return }
+            at += size
+        }
+        if !open { break }
+        open = hls_join_hear(news, mut holds, mut whole, mut ready)
+        // One that failed early is noticed even while nothing new arrives.
+        if (child.try_wait() ?? .None) is .Some(_) { break }
+    }
+    child.close_stdin()
+}
+
+/// Whether FFmpeg ended by itself within `patience_ms`.
+priv fn hls_join_wait(mut child: std.sys.IoChild, patience_ms: u64, progress: Progress) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + patience_ms * 1_000_000
+    loop {
+        if std.tasks.scope_cancelled() || progress.stopped() || std.sys.Clock.now() > end { return false }
+        let ended = child.wait_within(HLS_LOOK_NS) ?? return false
+        if ended is .Some(_) { return true }
+    }
 }
 
 /// An empty file at `path`, replacing what a save that was killed left there.

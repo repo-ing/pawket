@@ -248,14 +248,24 @@ priv fn hls_attempt(job: HlsJob, origin: HlsOrigin, plan: HlsPlan, source: HlsSo
     let stores = Vec.new_linear<HlsStore>()
     let trouble: Option<HlsTrouble> = .None
     try { hls_open_stores(job.directory, hls_tag(origin), source, mut stores)? } catch { error => { trouble = .Some(HlsTrouble.Failed { error }) } }
-    if trouble is .None { trouble = hls_fetch_all(origin, plan.wanted, source, mut stores, waits, progress) }
     let saved: Option<(str, u64)> = .None
     if trouble is .None {
-        // The stores go after this: a save killed while converting still has everything it fetched.
-        try { saved = .Some(hls_finish(job, plan, source, stores, if name.len() == 0 { source.title } else { name }, id, progress)?) } catch { error => {
-            // A conversion that was stopped only says that it failed.
-            trouble = .Some(HlsTrouble.Failed { error: if progress.stopped() { PawketError.Storage { why: HLS_STOPPED } } else { error } })
-        } }
+        // Sound is encoded as it is joined. The quick MP3 has a faster way of its own.
+        let quick = id.ends_with("quick-mp3")
+        let post = plan.post
+        let encode: Option<HlsOutput> = .None
+        if post is .Some(p) && p.0.audio_format() is .Some(_) && !quick {
+            encode = .Some(HlsOutput.Encoded { conversion: p.0, kbps: p.1 })
+            post = .None
+        }
+        match hls_fetch_and_join(job, origin, plan.wanted, source, mut stores, encode, waits, progress) {
+            // The stores go after this: a save killed while converting still has everything it fetched.
+            .Ok(joined) => try { saved = .Some(hls_finish(job, joined, post, quick, if name.len() == 0 { source.title } else { name }, progress)?) } catch { error => {
+                // A conversion that was stopped only says that it failed.
+                trouble = .Some(HlsTrouble.Failed { error: if progress.stopped() { PawketError.Storage { why: HLS_STOPPED } } else { error } })
+            } },
+            .Err(why) => { trouble = .Some(why.clone()) },
+        }
     }
     let begun = stores.view_linear().any({ s => hls_store_length(s) > 0 })
     let kept = false
@@ -284,33 +294,61 @@ priv fn hls_open_stores(directory: str, tag: str, source: HlsSource, mut stores:
     }
 }
 
-/// Joins the tracks, converts the joined file if asked to, and gives it its name.
-priv fn hls_finish(job: HlsJob, plan: HlsPlan, source: HlsSource, stores: Vec<HlsStore>, title: str, id: str, progress: Progress) -> (str, u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
-    // Sound is encoded as it is joined. The quick MP3 has a faster way of its own.
-    let quick = id.ends_with("quick-mp3")
-    let post = plan.post
-    let output = HlsOutput.Video
-    let inputs: Vec<HlsInput> = []
+/// Fetches every track and joins them, both at once: the joined file, its size and its kind.
+priv fn hls_fetch_and_join(job: HlsJob, origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, encode: Option<HlsOutput>, waits: HlsWaits, progress: Progress) -> Result<(str, u64, HlsOutput), HlsTrouble>
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    let spliced: Vec<bool> = []
     for at in 0..source.tracks.len() {
-        let holds = stores[at].state.contents
-        let is_ts = if holds is .Some(h) { h.container is .Ts } else { false }
-        inputs.push(HlsInput { path: stores[at].path.clone(), spliced_ts: source.tracks[at].runs > 1 && is_ts })
+        paths.push(stores[at].path.clone())
+        spliced.push(source.tracks[at].runs > 1)
     }
-    let sound = post is .Some(p) && p.0.audio_format() is .Some(_)
-    if post is .Some(p) && sound && !quick {
-        output = HlsOutput.Encoded { conversion: p.0, kbps: p.1 }
-        post = .None
-    } else if plan.wanted.tracks is .VideoOnly {
-        output = HlsOutput.VideoOnly
-    } else {
-        // The first track decides the kind of file, unless the playlist already did.
-        let (video, mp3) = (true, false)
-        if !source.expects_video && stores[0].state.contents is .Some(h) { video = h.video; mp3 = h.mp3 }
-        output = if plan.wanted.tracks is .Both && video { HlsOutput.Video } else if mp3 { HlsOutput.Mp3 } else { HlsOutput.Audio }
+    let join = HlsJoinPlan {
+        ffmpeg: job.ffmpeg.clone(), directory: job.directory.clone(), name: hls_store_joined(stores[0]), paths, spliced,
+        wanted: wanted.tracks, expects_video: source.expects_video, encode: encode.clone(),
     }
-    let (file, bytes) = hls_join_files(job.ffmpeg, inputs, output, job.directory, hls_store_joined(stores[0]), progress)?
-    let extension = hls_output_extension(output)
+    let news: std.sync.Channel<HlsNews> = std.sync.Channel.unbounded<HlsNews>()
+    defer std.sync.Channel.release(move news)
+    let broken = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move broken)
+    scope {
+        let joining = fork { hls_join_told(join, news, broken, progress) }
+        let trouble = hls_fetch_all(origin, wanted, source, mut stores, waits, progress, news, broken)
+        // Whichever went wrong first is the one to tell of.
+        let join_failed = broken.is_set()
+        if trouble is .Some(_) { std.tasks.scope_token().cancel() }
+        news.close()
+        let joined = std.tasks.Task.join_ok(move joining)
+        match joined {
+            .Ok(made) => {
+                if trouble is .None { .Ok((made.0.clone(), made.1, made.2.clone())) } else {
+                    std.sys.Fs.remove(made.0) ?? ()
+                    .Err((trouble ?? HlsTrouble.Changed).clone())
+                }
+            },
+            .Err(error) => {
+                if progress.stopped() { .Err(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
+                else if trouble is .Some(why) && !join_failed { .Err(why.clone()) }
+                else { .Err(HlsTrouble.Failed { error: error.clone() }) }
+            },
+        }
+    }
+}
+
+/// The join, which says at once when it fails so that nothing more is fetched for it.
+priv fn hls_join_told(join: HlsJoinPlan, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag, progress: Progress) -> Result<(str, u64, HlsOutput), PawketError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let done = try hls_join_live(join, news, progress)
+    if done is .Err(_) { broken.notify_all() }
+    done
+}
+
+/// Converts the joined file if asked to, and gives it its name.
+priv fn hls_finish(job: HlsJob, joined: (str, u64, HlsOutput), post: Option<(Conversion, Option<u32>)>, quick: bool, title: str, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
+    let file = joined.0.clone()
+    let bytes = joined.1
+    let extension = hls_output_extension(joined.2)
     if post is .Some(p) {
         progress.set_total(.None)
         let effort: Option<u8> = if quick { .Some(7u8) } else { .None }

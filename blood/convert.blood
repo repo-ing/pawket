@@ -151,8 +151,13 @@ const CONVERT_SHELL_NOT_RUNNABLE: u8 = 126
 const CONVERT_SHELL_NOT_FOUND: u8 = 127
 
 pub fn FdRun.tool(run: FdRun, timeout_ms: u64) -> ToolRun {
-    let open = "exec <\"$$1\""
-    let files: Vec<str> = [run.input.clone()]
+    // Without an input file, whoever starts it keeps hold of descriptor 0.
+    let open = "exec"
+    let files: Vec<str> = []
+    if run.input.len() > 0 {
+        files.push(run.input.clone())
+        open.push(" <\"$$1\"")
+    }
     if run.output is .Some(path) {
         files.push(path.clone())
         open.push(" 1<>\"$$${files.len()}\"")

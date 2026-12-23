@@ -23,6 +23,8 @@ priv struct HlsTestReply {
     cut_after: Option<u64> = Option.None,
     /// Say nothing for this many milliseconds.
     silence_ms: u64 = 0,
+    /// How long the answer takes to come.
+    late_ms: u64 = 0,
 }
 
 priv fn hls_test_ok(move body: Vec<u8>) -> HlsTestReply { HlsTestReply { body: move body } }
@@ -103,15 +105,13 @@ priv layer HlsScriptedLine(): HlsLine needs { HlsTestSite, http.Tls, std.sys.Clo
     let turn: Shared<Mutex<HlsTestTurn>> = Shared.new_mutex(HlsTestTurn {})
     fn send(mut _p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) fails { PawketError } {
         let reply = HlsTestSite.ask(url.host, url.path, url.query ?? "", range)
-        let due = std.sys.Clock.now() + reply.silence_ms * 1_000_000
+        let due = std.sys.Clock.now() + (reply.silence_ms + reply.late_ms) * 1_000_000
         turn.with_mutex { mut t => { t = HlsTestTurn { reply: reply.clone(), given: 0, due } } }
     }
     fn head(mut _p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError } {
-        let (due, silent) = turn.with_mutex { mut t => (t.due, t.reply.silence_ms > 0) }
-        if silent {
-            if !hls_test_until(due, wait_ns) { return .None }
-            fail hls_lost()
-        }
+        let (due, silent, late) = turn.with_mutex { mut t => (t.due, t.reply.silence_ms > 0, t.reply.late_ms > 0) }
+        if (silent || late) && !hls_test_until(due, wait_ns) { return .None }
+        if silent { fail hls_lost() }
         let now = std.sys.Clock.now()
         turn.with_mutex { mut t => {
             t.due = now + hls_test_pause(t.reply)
@@ -209,10 +209,12 @@ priv fn hls_test_number(path: str) -> Option<u64> {
 }
 
 /// What stands in for FFmpeg: the "joined" file is every input's bytes, one input after another.
-priv fn hls_test_stand_in(folder: str) -> str needs { std.sys.Fs } fails { PawketError } {
+priv fn hls_test_stand_in(folder: str) -> str needs { std.sys.Fs } fails { PawketError } { hls_test_script(folder, "cat\ncat <&2 2>/dev/null\nexit 0")? }
+
+priv fn hls_test_script(folder: str, lines: str) -> str needs { std.sys.Fs } fails { PawketError } {
     let path = "$folder/join.sh"
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)? } catch { e => fail storage_error(e) }
-    let wrote = try std.sys.Fs.write_all(fd, "#!/bin/sh\ncat\ncat <&2 2>/dev/null\nexit 0\n")
+    let wrote = try std.sys.Fs.write_all(fd, "#!/bin/sh\n$lines\n")
     std.sys.Fs.close_quiet(move fd)
     if wrote is .Err(e) { fail storage_error(e) }
     path
@@ -285,7 +287,12 @@ priv fn hls_test_expiring(mut s: HlsTestState, ask: HlsTestAsk, number: Option<u
         let token = s.reads
         return hls_test_says(hls_test_list(s.count, { n => "s/$n.ts?token=$token" }))
     }
-    if ask.query != "token=${s.reads}" || s.used >= s.uses { return hls_test_status(403) }
+    if ask.query != "token=${s.reads}" || s.used >= s.uses {
+        // Not before the first pieces are written down: a save without any has nothing to keep.
+        let refusal = hls_test_status(403)
+        refusal.late_ms = 100
+        return refusal
+    }
     s.used += 1
     hls_test_ok(hls_test_piece("film", n))
 }
@@ -625,6 +632,41 @@ test "hls engine: a soundcloud track is saved from its page and asks again when 
 priv fn hls_test_stop_soon(progress: Progress) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(250))
     progress.cancel()
+}
+
+// Only the first pieces of this stream ever come, so FFmpeg can have failed only by starting on them.
+test "hls engine: joining starts with the first pieces, and its failure ends the save" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Silent, count: 12 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let saved = hls_test_save(hls_test_script(tools.path(), "head -c 1 >/dev/null\nexit 1")?, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        assert saved is .Err(HlsFailure { error: PawketError.ConversionFailed, kept: false, .. })
+        assert hls_test_files(out.path()).len() == 0
+    }
+}
+
+test "hls engine: a new worker is called only when the others are busy" {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let desk = hls_desk(hls_test_origin("/v.m3u8")?, HlsWanted { tracks: HlsTracks.Both, cap: .None }, [HlsTrack { pieces: [], parts: [], uneven: false, runs: 1, seconds: 1.0, name: "video" }], 3, HLS_HURRIED, progress)
+    let lane = HlsLane { pieces: [], limiter: hls_limiter(1, 0), next: 0, due: 0, early: Map.new() }
+    let called: Vec<u64> = []
+    let id: u64 = 0
+    // Two at once, then one after another, then more than there are workers.
+    for at_once in [2u64, 1, 1, 5] {
+        let sent: Vec<HlsTicket> = []
+        for _ in 0..at_once {
+            id += 1
+            let ticket = HlsTicket { id, track: 0, at: id }
+            hls_give(desk, ticket)
+            sent.push(ticket)
+        }
+        called.push(desk.board.with { b => b.called })
+        for ticket in sent { let _ = hls_take_in(desk, mut lane, HlsDone { ticket, outcome: .Ok([1u8]) }) }
+    }
+    hls_desk_close(move desk)
+    assert called == [2, 2, 2, 3]
 }
 
 test "hls engine: a cancelled save leaves nothing" {

@@ -23,6 +23,8 @@ namespace pawket_blood
 /// half as many.
 priv const HLS_START: u64 = 8
 priv const HLS_MOST: u64 = 16
+/// The most memory set aside for a piece before its bytes come.
+priv const HLS_ROOM: u64 = 32 * 1_048_576
 /// Workers beyond that, for second tries of pieces that crawl.
 priv const HLS_SPARE: u64 = 4
 priv const HLS_RETRIES: u64 = 5
@@ -87,6 +89,9 @@ priv struct HlsBoard {
     flow: Vec<u64>,
     slow: Vec<u64>,
     hired: u64 = 0,
+    /// Tickets nobody has answered yet, and how many workers have been called to take them.
+    open: u64 = 0,
+    called: u64 = 0,
 }
 
 /// What everyone on one save shares.
@@ -97,6 +102,10 @@ priv struct HlsDesk {
     progress: Progress,
     halt: Shared<Mutex<HlsHalt>>,
     tickets: std.sync.Channel<HlsTicket>,
+    /// A worker takes tickets once it has been called. A new one is called only when all the others
+    /// are busy, so pieces go to connections that are open and up to speed.
+    calls: std.sync.Semaphore,
+    hands: u64,
     results: std.sync.Channel<HlsDone>,
     board: Mutex<HlsBoard>,
     /// Held while a key is fetched, and while the playlists are read again, so that each happens once
@@ -112,7 +121,7 @@ priv fn hls_desk(origin: HlsOrigin, wanted: HlsWanted, tracks: Vec<HlsTrack>, ha
     for _ in tracks { flow.push(0) }
     let board = HlsBoard { tracks: tracks.clone(), meters, flow: flow.clone(), slow: flow }
     HlsDesk {
-        origin: origin.clone(), wanted, waits, progress: progress.share(), halt: Shared.new_mutex(HlsHalt {}), tickets: std.sync.Channel.unbounded(),
+        origin: origin.clone(), wanted, waits, progress: progress.share(), halt: Shared.new_mutex(HlsHalt {}), tickets: std.sync.Channel.unbounded(), calls: std.sync.Semaphore.new(0), hands,
         results: std.sync.Channel.unbounded(), board: Mutex.new(move board), key_turn: std.sync.Semaphore.new(1), renewal_turn: std.sync.Semaphore.new(1),
     }
 }
@@ -130,6 +139,7 @@ priv fn hls_desk_close(move d: HlsDesk) {
 
 /// Fetches pieces until there are no more tickets.
 priv fn hls_work(desk: HlsDesk) needs { HlsLine, std.sys.Clock } {
+    desk.calls.acquire(1)
     let me = desk.board.with { mut b => { b.hired += 1; b.hired - 1 } }
     let pipe = hls_pipe(desk.progress, desk.halt)
     loop {
@@ -208,7 +218,9 @@ priv fn hls_read_part(desk: HlsDesk, mut pipe: HlsPipe, me: u64, ticket: HlsTick
         wanted = .Some(range.1 - range.0 + 1)
     }
     if (wanted ?? head.length ?? 0) > HLS_PIECE_LIMIT { fail PawketError.TooLarge { limit: HLS_PIECE_LIMIT } }
-    let data: Vec<u8> = []
+    // Room for all of it at once, as far as the server can be believed.
+    let expected = wanted ?? head.length ?? 0
+    let data: Vec<u8> = Vec.with_capacity(if expected < HLS_ROOM { expected } else { HLS_ROOM })
     let total: u64 = 0
     loop {
         if wanted is .Some(n) && data.len() == n { break }
@@ -327,8 +339,8 @@ priv fn hls_count(progress: Progress, mut t: HlsTally, seconds: f64, bytes: u64)
 }
 
 /// Fetches what the stores still need of `source`. The caller keeps the stores, to keep or remove
-/// their files.
-priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, waits: HlsWaits, progress: Progress) -> Option<HlsTrouble>
+/// their files. `news` hears of every piece written; `broken` says that joining them failed.
+priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, waits: HlsWaits, progress: Progress, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag) -> Option<HlsTrouble>
     needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let left: u64 = 0
     for at in 0..source.tracks.len() { left += source.tracks[at].pieces.len() - hls_store_next(stores[at]) }
@@ -338,9 +350,10 @@ priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, m
     let trouble: Option<HlsTrouble> = .None
     scope {
         let crew = fork { let _ = std.tasks.run_workers<()>(hands, { _ => HlsCrew.work(desk) }) }
-        trouble = hls_direct(desk, source, mut stores)
+        trouble = hls_direct(desk, source, mut stores, news, broken)
         desk.halt.with_mutex { mut h => { h.all = true } }
         desk.tickets.close()
+        desk.calls.release(hands)
         std.tasks.Task.join_ok(move crew)
     }
     hls_desk_close(move desk)
@@ -348,7 +361,7 @@ priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, m
 }
 
 /// Hands out pieces and writes them down until every track is whole, or something goes wrong.
-priv fn hls_direct(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>) -> Option<HlsTrouble> needs { std.sys.Fs, std.sys.Clock } {
+priv fn hls_direct(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Fs, std.sys.Clock } {
     let tally = HlsTally { seconds: 0.0, saved_seconds: 0.0, saved_bytes: 0 }
     for track in source.tracks { tally.seconds += track.seconds }
     let lanes: Vec<HlsLane> = []
@@ -366,10 +379,13 @@ priv fn hls_direct(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>) 
     let crawl_check: u64 = 0
     loop {
         if desk.progress.stopped() { return .Some(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
+        if broken.is_set() { return .Some(HlsTrouble.Failed { error: PawketError.ConversionFailed }) }
+        // Nobody waits for the disk: first the next pieces, then writing down.
+        for at in 0..lanes.len() { hls_hand_out(desk, mut lanes[at], at, mut last_id) }
         // Write down everything whose turn it is. Every shift there is has been published once the
         // first track is whole.
         for at in 0..lanes.len() {
-            let trouble = hls_deliver(desk.progress, mut lanes[at], mut stores[at], mut shifts, mut tally, at == 0)
+            let trouble = hls_deliver(desk.progress, mut lanes[at], mut stores[at], mut shifts, mut tally, at, news)
             if trouble is .Some(why) { return move trouble }
             if at == 0 && lanes[0].due == lanes[0].pieces.len() { shifts.closed = true }
         }
@@ -395,19 +411,32 @@ priv fn hls_direct(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>) 
     }
 }
 
+/// Gives a piece to whoever is free, or to someone new.
+priv fn hls_give(desk: HlsDesk, ticket: HlsTicket) {
+    let more = desk.board.with { mut b => {
+        b.open += 1
+        let short = b.open > b.called && b.called < desk.hands
+        if short { b.called += 1 }
+        short
+    } }
+    let _ = desk.tickets.send(ticket)
+    if more { desk.calls.release(1) }
+}
+
 /// Writes down the pieces whose turn it is.
-priv fn hls_deliver(progress: Progress, mut lane: HlsLane, mut store: HlsStore, mut shifts: HlsShifts, mut tally: HlsTally, leads: bool) -> Option<HlsTrouble>
+priv fn hls_deliver(progress: Progress, mut lane: HlsLane, mut store: HlsStore, mut shifts: HlsShifts, mut tally: HlsTally, track: u64, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble>
     needs { std.sys.Fs, std.sys.Clock } {
     while lane.due < lane.pieces.len() {
         let piece = lane.pieces[lane.due]
         // Sound follows the pictures: its place is known once theirs is.
-        if !leads && store.clock.active && !piece.is_init && !hls_shifts_settled(shifts, piece.run) { break }
+        if track > 0 && store.clock.active && !piece.is_init && !hls_shifts_settled(shifts, piece.run) { break }
         let data = lane.early.remove(lane.due) ?? break
         let bytes = data.len()
         let kept = try { hls_store_add(mut store, mut shifts, move data, piece.is_init, piece.run)? } catch { e => return .Some(HlsTrouble.Failed { error: e }) }
         if kept is .Changed { return .Some(HlsTrouble.Changed) }
         lane.held -= bytes
         lane.due += 1
+        let _ = news.send(HlsNews { track, length: hls_store_length(store), contents: store.state.contents, whole: lane.due == lane.pieces.len() })
         hls_count(progress, mut tally, piece.seconds, bytes)
     }
     .None
@@ -419,7 +448,7 @@ priv fn hls_hand_out(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id: 
         last_id += 1
         let ticket = HlsTicket { id: last_id, track, at: lane.next }
         lane.out.push(ticket)
-        let _ = desk.tickets.send(ticket)
+        hls_give(desk, ticket)
         lane.next += 1
     }
 }
@@ -437,6 +466,7 @@ priv fn hls_under_way(lane: HlsLane) -> u64 {
 /// Takes in what a worker brought. An error counts only when nobody else is on that piece.
 priv fn hls_take_in(desk: HlsDesk, mut lane: HlsLane, move done: HlsDone) -> Option<PawketError> {
     let HlsDone { ticket, outcome } = move done
+    desk.board.with { mut b => { b.open -= 1 } }
     lane.out.retain({ t => t.id != ticket.id })
     // Its twin was faster.
     if ticket.at < lane.due || lane.early.contains(ticket.at) { return .None }
@@ -459,7 +489,8 @@ priv fn hls_ask_again(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id:
     let .Some(rate) = usual else { return }
     let again: Vec<u64> = []
     for ticket in lane.out {
-        if lane.out.count({ t => t.at == ticket.at }) > 1 { continue }
+        // Two are enough, and a piece that is here needs none: its other request is being let go.
+        if ticket.at < lane.due || lane.early.contains(ticket.at) || lane.out.count({ t => t.at == ticket.at }) > 1 { continue }
         for meter in meters {
             if meter.job == ticket.id && hls_crawls(meter, rate, now, desk.waits.slow_ms) { again.push(ticket.at) }
         }
@@ -468,7 +499,7 @@ priv fn hls_ask_again(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id:
         last_id += 1
         let ticket = HlsTicket { id: last_id, track, at }
         lane.out.push(ticket)
-        let _ = desk.tickets.send(ticket)
+        hls_give(desk, ticket)
     }
 }
 
