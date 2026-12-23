@@ -429,9 +429,26 @@ pub fn until(what: &str, mut so: impl FnMut() -> bool) {
     }
 }
 
+/// What `ps` says a process is doing. Empty once nothing is left of it.
+fn state(pid: &str) -> String {
+    let ps = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(ps.stdout).unwrap().trim().to_string()
+}
+
+/// Whether a process still works. One that has ended stays listed as `Z`
+/// until its parent asks how it went. On Linux, Tokio asks for a dropped
+/// process only when the server next has something to do.
 pub fn is_running(pid: &str) -> bool {
-    let found = Command::new("/bin/ps").args(["-p", pid]).output().unwrap();
-    found.status.success()
+    let state = state(pid);
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Whether anything is left of a process, even just its entry.
+pub fn is_listed(pid: &str) -> bool {
+    !state(pid).is_empty()
 }
 
 fn serve(pages: Pages) -> (String, Arc<Mutex<Vec<String>>>) {

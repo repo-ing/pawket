@@ -7,7 +7,7 @@
 mod setup;
 
 use serde_json::{json, Value};
-use setup::{is_running, read_json, until, Page, Setup};
+use setup::{is_listed, is_running, read_json, until, Page, Setup};
 use std::path::{Path, PathBuf};
 
 fn video() -> Page {
@@ -487,6 +487,11 @@ fn a_cancelled_call_stops_whisper_and_leaves_nothing() {
     // The save is given back; what was downloaded is spent.
     let used = mcp.used();
     assert_eq!(used, json!({"saves": 0, "bytes": 200_000}));
+    // Ended programs don't pile up while the server works on.
+    until("nothing is left of Whisper", || {
+        mcp.used();
+        !is_listed(&pid)
+    });
 }
 
 #[test]

@@ -10,7 +10,7 @@ use pawket_core::{Locked, Progress};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -667,7 +667,7 @@ impl JobStore {
         file.as_file().sync_all()?;
         file.persist(path).map_err(|error| error.error)?;
         #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
+        std::fs::File::open(directory)?.sync_all()?;
         Ok(())
     }
 
