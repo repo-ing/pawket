@@ -36,4 +36,7 @@ tempfile = "3"
 
 
 [dev-dependencies]
+# Tests start this package's own program against a server on 127.0.0.1, which
+# nothing else can reach. Cargo leaves development features out of `build`.
+pawket-core = { path = "../pawket-core", features = ["bench-fixtures"] }
 tower = { version = "0.5", features = ["util"] }

@@ -13,7 +13,7 @@ Turn a media link into a usable file with as little friction as possible. Use th
 - Website: paste a link and choose an actual available file.
 - Chrome: start from the current tab without copying its address manually.
 - CLI: script a repeatable operation and receive JSON.
-- MCP: let an agent inspect and save, one link or a batch, within limits the operator sets, take thumbnails, frames and exact clips, read transcripts from the captions sites publish, and get back a typed, measured record of each file.
+- MCP: let an agent inspect and save, one link or a batch, within limits the operator sets, take thumbnails, frames and exact clips, read transcripts from the captions sites publish, turn one link into timed text and key pictures (transcribing speech on the user's own computer when there are no captions), and get back a typed, measured record of each file.
 - API: use the same contract in a desktop interface, share sheet, or existing creative workflow.
 
 There is no need for five extraction engines, a dashboard, an account system, or a token. New interfaces should call the shared engine.
@@ -21,6 +21,8 @@ There is no need for five extraction engines, a dashboard, an account system, or
 ## Locked first scope
 
 The native Rust engine runs locally. The Chrome extension and local web page connect to it. The MCP client launches the same executable directly in stdio mode. The core saves original files by default. Locally configured FFmpeg adds explicit MP3 and MP4 encoding, while the Rust engine manages source inspection and downloads. Proxy-only environments are explicitly unsupported in this version.
+
+Speech recognition stays an outside program, like FFmpeg and yt-dlp: linking Whisper would bloat the executable, and the user chooses the model. Pawket never downloads one, and never sends media or text to a service. Embeddings, text recognition in pictures, speaker labels and a hosted API are out of scope for ingestion.
 
 Built-in adapters handle direct public HTTPS files, ordinary HTML media, X posts, and, with FFmpeg, HLS links and SoundCloud tracks. The configured yt-dlp backend adds other sites, playlists and DASH downloads. Support depends on the source and local media tools; keep the [supported-source table](GUIDE.md#what-works) and failure messages accurate.
 

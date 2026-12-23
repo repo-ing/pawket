@@ -8,7 +8,7 @@ mod captions;
 mod cookies;
 mod offer;
 mod parse;
-mod process;
+pub(crate) mod process;
 mod proxy;
 mod routes;
 mod select;
@@ -29,7 +29,10 @@ use proxy::GuardProxy;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -71,7 +74,14 @@ pub(crate) struct Backend {
     executable: PathBuf,
     version: String,
     cookies: Option<CookieSource>,
-    failures: Arc<Notify>,
+    failures: Arc<Failures>,
+}
+
+/// Runs that ended with an error, for the application to look into.
+#[derive(Debug, Default)]
+struct Failures {
+    count: AtomicU64,
+    news: Arc<Notify>,
 }
 
 /// The engine's yt-dlp, shared by its clones so a newer executable can be
@@ -79,7 +89,7 @@ pub(crate) struct Backend {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Slot {
     current: Arc<RwLock<Option<Backend>>>,
-    failures: Arc<Notify>,
+    failures: Arc<Failures>,
 }
 
 impl Slot {
@@ -116,7 +126,11 @@ impl Slot {
     }
 
     pub(crate) fn failures(&self) -> Arc<Notify> {
-        self.failures.clone()
+        self.failures.news.clone()
+    }
+
+    pub(crate) fn failure_count(&self) -> u64 {
+        self.failures.count.load(Ordering::Relaxed)
     }
 
     fn adopt(&self, backend: Backend) -> Backend {
@@ -156,7 +170,8 @@ impl Backend {
 
     fn error_from(&self, stderr: &[u8]) -> PawketError {
         // A run that fails may need a newer yt-dlp; let the app look.
-        self.failures.notify_one();
+        self.failures.count.fetch_add(1, Ordering::Relaxed);
+        self.failures.news.notify_one();
         parse::error_from(&String::from_utf8_lossy(stderr), self.cookies.is_some())
     }
 
@@ -507,10 +522,7 @@ async fn save(
     } else {
         PawketError::FormatUnavailable
     })?;
-    tokio::fs::create_dir_all(directory).await?;
-    let work = tempfile::Builder::new()
-        .prefix(".pawket-ytdlp-")
-        .tempdir_in(directory)?;
+    let work = storage::temporary_folder(directory)?;
     // Isolate partial files from a worker that exits or declines a source.
     let worker_dir = tempfile::tempdir_in(work.path())?;
     let used_worker = if direct_audio {

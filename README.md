@@ -58,6 +58,18 @@ pawket serve --open                                                             
 
 Files go to `./downloads` (`--output` changes it). `pawket inspect URL` lists every format a link offers. Pass an ID from that list to `--format`. See the [command-line guide](docs/GUIDE.md#cli).
 
+## For AI agents
+
+`pawket ingest` turns one link into text and pictures an agent can use. It runs on your computer and needs no API key.
+
+```sh
+pawket ingest "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --output notes
+```
+
+You get the captions in timed chunks, up to 12 key pictures, and a JSON file that ties them together. For a video without captions, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) writes down the speech, if you've [set it up](docs/GUIDE.md#set-up-speech). In an [MCP client](docs/GUIDE.md#agent-mcp), the same thing is the `pawket_ingest` tool.
+
+It can't tell speakers apart, read text in pictures or handle live streams, and transcripts can contain mistakes. [How it works and what it can't do](docs/GUIDE.md#ingest-one-link-in-text-and-pictures-out)
+
 ## Download Pawket
 
 | Your computer | Download | Open it |

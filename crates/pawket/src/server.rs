@@ -129,6 +129,9 @@ pub fn capabilities(engine: &Engine) -> Value {
     if ytdlp.is_some() {
         notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud playlists and its other supported sites, including their HLS and DASH streams and playlists (first 50 entries). DRM and live streams are not supported.");
     }
+    if engine.can_transcribe() {
+        notes.push("pawket_ingest and `pawket ingest` write down speech with the configured Whisper model, on this computer.");
+    }
     if let Some(source) = engine.cookies_kind() {
         notes.push(if source == "file" {
             "Signed-in media: yt-dlp uses the configured cookies file."
@@ -147,6 +150,7 @@ pub fn capabilities(engine: &Engine) -> Value {
         "preview_providers": preview,
         "surfaces": ["web", "chrome_wasm", "cli", "mcp_stdio", "http_api"],
         "transcoding": can_convert,
+        "speech": { "available": engine.can_transcribe(), "model": engine.speech_model() },
         "conversion_outputs": if can_convert { &["mp3", "mp4"][..] } else { &[][..] },
         "max_media_bytes": null,
         "inspection_ttl_seconds": PLAN_TTL.as_secs(),
@@ -201,7 +205,7 @@ pub async fn run(
     Ok(())
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         if let Ok(mut terminate) =

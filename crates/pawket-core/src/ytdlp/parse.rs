@@ -501,6 +501,45 @@ mod tests {
     }
 
     #[test]
+    fn a_site_that_does_not_say_what_is_spoken_gets_a_sensible_default() {
+        let first = |tracks: &str| {
+            let json = format!(
+                r#"{{"title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360,"language":null,{tracks}}}"#
+            );
+            let captions = to_media_info(&source(), info(&json), MERGE)
+                .unwrap()
+                .captions;
+            let default = crate::choose_caption(&captions, None).unwrap();
+            (default.lang.clone(), default.automatic)
+        };
+        // As YouTube answers for "Me at the zoo": both uploaded, both listed
+        // as automatic too, and nothing says that English is spoken.
+        let both = r#"{"en":[{"ext":"vtt"}],"de":[{"ext":"vtt"}]}"#;
+        assert_eq!(
+            first(&format!(
+                r#""subtitles":{both},"automatic_captions":{both}"#
+            )),
+            ("en".into(), false)
+        );
+        assert_eq!(
+            first(&format!(r#""automatic_captions":{both}"#)),
+            ("en".into(), true)
+        );
+        // One automatic track is the speech written down, so it tells.
+        assert_eq!(
+            first(
+                r#""subtitles":{"en":[{"ext":"vtt"}],"sv":[{"ext":"vtt"}]},"automatic_captions":{"sv":[{"ext":"vtt"}]}"#
+            ),
+            ("sv".into(), false)
+        );
+        // Without English, there is only the order they come in.
+        assert_eq!(
+            first(r#""subtitles":{"sv":[{"ext":"vtt"}],"fi":[{"ext":"vtt"}]}"#),
+            ("fi".into(), false)
+        );
+    }
+
+    #[test]
     fn keeps_a_public_thumbnail_and_drops_a_private_one() {
         let with = |thumbnail: &str| {
             let json = format!(

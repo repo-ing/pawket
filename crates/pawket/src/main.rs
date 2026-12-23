@@ -2,6 +2,7 @@ mod acquire;
 mod artifact;
 mod folder;
 mod history;
+mod ingest;
 mod jobs;
 mod mcp;
 mod policy;
@@ -48,7 +49,15 @@ struct Cli {
     /// Use logins from this Netscape-format cookies file. yt-dlp refreshes it in place.
     #[arg(long, global = true, env = "PAWKET_COOKIES")]
     cookies: Option<PathBuf>,
-    /// Don't look for FFmpeg and yt-dlp on PATH; use only the paths given.
+    /// Write down speech for `ingest` with this whisper.cpp executable.
+    /// `whisper-cli` is found on PATH automatically when not given.
+    #[arg(long, global = true, env = "PAWKET_WHISPER")]
+    whisper: Option<PathBuf>,
+    /// The whisper.cpp model file for that, such as ggml-base.bin. Pawket
+    /// doesn't download models.
+    #[arg(long, global = true, env = "PAWKET_WHISPER_MODEL")]
+    whisper_model: Option<PathBuf>,
+    /// Don't look for FFmpeg, yt-dlp and whisper-cli on PATH; use only the paths given.
     #[arg(long, global = true, env = "PAWKET_NO_DETECT")]
     no_detect: bool,
     /// Don't update yt-dlp. Otherwise, when Pawket finds yt-dlp, it keeps a
@@ -95,6 +104,30 @@ enum Command {
         #[arg(long)]
         format: Option<String>,
     },
+    /// Turn a link into text and key pictures an AI agent can use, saved as
+    /// a JSON file with the pictures beside it. Uses the site's captions, or
+    /// Whisper on this computer when there are none.
+    Ingest {
+        #[arg(required_unless_present = "manifest", conflicts_with = "manifest")]
+        url: Option<String>,
+        #[arg(short, long, default_value = "downloads")]
+        output: PathBuf,
+        /// Read an earlier ingest in the output folder instead of a link.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["lang", "max_frames"])]
+        manifest: Option<String>,
+        /// The language to read, such as en or pt-BR.
+        #[arg(long)]
+        lang: Option<String>,
+        /// The most key pictures to save (default 12, 0 for none, at most 50).
+        #[arg(long, value_name = "N")]
+        max_frames: Option<u32>,
+        /// Print the text from this time on. The saved file always has all of it.
+        #[arg(long, value_name = "MS")]
+        from_ms: Option<u64>,
+        /// The most minutes of speech to write down.
+        #[arg(long, value_name = "N", default_value_t = policy::DEFAULT_MAX_SPEECH_MINUTES)]
+        max_speech_minutes: u32,
+    },
     /// Start the local website and authenticated HTTP API.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -130,6 +163,9 @@ enum Command {
         /// The most links one batch may hold (default 10, at most 50).
         #[arg(long, value_name = "N")]
         max_batch: Option<usize>,
+        /// The most minutes of one link's speech pawket_ingest writes down.
+        #[arg(long, value_name = "N", default_value_t = policy::DEFAULT_MAX_SPEECH_MINUTES)]
+        max_speech_minutes: u32,
     },
     /// Report supported inputs and the boundaries of this release.
     Capabilities,
@@ -199,6 +235,8 @@ async fn main() -> anyhow::Result<()> {
         (None, Some(file)) => engine.with_cookies(CookieSource::file(file).await?)?,
         (None, None) => engine,
     };
+    let whisper = cli.whisper.or_else(|| detect("whisper-cli"));
+    let engine = engine.with_whisper(whisper, cli.whisper_model)?;
     let outcome = run(cli.command, engine.clone(), setup, updater).await;
     if outcome.is_err() && one_shot {
         // The failure may be yt-dlp's or FFmpeg's: ask them again next time.
@@ -241,6 +279,38 @@ async fn run(
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Command::Ingest {
+            url,
+            output,
+            manifest,
+            lang,
+            max_frames,
+            from_ms,
+            max_speech_minutes,
+        } => {
+            if url.is_some() {
+                tokio::fs::create_dir_all(&output).await?;
+            }
+            let output = tokio::fs::canonicalize(&output).await?;
+            let policy = policy::Policy::default().with_max_speech_minutes(max_speech_minutes);
+            let agent =
+                acquire::Agent::new(engine, output, policy).with_updater(updater.map(Arc::new));
+            let request = ingest::IngestRequest {
+                url,
+                manifest,
+                lang,
+                max_frames,
+                from_ms,
+            };
+            // Whisper runs in a process group of its own, so Ctrl+C doesn't
+            // reach it. Dropping the work stops it and cleans up.
+            let done = tokio::select! {
+                done = agent.ingest(&request) => done,
+                () = server::shutdown_signal() => anyhow::bail!("Stopped."),
+            };
+            let done = done.map_err(|error| anyhow::Error::msg(error.message))?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
+        }
         Command::Serve {
             host,
             port,
@@ -263,9 +333,11 @@ async fn run(
             max_saves,
             max_session_mb,
             max_batch,
+            max_speech_minutes,
         } => {
-            if let Some(updater) = updater {
-                ytdlp_update::spawn(engine.clone(), Arc::new(updater));
+            let updater = updater.map(Arc::new);
+            if let Some(updater) = &updater {
+                ytdlp_update::spawn(engine.clone(), updater.clone());
             }
             let policy = policy::Policy::new(
                 &allow_sites,
@@ -274,8 +346,9 @@ async fn run(
                 max_session_mb,
                 max_batch,
             )
-            .map_err(anyhow::Error::msg)?;
-            mcp::run(engine, output, policy).await?
+            .map_err(anyhow::Error::msg)?
+            .with_max_speech_minutes(max_speech_minutes);
+            mcp::run(engine, output, policy, updater).await?
         }
         Command::Capabilities => println!(
             "{}",
@@ -292,7 +365,10 @@ impl Command {
     fn is_one_shot(&self) -> bool {
         matches!(
             self,
-            Command::Inspect { .. } | Command::Get { .. } | Command::Capabilities
+            Command::Inspect { .. }
+                | Command::Get { .. }
+                | Command::Ingest { .. }
+                | Command::Capabilities
         )
     }
 }
