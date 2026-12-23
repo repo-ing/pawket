@@ -46,8 +46,10 @@ TOOLS = ["pawket_capabilities", "pawket_clip", "pawket_download", "pawket_downlo
 CAPTIONED = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 # 11 seconds of a 1961 speech, without captions.
 SPEECH = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav"
-# A 1951 film of 256 MB, far from saved when the check cancels it.
-LARGE = "https://archive.org/download/DuckandC1951/DuckandC1951.mpeg"
+# Films of 372 and 256 MB, far from saved when the check cancels them. Pawket
+# downloads the first itself and leaves the second to yt-dlp.
+LARGE = "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov"
+LARGE_YTDLP = "https://archive.org/download/DuckandC1951/DuckandC1951.mpeg"
 CALL_TIMEOUT = 180.0
 
 
@@ -206,7 +208,10 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     cancelling = McpSession([*base, "mcp", "--output", str(output / "cancelled")])
     try:
         checks.check("A cancelled download stops, gives back its save and counts its bytes",
-                     lambda: cancelled_download(cancelling, output / "cancelled"))
+                     lambda: cancelled_download(cancelling, output / "cancelled", LARGE))
+        if args.yt_dlp:
+            checks.check("So does one that yt-dlp works on",
+                         lambda: cancelled_download(cancelling, output / "cancelled", LARGE_YTDLP))
     finally:
         cancelling.close()
     checks.check("A site setting that isn't a site name stops startup", lambda: bad_site_stops(base, output))
@@ -226,16 +231,24 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     return checks
 
 
-def cancelled_download(session: McpSession, output: Path) -> list[str]:
+def cancelled_download(session: McpSession, output: Path, url: str) -> list[str]:
     def used() -> dict[str, int]:
         return session.call("pawket_capabilities", {})[1]["limits"]["used"]
 
     def on_disk() -> int:
-        return sum(path.stat().st_blocks * 512 for path in output.iterdir())
+        """Bytes in the folder and in the hidden folders yt-dlp works in."""
+        total = 0
+        for path in output.rglob("*"):
+            try:
+                total += path.stat().st_blocks * 512
+            except FileNotFoundError:
+                pass
+        return total
 
-    call = session.start("pawket_download", {"url": LARGE})
+    before, there = used(), on_disk()
+    call = session.start("pawket_download", {"url": url})
     deadline = time.monotonic() + 30
-    while on_disk() < 1_000_000:
+    while on_disk() < there + 8_000_000:
         if time.monotonic() > deadline:
             return ["nothing was downloaded in 30 seconds"]
         time.sleep(0.05)
@@ -244,8 +257,8 @@ def cancelled_download(session: McpSession, output: Path) -> list[str]:
     counted, size = used(), on_disk()
     time.sleep(1)
     problems = [] if on_disk() == size else ["it went on downloading"]
-    if counted["saves"] != 0 or counted["bytes"] < 500_000:
-        problems.append(f"counted {counted} with {size} bytes on disk")
+    if counted["saves"] != 0 or counted["bytes"] < before["bytes"] + 1_000_000:
+        problems.append(f"counted {counted} after {before}, with {size} bytes on disk")
     shown = [path.name for path in output.iterdir() if not path.name.startswith(".")]
     return problems + ([f"left {shown}"] if shown else [])
 
