@@ -5,14 +5,14 @@
 //! from the file when ffprobe is available.
 
 use pawket_core::{DownloadResult, FileFacts, MediaFormat, MediaInfo, MediaKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 
 const HASH_CHUNK: usize = 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
     pub path: String,
     pub filename: String,
@@ -54,7 +54,7 @@ pub struct Artifact {
 }
 
 /// How a clip or frame was made from a saved file.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Derivation {
     /// The filename in the output folder.
     pub file: String,
@@ -67,7 +67,7 @@ pub struct Derivation {
 }
 
 /// Where a file came from. The title is the site's text: untrusted data.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub url: String,
     pub title: String,

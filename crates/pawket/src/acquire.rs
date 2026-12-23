@@ -39,7 +39,7 @@ pub struct SaveRequest {
 }
 
 /// A failure an agent can act on: a stable code and a plain message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolError {
     pub code: String,
     pub message: String,
@@ -119,14 +119,25 @@ impl Agent {
         }
         // Limits that need no network are checked before any request.
         self.policy.check_site(&request.url)?;
-        let mut reservation = self.budget.reserve(&self.policy)?;
+        let reservation = self.budget.reserve(&self.policy)?;
         let info = self.inspect(&request.url).await?;
         let format = pick(&info, request.format_id.as_deref(), request.want)?;
+        self.keep(&info, format, reservation).await
+    }
+
+    /// Save one format of an inspected link to the output folder, in the
+    /// place reserved for it, and describe the file.
+    pub(crate) async fn keep(
+        &self,
+        info: &MediaInfo,
+        format: &MediaFormat,
+        mut reservation: Reservation,
+    ) -> Result<Artifact, ToolError> {
         reservation.claim(&self.policy, format.size_bytes)?;
         let progress = Progress::default();
         let saved = match self
             .engine
-            .download_format_tracked(&info, format, &self.output, &progress)
+            .download_format_tracked(info, format, &self.output, &progress)
             .await
         {
             Ok(saved) => saved,
@@ -137,18 +148,8 @@ impl Agent {
             }
         };
         reservation.finish(true, progress.written().max(saved.bytes));
-        let path = Path::new(&saved.path).to_path_buf();
-        let sha256 = artifact::sha256_file(&path).await.map_err(|error| {
-            ToolError::new(
-                "storage_error",
-                format!(
-                    "Saved {}, but couldn't read it back to describe it: {error}",
-                    saved.filename
-                ),
-            )
-        })?;
-        let measured = self.engine.measure_file(&path).await;
-        Ok(artifact::build(&info, format, saved, sha256, measured))
+        let (sha256, measured) = self.describe_file(&saved).await?;
+        Ok(artifact::build(info, format, saved, sha256, measured))
     }
 
     /// Save the picture the site shows for a link.
@@ -485,7 +486,7 @@ fn kind(info: &MediaInfo, wanted: MediaKind) -> Option<&MediaFormat> {
         .find(|format| artifact::saved_kind(format) == wanted)
 }
 
-fn has_sound(format: &MediaFormat) -> bool {
+pub(crate) fn has_sound(format: &MediaFormat) -> bool {
     format
         .choice
         .as_ref()

@@ -118,18 +118,7 @@ impl Engine {
         track: &CaptionTrack,
         from_ms: u64,
     ) -> Result<Transcript> {
-        let text = match &track.url {
-            Some(link) => {
-                let (_, response) = network::fetch(network::validate_url(link)?).await?;
-                let bytes = network::read_limited(response, MAX_CAPTION_BYTES).await?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            None => {
-                let backend = self.ytdlp.get().ok_or(PawketError::BackendUnavailable)?;
-                let source = network::validate_url(&info.source_url)?;
-                ytdlp::caption_text(&backend, &source, &track.lang, track.automatic).await?
-            }
-        };
+        let text = self.caption_file(info, track).await?;
         let transcript = crate::subtitle::transcript(track, &text, from_ms);
         if transcript.segments.is_empty() {
             let reason = if from_ms > 0 {
@@ -140,6 +129,39 @@ impl Engine {
             return Err(PawketError::SourceUnavailable(reason.into()));
         }
         Ok(transcript)
+    }
+
+    /// Every segment of `track`, one of `info`'s captions, from one fetch,
+    /// and how many bytes that took.
+    pub async fn caption_segments(
+        &self,
+        info: &MediaInfo,
+        track: &CaptionTrack,
+    ) -> Result<(Vec<Segment>, u64)> {
+        let text = self.caption_file(info, track).await?;
+        let segments = crate::subtitle::every_segment(track, &text);
+        if segments.is_empty() {
+            return Err(PawketError::SourceUnavailable(
+                "Those captions have no text.".into(),
+            ));
+        }
+        Ok((segments, text.len() as u64))
+    }
+
+    /// The text of a caption file.
+    async fn caption_file(&self, info: &MediaInfo, track: &CaptionTrack) -> Result<String> {
+        match &track.url {
+            Some(link) => {
+                let (_, response) = network::fetch(network::validate_url(link)?).await?;
+                let bytes = network::read_limited(response, MAX_CAPTION_BYTES).await?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            None => {
+                let backend = self.ytdlp.get().ok_or(PawketError::BackendUnavailable)?;
+                let source = network::validate_url(&info.source_url)?;
+                ytdlp::caption_text(&backend, &source, &track.lang, track.automatic).await
+            }
+        }
     }
 }
 

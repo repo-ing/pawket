@@ -1,6 +1,7 @@
 use crate::{PawketError, Result};
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
+use tokio::io::AsyncWriteExt;
 
 /// A file whose lock ends when this is dropped. Closing the file isn't
 /// enough: a program started at that moment has a copy of it for an instant,
@@ -103,6 +104,49 @@ pub async fn commit_temporary(
     title: &str,
     extension: &str,
 ) -> Result<PathBuf> {
+    for name in file_names(title, extension)? {
+        let destination = directory.join(name);
+        // hard_link atomically fails if the destination already exists; unlike
+        // rename, it cannot clobber an existing download in a race.
+        match tokio::fs::hard_link(temp, &destination).await {
+            Ok(()) => return Ok(destination),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(name_taken())
+}
+
+/// Save text as a new file. `contents` is given the file's final name, so a
+/// document can state its own.
+pub async fn save_document(
+    directory: &Path,
+    title: &str,
+    extension: &str,
+    contents: impl Fn(&str) -> Result<String>,
+) -> Result<(PathBuf, u64)> {
+    for name in file_names(title, extension)? {
+        let destination = directory.join(&name);
+        if tokio::fs::symlink_metadata(&destination).await.is_ok() {
+            continue;
+        }
+        let text = contents(&name)?;
+        let (mut file, temporary) = create_temporary(directory).await?;
+        file.write_all(text.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        match tokio::fs::hard_link(&temporary, &destination).await {
+            Ok(()) => return Ok((destination, text.len() as u64)),
+            // Taken since the look above: the text must state the next name.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(name_taken())
+}
+
+/// The names a file with this title may get, first choice first.
+fn file_names(title: &str, extension: &str) -> Result<impl Iterator<Item = String>> {
     let name = safe_basename(title);
     let extension: String = extension
         .chars()
@@ -112,29 +156,36 @@ pub async fn commit_temporary(
     if extension.is_empty() {
         return Err(PawketError::NotMedia);
     }
-    for count in 0..1000 {
-        let suffix = if count == 0 {
-            String::new()
-        } else {
-            format!("-{count}")
-        };
-        let destination = directory.join(format!("{name}{suffix}.{extension}"));
-        // hard_link atomically fails if the destination already exists; unlike
-        // rename, it cannot clobber an existing download in a race.
-        match tokio::fs::hard_link(temp, &destination).await {
-            Ok(()) => return Ok(destination),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(PawketError::Storage(
-        "Too many downloads already have this filename".into(),
-    ))
+    Ok((0..1000).map(move |count| match count {
+        0 => format!("{name}.{extension}"),
+        _ => format!("{name}-{count}.{extension}"),
+    }))
+}
+
+fn name_taken() -> PawketError {
+    PawketError::Storage("Too many downloads already have this filename".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_document_states_the_name_it_was_saved_under() {
+        let folder = tempfile::tempdir().unwrap();
+        for expected in ["My-talk-ingest.json", "My-talk-ingest-1.json"] {
+            let (path, bytes) = save_document(folder.path(), "My talk ingest", "json", |name| {
+                Ok(name.into())
+            })
+            .await
+            .unwrap();
+            assert_eq!(path, folder.path().join(expected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+            assert_eq!(bytes, expected.len() as u64);
+        }
+        // Nothing temporary is left behind.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn filenames_cannot_escape_download_directory() {

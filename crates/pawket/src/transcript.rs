@@ -3,10 +3,10 @@
 use crate::acquire::{Agent, ToolError};
 use crate::policy::Policy;
 use pawket_core::{choose_caption, CaptionTrack, MediaInfo, Transcript};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Longest requested language echoed back in an error.
-const MAX_ECHO_CHARS: usize = 32;
+pub(crate) const MAX_ECHO_CHARS: usize = 32;
 
 /// What the agent asked for.
 #[derive(Debug, Default)]
@@ -31,7 +31,7 @@ pub struct TranscriptResult {
 }
 
 /// The title is the site's text: untrusted data.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptSource {
     pub url: String,
     pub title: String,
@@ -105,7 +105,9 @@ fn no_captions(info: &MediaInfo, lang: Option<&str>) -> ToolError {
         })
         .collect();
     let message = match (lang, available.is_empty()) {
-        (_, true) => "This link has no captions to read.".to_string(),
+        (_, true) => "This link has no captions to read. pawket_ingest can write down the \
+                      speech instead, when Whisper is set up."
+            .to_string(),
         (Some(lang), false) => {
             let lang: String = lang.chars().take(MAX_ECHO_CHARS).collect();
             format!(
@@ -151,7 +153,11 @@ mod tests {
         let none = no_captions(&with_tracks(&[]), Some("en"));
         assert_eq!(
             (none.code.as_str(), none.message.as_str()),
-            ("no_captions", "This link has no captions to read.")
+            (
+                "no_captions",
+                "This link has no captions to read. pawket_ingest can write down the speech \
+                 instead, when Whisper is set up."
+            )
         );
         let mut tracks = with_tracks(&["en", "de"]);
         tracks.captions[1].automatic = true;

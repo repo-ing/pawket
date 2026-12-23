@@ -11,7 +11,10 @@ use url::{Host, Url};
 pub const DEFAULT_MAX_BATCH: usize = 10;
 /// The most links a batch can ever hold.
 pub const MAX_BATCH_LIMIT: usize = 50;
-const BYTES_PER_MB: u64 = 1024 * 1024;
+/// Minutes of speech transcribed when the operator doesn't say. An agent's
+/// client gives up on a call that takes much longer.
+pub const DEFAULT_MAX_SPEECH_MINUTES: u32 = 30;
+pub const BYTES_PER_MB: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Policy {
@@ -28,9 +31,11 @@ pub struct Policy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_session_mb: Option<u64>,
     pub max_batch: usize,
+    /// How much of one link's speech pawket_ingest transcribes.
+    pub max_speech_minutes: u32,
 }
 
-/// No limits beyond the default batch size.
+/// No limits beyond the default batch size and speech length.
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -39,6 +44,7 @@ impl Default for Policy {
             max_saves: None,
             max_session_mb: None,
             max_batch: DEFAULT_MAX_BATCH,
+            max_speech_minutes: DEFAULT_MAX_SPEECH_MINUTES,
         }
     }
 }
@@ -81,7 +87,16 @@ impl Policy {
             max_batch: max_batch
                 .unwrap_or(DEFAULT_MAX_BATCH)
                 .clamp(1, MAX_BATCH_LIMIT),
+            max_speech_minutes: DEFAULT_MAX_SPEECH_MINUTES,
         })
+    }
+
+    /// The same policy with another limit on speech, at least a minute.
+    pub fn with_max_speech_minutes(self, minutes: u32) -> Self {
+        Self {
+            max_speech_minutes: minutes.max(1),
+            ..self
+        }
     }
 
     /// Refuse a link outside the allowed sites. Links that don't parse are
@@ -165,6 +180,8 @@ impl Counts {
 /// place and its claimed bytes; that is only for saves that never downloaded.
 pub struct Reservation {
     budget: Budget,
+    /// Places held among the saves: one, or none for a temporary file.
+    places: u32,
     claimed: u64,
     finished: bool,
 }
@@ -200,11 +217,38 @@ impl Budget {
         }
         counts.saves += 1;
         drop(counts);
-        Ok(Reservation {
+        Ok(self.reservation(1))
+    }
+
+    /// Room for a download that is deleted after use. It takes no save, but
+    /// its bytes count and it needs megabytes left.
+    pub fn reserve_temporary(&self, policy: &Policy) -> Result<Reservation, Refusal> {
+        let committed = self.counts().committed();
+        match policy.session_byte_limit() {
+            Some(limit) if committed >= limit => Err(mb_refusal(policy, limit, committed)),
+            _ => Ok(self.reservation(0)),
+        }
+    }
+
+    fn reservation(&self, places: u32) -> Reservation {
+        Reservation {
             budget: self.clone(),
+            places,
             claimed: 0,
             finished: false,
-        })
+        }
+    }
+
+    /// Count bytes downloaded outside a save, such as captions.
+    pub fn charge(&self, bytes: u64) {
+        let mut counts = self.counts();
+        counts.bytes = counts.bytes.saturating_add(bytes);
+    }
+
+    /// How many more files this session may save right now.
+    pub fn saves_left(&self, policy: &Policy) -> u32 {
+        let limit = policy.max_saves.unwrap_or(u32::MAX);
+        limit.saturating_sub(self.counts().saves)
     }
 
     /// What the session has used, for capabilities.
@@ -247,7 +291,7 @@ impl Reservation {
         let mut counts = self.budget.counts();
         counts.bytes = counts.bytes.saturating_add(received);
         if !kept_file {
-            counts.saves -= 1;
+            counts.saves -= self.places;
         }
         drop(counts);
         self.finished = true;
@@ -259,7 +303,7 @@ impl Drop for Reservation {
         let mut counts = self.budget.counts();
         counts.pending -= self.claimed;
         if !self.finished {
-            counts.saves -= 1;
+            counts.saves -= self.places;
         }
     }
 }
@@ -412,6 +456,24 @@ mod tests {
         assert_eq!(budget.used(), (2, 2 * BYTES_PER_MB));
         drop(third);
         assert_eq!(budget.used(), (1, 2 * BYTES_PER_MB));
+    }
+
+    #[test]
+    fn a_temporary_download_costs_its_bytes_but_no_save() {
+        let policy = limits(Some(1), Some(10));
+        let budget = Budget::default();
+        let kept = budget.reserve(&policy).unwrap();
+        assert_eq!(budget.saves_left(&policy), 0);
+        let mut temporary = budget.reserve_temporary(&policy).unwrap();
+        temporary.claim(&policy, Some(6 * BYTES_PER_MB)).unwrap();
+        temporary.finish(false, 6 * BYTES_PER_MB);
+        budget.charge(4 * BYTES_PER_MB);
+        assert_eq!(budget.used(), (1, 10 * BYTES_PER_MB));
+        let refusal = budget.reserve_temporary(&policy).err().unwrap();
+        assert_eq!(refusal.code, "budget_exhausted");
+        drop(kept);
+        assert_eq!(budget.saves_left(&policy), 1);
+        assert_eq!(budget.saves_left(&Policy::default()), u32::MAX);
     }
 
     #[test]

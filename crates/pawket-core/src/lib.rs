@@ -16,7 +16,9 @@ mod parse;
 mod providers;
 mod routed;
 mod routing;
+mod scenes;
 mod sniff;
+mod speech;
 mod storage;
 mod subtitle;
 #[cfg(test)]
@@ -31,6 +33,9 @@ pub use choice::{AudioFormat, Choice};
 pub use edit::{is_audio_extension, AudioOutput, ClipOutput};
 pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
+pub use scenes::{Scenes, SCENE_GAP_MS};
+pub use speech::Speech;
+pub use storage::save_document;
 pub use subtitle::{MAX_SEGMENTS, MAX_TRANSCRIPT_BYTES};
 pub use ytdlp::CookieSource;
 
@@ -217,6 +222,10 @@ pub enum PawketError {
     BackendUnavailable,
     #[error("Login cookies aren’t set up: {0}")]
     CookiesUnavailable(String),
+    #[error("Speech can’t be transcribed: {0}")]
+    SpeechUnavailable(String),
+    #[error("Couldn’t transcribe the speech: {0}")]
+    SpeechFailed(String),
 }
 
 impl PawketError {
@@ -240,6 +249,8 @@ impl PawketError {
             Self::Storage(_) => "storage_error",
             Self::BackendUnavailable => "backend_unavailable",
             Self::CookiesUnavailable(_) => "cookies_unavailable",
+            Self::SpeechUnavailable(_) => "speech_unavailable",
+            Self::SpeechFailed(_) => "speech_failed",
         }
     }
 }
@@ -266,6 +277,7 @@ pub struct Engine {
     youtube_preview: bool,
     ytdlp: ytdlp::Slot,
     routes: routing::Memory,
+    whisper: Option<speech::Whisper>,
 }
 
 impl Engine {
@@ -276,6 +288,7 @@ impl Engine {
             youtube_preview: false,
             ytdlp: ytdlp::Slot::default(),
             routes: routing::Memory::default(),
+            whisper: None,
         })
     }
 

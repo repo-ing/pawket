@@ -10,6 +10,7 @@ use crate::{network, sniff, storage, DownloadResult, Engine, MediaInfo, PawketEr
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
+use tempfile::TempPath;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -18,7 +19,7 @@ use tokio::time::timeout;
 /// Thumbnails are small; anything bigger is not a thumbnail.
 const MAX_THUMBNAIL_BYTES: u64 = 16 * 1024 * 1024;
 /// A long clip re-encodes for a while, but never for this long.
-const EDIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(crate) const EDIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// The containers FFmpeg may read when clipping. The same list as conversions.
 const INPUT_FORMATS: &str = "mov,matroska,webm,ogg,mp3,aac,wav,flac";
 /// Containers whose files hold only sound, by extension.
@@ -161,6 +162,19 @@ impl Engine {
         directory: &Path,
         at_ms: u64,
     ) -> Result<DownloadResult> {
+        self.frame_named(source, directory, at_ms, &stem(source))
+            .await
+    }
+
+    /// Like `frame_file`, naming the picture after `title` instead of the
+    /// video's file.
+    pub async fn frame_named(
+        &self,
+        source: &Path,
+        directory: &Path,
+        at_ms: u64,
+        title: &str,
+    ) -> Result<DownloadResult> {
         let seek = ["-ss".to_string(), seconds(at_ms)];
         let encode: Vec<String> = [
             "-map",
@@ -177,7 +191,7 @@ impl Engine {
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-        let name = format!("{} frame {at_ms}ms", stem(source));
+        let name = format!("{title} frame {at_ms}ms");
         self.make(source, directory, &seek, &encode, &name, "jpg")
             .await
     }
@@ -192,13 +206,49 @@ impl Engine {
         name: &str,
         extension: &str,
     ) -> Result<DownloadResult> {
+        let (temporary, bytes) = self
+            .encode(source, directory, input_args, encode_args)
+            .await?;
+        let path = storage::commit_temporary(&temporary, directory, name, extension).await?;
+        Ok(DownloadResult::new(&path, bytes, ""))
+    }
+
+    /// Like `make`, leaving the new file temporary: it goes when dropped.
+    pub(crate) async fn encode(
+        &self,
+        source: &Path,
+        directory: &Path,
+        input_args: &[String],
+        encode_args: &[String],
+    ) -> Result<(TempPath, u64)> {
+        let mut command = self.reading(source, input_args).await?;
+        let (output, temporary) = storage::create_temporary(directory).await?;
+        command
+            .args(["-map_metadata", "-1", "-map_chapters", "-1"])
+            .args(encode_args)
+            .args(["-fd", "1", "fd:"])
+            .stdout(Stdio::from(output.into_std().await));
+        let status = timeout(EDIT_TIMEOUT, command.status())
+            .await
+            .map_err(|_| PawketError::ConversionFailed)?
+            .map_err(|_| PawketError::ConverterUnavailable)?;
+        let bytes = tokio::fs::metadata(&temporary).await?.len();
+        if !status.success() || bytes == 0 {
+            return Err(PawketError::ConversionFailed);
+        }
+        sniff::require_media(&temporary).await?;
+        Ok((temporary, bytes))
+    }
+
+    /// FFmpeg reading `source`, with the protection every run here gets: it
+    /// receives an opened file, may not use the network or open other files,
+    /// and reads only common media containers. The caller adds the output.
+    pub(crate) async fn reading(&self, source: &Path, input_args: &[String]) -> Result<Command> {
         let executable = self
             .ffmpeg
             .as_deref()
             .ok_or(PawketError::ConverterUnavailable)?;
         let input = File::open(source).await?.into_std().await;
-        let (output, temporary) = storage::create_temporary(directory).await?;
-        let output = output.into_std().await;
         let mut command = Command::new(executable);
         command
             .args(["-hide_banner", "-loglevel", "quiet", "-nostdin", "-xerror"])
@@ -216,24 +266,11 @@ impl Engine {
             ])
             .args(["-max_pixels", "67108864", "-fd", "0"])
             .args(input_args)
-            .args(["-i", "fd:", "-map_metadata", "-1", "-map_chapters", "-1"])
-            .args(encode_args)
-            .args(["-fd", "1", "fd:"])
+            .args(["-i", "fd:"])
             .stdin(Stdio::from(input))
-            .stdout(Stdio::from(output))
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let status = timeout(EDIT_TIMEOUT, command.status())
-            .await
-            .map_err(|_| PawketError::ConversionFailed)?
-            .map_err(|_| PawketError::ConverterUnavailable)?;
-        let bytes = tokio::fs::metadata(&temporary).await?.len();
-        if !status.success() || bytes == 0 {
-            return Err(PawketError::ConversionFailed);
-        }
-        sniff::require_media(&temporary).await?;
-        let path = storage::commit_temporary(&temporary, directory, name, extension).await?;
-        Ok(DownloadResult::new(&path, bytes, ""))
+        Ok(command)
     }
 }
 
