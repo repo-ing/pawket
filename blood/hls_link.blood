@@ -226,11 +226,15 @@ priv fn hls_link_write(p: HlsPipe) needs { http.Tls, std.sys.Clock } fails { Paw
     }
 }
 
+/// What has come: None when nothing did, no bytes at the connection's end.
+priv fn hls_link_receive(p: HlsPipe, wait_ns: u64) -> Option<Vec<u8>> needs { http.Tls } fails { PawketError } {
+    let .Some(tls) = p.tls else { fail hls_lost() }
+    try { http.Tls.read_within(tls, HLS_READ_BYTES, .Some(wait_ns))? } catch { e => fail network_error(e) }
+}
+
 /// More of the answer into `rx`: None when nothing came, false at the connection's end.
 priv fn hls_link_read(mut p: HlsPipe, wait_ns: u64) -> Option<bool> needs { http.Tls } fails { PawketError } {
-    let .Some(tls) = p.tls else { fail hls_lost() }
-    let got = try { http.Tls.read_within(tls, HLS_READ_BYTES, .Some(wait_ns))? } catch { e => fail network_error(e) }
-    let .Some(data) = got else { return .None }
+    let .Some(data) = hls_link_receive(p, wait_ns)? else { return .None }
     p.rx.push_bytes(data)
     .Some(data.len() > 0)
 }
@@ -299,8 +303,17 @@ priv fn hls_link_more(mut p: HlsPipe, wait_ns: u64) -> HlsBytes needs { http.Tls
             if data.len() > 0 { return HlsBytes.Some { data } }
             if p.ended { return .End }
         }
-        let .Some(open) = hls_link_read(mut p, wait_ns)? else { return .Quiet }
-        if open { continue }
+        let .Some(data) = hls_link_receive(p, wait_ns)? else { return .Quiet }
+        if data.len() > 0 {
+            // Nearly every read is plain body, which goes on as it came.
+            if p.framing is .Sized { .. } && data.len() <= p.left {
+                p.left -= data.len()
+                p.ended = p.left == 0
+                return HlsBytes.Some { data }
+            }
+            p.rx.push_bytes(data)
+            continue
+        }
         // Only a body without a stated length may end with the connection.
         if !(p.framing is .UntilClose) { fail hls_lost() }
         p.ended = true

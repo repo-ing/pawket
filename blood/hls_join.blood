@@ -157,7 +157,11 @@ priv fn hls_join_start(ffmpeg: str, inputs: Vec<HlsInput>, output: HlsOutput, pa
     let tool = run.tool(0)
     let cmd = std.sys.command(tool.program)
     for a in tool.args { cmd.args.push(a.clone()) }
-    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => fail PawketError.ConverterUnavailable }
+    // It says nothing, and not listening saves asking whether it did each time its pipe is full.
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    try { std.sys.spawn_io(cmd, options)? } catch { _ => fail PawketError.ConverterUnavailable }
 }
 
 /// Hands the file at `path` to FFmpeg as it grows, until it is whole or FFmpeg wants no more.
@@ -177,7 +181,8 @@ priv fn hls_join_feed(mut child: std.sys.IoChild, path: str, news: std.sync.Chan
             if !took { child.close_stdin(); return }
             at += size
         }
-        if !open { break }
+        // The rest was whole before FFmpeg started.
+        if !open || whole[0] { break }
         open = hls_join_hear(news, mut holds, mut whole, mut ready)
         // One that failed early is noticed even while nothing new arrives.
         if (child.try_wait() ?? .None) is .Some(_) { break }

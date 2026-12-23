@@ -45,9 +45,8 @@ priv struct HlsStore {
     clock: HlsClock,
     /// The length of the file a resumed save must match before it goes on.
     unverified: Option<u64>,
-    /// How many segments the record on disk covers, and when it may be written again.
+    /// How many segments the record on disk covers.
     recorded: u64,
-    next_record: u64,
 }
 
 /// What became of a segment handed to a store.
@@ -80,7 +79,7 @@ priv fn hls_store_open(directory: str, name: str, playlist: str, clock: HlsClock
     let empty = HlsRecord { playlist: playlist.clone(), done: 0, last: 0, length: 0, init: 0, clock: HlsMark {}, contents: .None }
     let store = HlsStore {
         fd: move fd, path, record: record.clone(), state: empty, resume_at: .None, clock: clock.clone(), unverified: .None,
-        recorded: 0, next_record: std.sys.Clock.now() + HLS_CHECKPOINT_NS,
+        recorded: 0,
     }
     if record is .Some(place) {
         try { store.begin(place)? } catch { e => {
@@ -159,23 +158,15 @@ priv fn hls_store_add(mut s: HlsStore, mut shifts: HlsShifts, move piece: Vec<u8
     s.state.length += data.len()
     s.state.done += 1
     s.state.clock = before
-    if !is_init {
-        s.resume_at = .Some(s.state.clone())
-        if std.sys.Clock.now() >= s.next_record { s.checkpoint() }
-    }
+    if !is_init { s.resume_at = .Some(s.state.clone()) }
     .Written
 }
 
 /// Records what is done. A failure only means less to carry on from.
-priv fn HlsStore.checkpoint(mut s: HlsStore) needs { std.sys.Fs, std.sys.Clock } {
+priv fn HlsStore.checkpoint(mut s: HlsStore) needs { std.sys.Fs } {
     let record = s.record.clone() ?? return
     let state = s.resume_at.clone() ?? return
-    let started = std.sys.Clock.now()
-    let written = try { hls_write_record(s.fd, record, state)?; true } catch { _ => false }
-    if written { s.recorded = state.done }
-    let ended = std.sys.Clock.now()
-    let wait = (ended - started) * HLS_CHECKPOINT_SHARE
-    s.next_record = ended + (if wait > HLS_CHECKPOINT_NS { wait } else { HLS_CHECKPOINT_NS })
+    if try { hls_write_record(s.fd, record, state)?; true } catch { _ => false } { s.recorded = state.done }
 }
 
 /// With `keep`, the save stopped before the end and trying again can help: the file stays for next
@@ -202,8 +193,16 @@ priv fn hls_write_record(fd: std.os.Fd, path: str, state: HlsRecord) needs { std
     let new = "${path[0..path.len() - 5]}.new"
     let text: Vec<u8> = []
     text.push_str(std.json.encode(state))
-    std.sys.Fs.write(new, text)?
+    // `Fs.write` would flush the file and its folder too, and hold up everything else on the disk.
+    // A record that a power cut spoils only means starting over.
+    hls_write_plain(new, text)?
     std.sys.Fs.rename(new, path)?
+}
+
+priv fn hls_write_plain(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
 }
 
 priv fn hls_read_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { PawketError } {
@@ -294,6 +293,38 @@ test "hls store: the record is the rust version's" {
         assert hls_test_files(dir.path()) == [".pawket-stream-tag-video.json", ".pawket-stream-tag-video.part"]
         let text = std.sys.Fs.read_text("${dir.path()}/.pawket-stream-tag-video.json")?
         assert text == ("{\"playlist\":\"one\",\"done\":2,\"last\":376,\"length\":752,\"init\":0,\"clock\":{\"shifts\":[0.0],\"end\":0.06666666666666667},\"contents\":{\"container\":\"Ts\",\"video\":true,\"mp3\":false}}")
+    }
+}
+
+/// Counts what makes everyone wait for the disk. `Fs.write` flushes its file and the folder.
+priv layer HlsCountedFs(move flushes: std.sync.Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        flushes.with_mutex { mut n => { n += 1 } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        flushes.with_mutex { mut n => { n += 2 } }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "hls store: noting progress flushes once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let flushes = std.sync.Shared.new(Mutex.new(0u64))
+        defer std.sync.Shared.release_mutex<u64>(move flushes)
+        provide { HlsCountedFs(flushes.share()) } {
+            let store = hls_test_open(dir.path(), "one")?
+            let shifts = HlsShifts {}
+            hls_test_fill(mut store, mut shifts, [(0, 0)], "new")
+            assert flushes.with_mutex { n => n } == 0
+            store.checkpoint()
+            assert store.recorded == 1
+            assert flushes.with_mutex { n => n } == 1
+            hls_store_close(move store, false)
+        }
     }
 }
 

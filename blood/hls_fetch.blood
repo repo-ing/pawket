@@ -1,8 +1,9 @@
 /// Fetching a save's pieces and handing them, in order, to their tracks' stores.
 ///
 /// Several pieces download at once, each worker over a connection of its own. How many adapts: it
-/// starts at `HLS_START`, grows by half while that keeps raising the rate by a tenth or more, and
-/// halves when the server says to slow down (429, 503).
+/// starts at `HLS_MOST` and halves when the server says to slow down (429, 503). A line that turns
+/// out to be slow goes down to `HLS_FEW`, since every piece under way is lost when a save stops, and
+/// back up by half while that keeps raising the rate by a tenth or more.
 ///
 /// What can go wrong with a piece, and what happens then:
 /// - It fails, is cut short or goes quiet: tried again, at first almost at once and then after
@@ -15,14 +16,19 @@
 /// Pieces finish in any order. Those that finish early wait in memory, and no new piece of a track
 /// starts while `HLS_AHEAD` bytes of it are waiting.
 ///
-/// One task directs: it alone has the stores, hands out pieces and writes them down. The workers
-/// only fetch, and share an `HlsDesk` with it.
+/// Everyone has one job, so that nobody's waiting holds up the others, and they share an `HlsDesk`:
+/// - Workers fetch.
+/// - The director hands out pieces and passes on those that come.
+/// - The writer alone has the stores, and writes the pieces down in order.
+/// - The recorder flushes what is written and notes how far it goes.
 namespace pawket_blood
 
-/// Pieces at once: to start with, and at most. Separate sound is a fraction of the bytes and gets
+/// Pieces at once: at most, and on a slow line. Separate sound is a fraction of the bytes and gets
 /// half as many.
-priv const HLS_START: u64 = 8
 priv const HLS_MOST: u64 = 16
+priv const HLS_FEW: u64 = 8
+/// Bytes a second that make a line slow.
+priv const HLS_SLOW_LINE: f64 = 1_000_000.0
 /// The most memory set aside for a piece before its bytes come.
 priv const HLS_ROOM: u64 = 32 * 1_048_576
 /// Workers beyond that, for second tries of pieces that crawl.
@@ -69,6 +75,18 @@ priv struct HlsTicket { id: u64, track: u64, at: u64 }
 
 priv struct HlsDone { ticket: HlsTicket, outcome: Result<Vec<u8>, PawketError> }
 
+/// What the director hears.
+priv enum HlsHeard {
+    Done { done: HlsDone },
+    /// The writer has written so many bytes of a track down.
+    Kept { track: u64, bytes: u64 },
+    /// The writer can't go on.
+    Stop,
+}
+
+/// A piece on its way to the writer.
+priv struct HlsParcel { track: u64, at: u64, data: Vec<u8> }
+
 /// The request a worker is on: which job, since when, and how much of it has come.
 @derive(Copy)
 priv struct HlsMeter { job: u64 = 0, started: u64 = 0, received: u64 = 0 }
@@ -106,7 +124,11 @@ priv struct HlsDesk {
     /// are busy, so pieces go to connections that are open and up to speed.
     calls: std.sync.Semaphore,
     hands: u64,
-    results: std.sync.Channel<HlsDone>,
+    results: std.sync.Channel<HlsHeard>,
+    parcels: std.sync.Channel<HlsParcel>,
+    /// By track: the latest state the recorder hasn't seen.
+    log: Mutex<Vec<Option<HlsRecord>>>,
+    finished: std.sync.WaitFlag,
     board: Mutex<HlsBoard>,
     /// Held while a key is fetched, and while the playlists are read again, so that each happens once
     /// however many pieces need it.
@@ -118,17 +140,21 @@ priv fn hls_desk(origin: HlsOrigin, wanted: HlsWanted, tracks: Vec<HlsTrack>, ha
     let meters: Vec<HlsMeter> = []
     for _ in 0..hands { meters.push(HlsMeter {}) }
     let flow: Vec<u64> = []
-    for _ in tracks { flow.push(0) }
+    let log: Vec<Option<HlsRecord>> = []
+    for _ in tracks { flow.push(0); log.push(.None) }
     let board = HlsBoard { tracks: tracks.clone(), meters, flow: flow.clone(), slow: flow }
     HlsDesk {
         origin: origin.clone(), wanted, waits, progress: progress.share(), halt: Shared.new_mutex(HlsHalt {}), tickets: std.sync.Channel.unbounded(), calls: std.sync.Semaphore.new(0), hands,
-        results: std.sync.Channel.unbounded(), board: Mutex.new(move board), key_turn: std.sync.Semaphore.new(1), renewal_turn: std.sync.Semaphore.new(1),
+        results: std.sync.Channel.unbounded(), parcels: std.sync.Channel.unbounded(), log: Mutex.new(move log), finished: std.sync.WaitFlag.new(), board: Mutex.new(move board), key_turn: std.sync.Semaphore.new(1), renewal_turn: std.sync.Semaphore.new(1),
     }
 }
 
 priv fn hls_desk_close(move d: HlsDesk) {
-    let HlsDesk { progress, halt, tickets, results, board, .. } = move d
+    let HlsDesk { progress, halt, tickets, results, parcels, log, finished, board, .. } = move d
     let _ = Mutex.into_inner(move board)
+    let _ = Mutex.into_inner(move log)
+    std.sync.WaitFlag.close(move finished)
+    std.sync.Channel.release(move parcels)
     std.sync.Channel.release(move tickets)
     std.sync.Channel.release(move results)
     Shared.release_mutex(move halt)
@@ -147,7 +173,7 @@ priv fn hls_work(desk: HlsDesk) needs { HlsLine, std.sys.Clock } {
         pipe.job = ticket.id
         let outcome: Result<Vec<u8>, PawketError> = try hls_fetch_piece(desk, mut pipe, me, ticket)
         desk.board.with { mut b => { b.meters[me] = HlsMeter {} } }
-        let _ = desk.results.send(HlsDone { ticket, outcome })
+        let _ = desk.results.send(HlsHeard.Done { done: HlsDone { ticket, outcome } })
     }
     HlsLine.close(move pipe)
 }
@@ -309,19 +335,24 @@ priv fn hls_compare(a: Vec<HlsTrack>, b: Vec<HlsTrack>) -> (bool, bool) {
 
 // The director's side.
 
-/// One track on its way to its store.
+/// One track, as the director sees it.
 priv struct HlsLane {
-    pieces: Vec<HlsPiece>,
+    /// Pieces in all, and those that haven't come yet.
+    count: u64,
+    missing: u64,
     limiter: HlsLimiter,
-    /// The next piece to hand out, and the next to write down.
+    /// The next piece to hand out.
     next: u64,
-    due: u64,
-    /// Pieces that came before their turn.
-    early: Map<u64, Vec<u8>>,
+    here: Set<u64> = Set.new(),
+    /// Bytes that have come but aren't written down.
     held: u64 = 0,
     out: Vec<HlsTicket> = [],
     slow: u64 = 0,
 }
+
+/// One track, as the writer sees it: the next piece to write down, and those that came before their
+/// turn.
+priv struct HlsShelf { due: u64, early: Map<u64, Vec<u8>> }
 
 /// How much of the save is done, for guessing its size.
 @derive(Copy)
@@ -342,58 +373,73 @@ priv fn hls_count(progress: Progress, mut t: HlsTally, seconds: f64, bytes: u64)
 /// their files. `news` hears of every piece written; `broken` says that joining them failed.
 priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, waits: HlsWaits, progress: Progress, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag) -> Option<HlsTrouble>
     needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let firsts: Vec<u64> = []
+    let files: Vec<(str, Option<str>)> = []
     let left: u64 = 0
-    for at in 0..source.tracks.len() { left += source.tracks[at].pieces.len() - hls_store_next(stores[at]) }
-    let most = (if source.tracks.len() > 1 { HLS_MOST + HLS_MOST / 2 } else { HLS_MOST }) + HLS_SPARE
-    let hands = if left + 1 < most { left + 1 } else { most }
+    for at in 0..source.tracks.len() {
+        firsts.push(hls_store_next(stores[at]))
+        files.push((stores[at].path.clone(), stores[at].record.clone()))
+        left += source.tracks[at].pieces.len() - firsts[at]
+    }
+    let most = HLS_MOST + HLS_SPARE + (if source.tracks.len() > 1 { HLS_MOST / 2 } else { 0 })
+    let hands = if left == 0 { 1 } else if left < most { left } else { most }
     let desk = hls_desk(origin, wanted, source.tracks, hands, waits, progress)
     let trouble: Option<HlsTrouble> = .None
+    let recorded: Vec<u64> = []
     scope {
         let crew = fork { let _ = std.tasks.run_workers<()>(hands, { _ => HlsCrew.work(desk) }) }
-        trouble = hls_direct(desk, source, mut stores, news, broken)
-        desk.halt.with_mutex { mut h => { h.all = true } }
+        let recorder = fork { hls_record(desk, files) }
+        let director = fork { hls_direct(desk, source, firsts, broken) }
+        trouble = hls_write_down(desk, source, mut stores, news)
+        if trouble is .Some(_) { let _ = desk.results.send(HlsHeard.Stop) }
+        let missing = std.tasks.Task.join_ok(move director)
+        // The writer's trouble (a full disk, say) explains the director's.
+        if trouble is .None { trouble = missing.clone() }
         desk.tickets.close()
         desk.calls.release(hands)
+        desk.finished.notify_all()
+        recorded = std.tasks.Task.join_ok(move recorder)
         std.tasks.Task.join_ok(move crew)
     }
+    for at in 0..recorded.len() { if recorded[at] > 0 { stores[at].recorded = recorded[at] } }
     hls_desk_close(move desk)
     trouble
 }
 
-/// Hands out pieces and writes them down until every track is whole, or something goes wrong.
-priv fn hls_direct(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Fs, std.sys.Clock } {
-    let tally = HlsTally { seconds: 0.0, saved_seconds: 0.0, saved_bytes: 0 }
-    for track in source.tracks { tally.seconds += track.seconds }
+/// Hands out pieces and passes on those that come, until every track is whole or something goes wrong.
+/// It never waits for the disk.
+priv fn hls_direct(desk: HlsDesk, source: HlsSource, firsts: Vec<u64>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Clock } {
+    let trouble = hls_direct_all(desk, source, firsts, broken)
+    // Whoever still fetches does so for nothing. The writer finishes what it has been given.
+    desk.halt.with_mutex { mut h => { h.all = true } }
+    desk.parcels.close()
+    trouble
+}
+
+priv fn hls_direct_all(desk: HlsDesk, source: HlsSource, firsts: Vec<u64>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Clock } {
     let lanes: Vec<HlsLane> = []
     for at in 0..source.tracks.len() {
-        let first = hls_store_next(stores[at])
-        let pieces = source.tracks[at].pieces.clone()
-        let seconds = 0.0
-        for n in 0..first { seconds += pieces[n].seconds }
-        hls_count(desk.progress, mut tally, seconds, hls_store_length(stores[at]))
-        lanes.push(HlsLane { pieces, limiter: hls_limiter(if at == 0 { 1 } else { 2 }, std.sys.Clock.now()), next: first, due: first, early: Map.new() })
+        let count = source.tracks[at].pieces.len()
+        lanes.push(HlsLane { count, missing: count - firsts[at], limiter: hls_limiter(if at == 0 { 1 } else { 2 }, std.sys.Clock.now()), next: firsts[at] })
     }
-    let shifts = HlsShifts { known: [], closed: false }
     let last_id: u64 = 0
     let look_ns = if desk.waits.slow_ms * 250_000 < HLS_LOOK_NS { desk.waits.slow_ms * 250_000 } else { HLS_LOOK_NS }
     let crawl_check: u64 = 0
     loop {
         if desk.progress.stopped() { return .Some(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
         if broken.is_set() { return .Some(HlsTrouble.Failed { error: PawketError.ConversionFailed }) }
-        // Nobody waits for the disk: first the next pieces, then writing down.
         for at in 0..lanes.len() { hls_hand_out(desk, mut lanes[at], at, mut last_id) }
-        // Write down everything whose turn it is. Every shift there is has been published once the
-        // first track is whole.
-        for at in 0..lanes.len() {
-            let trouble = hls_deliver(desk.progress, mut lanes[at], mut stores[at], mut shifts, mut tally, at, news)
-            if trouble is .Some(why) { return move trouble }
-            if at == 0 && lanes[0].due == lanes[0].pieces.len() { shifts.closed = true }
-        }
-        if !lanes.any({ lane => lane.due < lane.pieces.len() }) { return .None }
-        for at in 0..lanes.len() { hls_hand_out(desk, mut lanes[at], at, mut last_id) }
-        if desk.results.recv_timeout(look_ns) is .Ok(done) {
-            let trouble = hls_take_in(desk, mut lanes[done.ticket.track], move done)
-            if trouble is .Some(error) { return .Some(HlsTrouble.Failed { error: error.clone() }) }
+        if !lanes.any({ lane => lane.missing > 0 }) { return .None }
+        if desk.results.recv_timeout(look_ns) is .Ok(heard) {
+            match move heard {
+                HlsHeard.Done { done } => {
+                    let trouble = hls_take_in(desk, mut lanes[done.ticket.track], move done)
+                    if trouble is .Some(error) { return .Some(HlsTrouble.Failed { error: error.clone() }) }
+                },
+                HlsHeard.Kept { track, bytes } => { lanes[track].held -= bytes },
+                // Whoever stopped the save says why.
+                HlsHeard.Stop => return .None,
+            }
         }
         let now = std.sys.Clock.now()
         if now - crawl_check >= desk.waits.slow_ms * 250_000 {
@@ -423,28 +469,86 @@ priv fn hls_give(desk: HlsDesk, ticket: HlsTicket) {
     if more { desk.calls.release(1) }
 }
 
+/// Writes pieces down in their order as they come, until there are no more.
+priv fn hls_write_down(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble> needs { std.sys.Fs, std.sys.Clock } {
+    let tally = HlsTally { seconds: 0.0, saved_seconds: 0.0, saved_bytes: 0 }
+    for track in source.tracks { tally.seconds += track.seconds }
+    let shelves: Vec<HlsShelf> = []
+    for at in 0..source.tracks.len() {
+        let first = hls_store_next(stores[at])
+        let seconds = 0.0
+        for n in 0..first { seconds += source.tracks[at].pieces[n].seconds }
+        hls_count(desk.progress, mut tally, seconds, hls_store_length(stores[at]))
+        shelves.push(HlsShelf { due: first, early: Map.new() })
+    }
+    let shifts = HlsShifts { known: [], closed: false }
+    loop {
+        // Every shift there is has been published once the first track is whole.
+        for at in 0..shelves.len() {
+            let trouble = hls_deliver(desk, source.tracks[at].pieces, mut shelves[at], mut stores[at], mut shifts, mut tally, at, news)
+            if trouble is .Some(why) { return move trouble }
+            if at == 0 && shelves[0].due == source.tracks[0].pieces.len() { shifts.closed = true }
+        }
+        let HlsParcel { track, at, data } = try { desk.parcels.recv()? } catch { _ => return .None }
+        shelves[track].early.insert(at, move data)
+    }
+}
+
 /// Writes down the pieces whose turn it is.
-priv fn hls_deliver(progress: Progress, mut lane: HlsLane, mut store: HlsStore, mut shifts: HlsShifts, mut tally: HlsTally, track: u64, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble>
+priv fn hls_deliver(desk: HlsDesk, pieces: Vec<HlsPiece>, mut shelf: HlsShelf, mut store: HlsStore, mut shifts: HlsShifts, mut tally: HlsTally, track: u64, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble>
     needs { std.sys.Fs, std.sys.Clock } {
-    while lane.due < lane.pieces.len() {
-        let piece = lane.pieces[lane.due]
+    while shelf.due < pieces.len() {
+        let piece = pieces[shelf.due]
         // Sound follows the pictures: its place is known once theirs is.
         if track > 0 && store.clock.active && !piece.is_init && !hls_shifts_settled(shifts, piece.run) { break }
-        let data = lane.early.remove(lane.due) ?? break
+        let data = shelf.early.remove(shelf.due) ?? break
+        if desk.progress.stopped() { return .Some(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
         let bytes = data.len()
         let kept = try { hls_store_add(mut store, mut shifts, move data, piece.is_init, piece.run)? } catch { e => return .Some(HlsTrouble.Failed { error: e }) }
         if kept is .Changed { return .Some(HlsTrouble.Changed) }
-        lane.held -= bytes
-        lane.due += 1
-        let _ = news.send(HlsNews { track, length: hls_store_length(store), contents: store.state.contents, whole: lane.due == lane.pieces.len() })
-        hls_count(progress, mut tally, piece.seconds, bytes)
+        shelf.due += 1
+        let _ = desk.results.send(HlsHeard.Kept { track, bytes })
+        let _ = news.send(HlsNews { track, length: hls_store_length(store), contents: store.state.contents, whole: shelf.due == pieces.len() })
+        if !piece.is_init {
+            let latest = store.resume_at.clone()
+            desk.log.with { mut l => { l[track] = move latest } }
+        }
+        hls_count(desk.progress, mut tally, piece.seconds, bytes)
     }
     .None
 }
 
+/// Records progress while pieces keep arriving, the latest there is each time. Gives back how many
+/// segments of each track the records on disk cover.
+priv fn hls_record(desk: HlsDesk, files: Vec<(str, Option<str>)>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let recorded: Vec<u64> = []
+    for _ in files { recorded.push(0) }
+    let wait = HLS_CHECKPOINT_NS
+    while !desk.finished.wait_timeout(wait) {
+        let started = std.sys.Clock.now()
+        for at in 0..files.len() {
+            let .Some(record) = files[at].1 else { continue }
+            let latest = desk.log.with { mut l => l[at].take() }
+            let .Some(state) = latest else { continue }
+            // A failure only means less to carry on from.
+            if try { hls_record_once(files[at].0, record, state)?; true } catch { _ => false } { recorded[at] = state.done }
+        }
+        let took = (std.sys.Clock.now() - started) * HLS_CHECKPOINT_SHARE
+        wait = if took > HLS_CHECKPOINT_NS { took } else { HLS_CHECKPOINT_NS }
+    }
+    recorded
+}
+
+/// With a descriptor of its own, since the writer is busy with the store's.
+priv fn hls_record_once(path: str, record: str, state: HlsRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    hls_write_record(fd, record, state)?
+}
+
 /// Gives the workers as many pieces of a track as it may have under way.
 priv fn hls_hand_out(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id: u64) {
-    while lane.next < lane.pieces.len() && lane.held < HLS_AHEAD && hls_under_way(lane) < lane.limiter.current {
+    while lane.next < lane.count && lane.held < HLS_AHEAD && hls_under_way(lane) < lane.limiter.current {
         last_id += 1
         let ticket = HlsTicket { id: last_id, track, at: lane.next }
         lane.out.push(ticket)
@@ -469,13 +573,15 @@ priv fn hls_take_in(desk: HlsDesk, mut lane: HlsLane, move done: HlsDone) -> Opt
     desk.board.with { mut b => { b.open -= 1 } }
     lane.out.retain({ t => t.id != ticket.id })
     // Its twin was faster.
-    if ticket.at < lane.due || lane.early.contains(ticket.at) { return .None }
+    if lane.here.contains(ticket.at) { return .None }
     let rivals: Vec<u64> = []
     for t in lane.out { if t.at == ticket.at { rivals.push(t.id) } }
     match move outcome {
         .Ok(data) => {
             lane.held += data.len()
-            lane.early.insert(ticket.at, move data)
+            lane.missing -= 1
+            lane.here.insert(ticket.at)
+            let _ = desk.parcels.send(HlsParcel { track: ticket.track, at: ticket.at, data })
             if rivals.len() > 0 { desk.halt.with_mutex { mut h => { for id in rivals { h.jobs.push(id) } } } }
             .None
         },
@@ -490,7 +596,7 @@ priv fn hls_ask_again(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id:
     let again: Vec<u64> = []
     for ticket in lane.out {
         // Two are enough, and a piece that is here needs none: its other request is being let go.
-        if ticket.at < lane.due || lane.early.contains(ticket.at) || lane.out.count({ t => t.at == ticket.at }) > 1 { continue }
+        if lane.here.contains(ticket.at) || lane.out.count({ t => t.at == ticket.at }) > 1 { continue }
         for meter in meters {
             if meter.job == ticket.id && hls_crawls(meter, rate, now, desk.waits.slow_ms) { again.push(ticket.at) }
         }
@@ -519,17 +625,25 @@ priv fn hls_usual_rate(rates: Vec<f64>) -> Option<f64> {
 
 /// How many pieces download at once (see the top of this file).
 @derive(Copy)
-priv struct HlsLimiter { current: u64, best: f64 = 0.0, growing: bool = true, since: u64, seen: u64 = 0, most: u64 }
+priv struct HlsLimiter { current: u64, few: u64, most: u64, slow_line: f64, best: f64 = 0.0, growing: bool = true, since: u64, seen: u64 = 0 }
 
 /// For a track that gets one part in `share` of the usual connections.
-priv fn hls_limiter(share: u64, now: u64) -> HlsLimiter { HlsLimiter { current: HLS_START / share, since: now, most: HLS_MOST / share } }
+priv fn hls_limiter(share: u64, now: u64) -> HlsLimiter {
+    HlsLimiter { current: HLS_MOST / share, few: HLS_FEW / share, most: HLS_MOST / share, slow_line: HLS_SLOW_LINE / share.to_f64(), since: now }
+}
 
 /// `total` bytes have arrived so far.
 priv fn hls_observe(mut l: HlsLimiter, total: u64, now: u64) {
     let elapsed = (now - l.since).to_f64() / 1_000_000_000.0
     if elapsed < 0.5 { return }
     let rate = (if total > l.seen { total - l.seen } else { 0 }).to_f64() / elapsed
-    if l.growing {
+    l.since = now
+    l.seen = total
+    // A server that is slow to answer says nothing about the line.
+    if total == 0 { return }
+    if l.best == 0.0 {
+        if rate < l.slow_line && l.current > l.few { l.current = l.few }
+    } else if l.growing {
         l.growing = rate > l.best * 1.1 && l.current < l.most
         if l.growing {
             l.current += l.current / 2
@@ -537,8 +651,6 @@ priv fn hls_observe(mut l: HlsLimiter, total: u64, now: u64) {
         }
     }
     if rate > l.best { l.best = rate }
-    l.since = now
-    l.seen = total
 }
 
 priv fn hls_slow_down(mut l: HlsLimiter) {
@@ -564,20 +676,40 @@ priv fn hls_is_refusal(error: PawketError) -> bool {
     }
 }
 
-test "hls fetch: concurrency grows while it helps and halves when told" {
+test "hls fetch: concurrency starts high and halves when told" {
     let l = hls_limiter(1, 0)
-    hls_observe(mut l, 10_000_000, 1_000_000_000)
-    assert l.current == 12
-    hls_observe(mut l, 30_000_000, 2_000_000_000)
     assert l.current == 16
-    hls_observe(mut l, 70_000_000, 3_000_000_000)
+    hls_observe(mut l, 10_000_000, 1_000_000_000)
+    assert l.current == 16
+    hls_observe(mut l, 30_000_000, 2_000_000_000)
     assert l.current == 16
     hls_slow_down(mut l)
     assert l.current == 8
-    hls_observe(mut l, 170_000_000, 4_000_000_000)
+    hls_observe(mut l, 170_000_000, 3_000_000_000)
     assert l.current == 8
     for _ in 0..5 { hls_slow_down(mut l) }
     assert l.current == 1
+}
+
+test "hls fetch: a slow line gets fewer and more only while they help" {
+    let l = hls_limiter(1, 0)
+    // Nothing yet: the server is thinking.
+    hls_observe(mut l, 0, 1_000_000_000)
+    assert l.current == 16
+    hls_observe(mut l, 400_000, 2_000_000_000)
+    assert l.current == 8
+    hls_observe(mut l, 1_000_000, 3_000_000_000)
+    assert l.current == 12
+    hls_observe(mut l, 1_600_000, 4_000_000_000)
+    assert l.current == 12
+    hls_observe(mut l, 9_000_000, 5_000_000_000)
+    assert l.current == 12
+    // Told to slow down before anything came: a slow line doesn't raise it again.
+    let told = hls_limiter(2, 0)
+    assert told.current == 8
+    for _ in 0..2 { hls_slow_down(mut told) }
+    hls_observe(mut told, 100_000, 1_000_000_000)
+    assert told.current == 2
 }
 
 test "hls fetch: the start of a sent range is read" {

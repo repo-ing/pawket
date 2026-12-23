@@ -9,27 +9,38 @@ Pawket 0.5.0 in both, on an M3 MacBook Air, 2026-12-23. Bold where the gap is cl
 
 | | Blood | Rust |
 |---|---|---|
-| Program size | **5.2 MB** | 11.4 MB |
-| Start-up | **1.7 ms** | 2.2 ms |
-| Look up a direct link | 0.05 s | 0.06 s |
-| Look up an X post | 0.13 s | 0.12 s |
-| Save a 10 MB MP4 | 0.40 s | 0.35 s |
-| Save a 30 MB MP4 | 0.70 s | 0.82 s |
-| Save an HLS stream (372 MB fetched) | 5.1 s | **4.8 s** |
-| HLS stream with separate sound (598 MB) | 11.2 s | 11.9 s |
-| HLS stream to MP3 | 4.0 s | 3.9 s |
-| Memory, saving a 30 MB MP4 | **15 MB** | 22 MB |
-| Memory, saving an HLS stream | 118 MB | 114 MB |
+| Program size | **5.3 MB** | 11.4 MB |
+| Start-up | **1.6 ms** | 2.1 ms |
+| Look up a direct link | 0.06 s | 0.05 s |
+| Look up an X post | 0.12 s | 0.12 s |
+| Save a 10 MB MP4 | 0.39 s | 0.37 s |
+| Save a 30 MB MP4 | 0.63 s | 0.60 s |
+| Save an HLS stream (372 MB fetched) | **4.5 s** | 5.0 s |
+| HLS stream with separate sound (598 MB) | **8.4 s** | 9.7 s |
+| HLS stream to MP3 | **3.5 s** | 3.8 s |
+| Memory, saving a 30 MB MP4 | **15 MB** | 19 MB |
+| Memory, saving an HLS stream | 125 MB | 142 MB |
 | Memory, web server when idle | 10 MB | **3 MB** |
 
-Medians, with the two taking turns: 300 starts, 36 X look-ups, 11 runs of the other links, 25 of the first
-stream over three sessions (Rust ahead in each), 4 and 5 of the other two, 4 idle servers. Treat the rows
-without bold as ties: their gaps are no bigger than the spread between rounds. Idle memory is what macOS
+Medians, with the two taking turns: 300 starts, 11 runs of each link, 16 of the first stream and 12 of the
+other two in random order, 4 idle servers. Treat the rows without bold as ties. Idle memory is what macOS
 calls the physical footprint, the rest are peaks. YouTube goes through yt-dlp in both, so it isn't listed.
 
-The first Blood version took 6.5 s for the HLS stream. It waited for the whole download before starting
-FFmpeg, and gave new pieces to connections that weren't open yet. FFmpeg now runs beside the download, and
-open connections get the next piece first.
+How clear the stream rows are, in order: Blood was quicker in 12 of 16 rounds, 10 of 12 and 12 of 12, by
+0.3 to 1.0 s, 0.5 to 1.7 s and 0.2 to 0.4 s on average (95% ranges). A second session of 9 rounds gave
+4.2 s against 4.6 s for the first. Most of the first row's lead comes from starting with 16 connections
+where Rust starts with 8 and works up, which Rust could do too. On a Linux cloud machine the same stream
+took 6.2 s against 5.8 s, with single runs from 5 to 19 s, so nothing is claimed there.
+
+What made the first Blood version slow (6.5 s) was how it was written, not the language:
+
+- It waited for the whole download before starting FFmpeg. FFmpeg now runs beside the download.
+- One task handed out pieces, wrote them down and flushed the disk, so each waited for the others. Those
+  are now three tasks.
+- It noted its progress with `Fs.write`, which is a safe write: it flushes the file and its folder. Each
+  note cost three flushes, and now costs one.
+- It checked FFmpeg's empty output each time the pipe to it was full, and copied every piece once more
+  than needed.
 
 ## Build
 
@@ -51,12 +62,10 @@ Rust and Blood read the same stream resume files.
 
 | Check (2026-12-23) | Mac, Apple chip | Linux x64 |
 |---|---|---|
-| Tests | 448 of 448 | 448 of 448 |
+| Tests | 451 of 451 | 451 of 451 |
 | Pawket's security script | 34 of 34 | 34 of 34 |
 | Pawket's MCP script | 31 of 31 | 31 of 31 |
 | Pawket's live site script | 25 of 25 | 24 of 25 (TikTok; the Rust version fails there too) |
-
-The Linux live site run is from the build before streams were joined while downloading.
 
 Linux ARM builds but hasn't been run. Intel Mac doesn't build: Blood's compiler makes code the Apple
 assembler refuses. Windows compiles but needs Microsoft's libraries to link, and hasn't been run.

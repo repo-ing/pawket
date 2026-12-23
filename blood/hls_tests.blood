@@ -646,11 +646,41 @@ test "hls engine: joining starts with the first pieces, and its failure ends the
     }
 }
 
+// With no writer at all: whoever writes to the disk can take as long as it likes.
+test "hls engine: fetching never waits for the disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Broken, count: 40 }), HlsScriptedCrew } {
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let origin = hls_test_origin("/v.m3u8")?
+        let wanted = HlsWanted { tracks: HlsTracks.Both, cap: .None }
+        let source = HlsCrew.load(origin, wanted, progress)?
+        let desk = hls_desk(origin, wanted, source.tracks, 8, HLS_HURRIED, progress)
+        let broken = std.sync.WaitFlag.new()
+        let trouble: Option<HlsTrouble> = .None
+        scope {
+            let crew = fork { let _ = std.tasks.run_workers<()>(8, { _ => HlsCrew.work(desk) }) }
+            trouble = hls_direct(desk, source, [0], broken)
+            desk.tickets.close()
+            desk.calls.release(8)
+            std.tasks.Task.join_ok(move crew)
+        }
+        let came: u64 = 0
+        loop {
+            let parcel = try { desk.parcels.recv()? } catch { _ => break }
+            if parcel.data == hls_test_piece("film", parcel.at) { came += 1 }
+        }
+        std.sync.WaitFlag.close(move broken)
+        hls_desk_close(move desk)
+        assert trouble is .None
+        assert came == 40
+    }
+}
+
 test "hls engine: a new worker is called only when the others are busy" {
     let progress = Progress.new()
     defer Progress.release(move progress)
     let desk = hls_desk(hls_test_origin("/v.m3u8")?, HlsWanted { tracks: HlsTracks.Both, cap: .None }, [HlsTrack { pieces: [], parts: [], uneven: false, runs: 1, seconds: 1.0, name: "video" }], 3, HLS_HURRIED, progress)
-    let lane = HlsLane { pieces: [], limiter: hls_limiter(1, 0), next: 0, due: 0, early: Map.new() }
+    let lane = HlsLane { count: 9, missing: 9, limiter: hls_limiter(1, 0), next: 0 }
     let called: Vec<u64> = []
     let id: u64 = 0
     // Two at once, then one after another, then more than there are workers.
