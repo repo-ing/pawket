@@ -3,6 +3,28 @@
 An experiment: Pawket 0.5.0 (Rust) rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.19.
 The Rust version is still the one people should download.
 
+## Blood next to Rust
+
+Pawket 0.5.0 in both, on an M3 MacBook Air, 2026-12-23. Bold where the gap is clear.
+
+| | Blood | Rust |
+|---|---|---|
+| Program size | **5.5 MB** | 11.4 MB |
+| Start-up | **1.6 ms** | 2.0 ms |
+| Look up a direct link | 0.05 s | 0.05 s |
+| Look up an X post | 0.15 s | 0.11 s |
+| Save a 10 MB MP4 | 0.38 s | 0.46 s |
+| Save a 30 MB MP4 | 0.71 s | 1.04 s |
+| Save an HLS stream (372 MB fetched) | 6.5 s | **5.7 s** |
+| HLS stream to MP3 | 4.3 s | 4.1 s |
+| Memory, saving a 30 MB MP4 | **16 MB** | 22 MB |
+| Memory, saving an HLS stream | 136 MB | **118 MB** |
+| Web server when idle | 5 MB, once 14 MB | 6 MB |
+
+Medians, with the two taking turns: 300 starts, 11 to 15 runs of each link, 5 of each stream, 3 idle
+servers. Count the MP4 saves as a tie: in two earlier rounds the 30 MB one was 0.75 and 0.81 s in Blood,
+0.71 and 0.85 s in Rust. YouTube goes through yt-dlp in both, so it isn't listed.
+
 ## Build
 
 ```sh
@@ -30,19 +52,6 @@ Rust and Blood read the same stream resume files.
 
 Linux ARM builds but hasn't been run. Intel Mac doesn't build: Blood's compiler makes code the Apple
 assembler refuses. Windows compiles but needs Microsoft's libraries to link, and hasn't been run.
-
-## Next to Rust, on an M3 Air
-
-| | Blood | Rust 0.5.0 |
-|---|---|---|
-| Program size | 5.5 MB | 11.4 MB |
-| Start-up | 1.5 ms | 2.0 ms |
-| Save a 30 MB MP4 | 0.81 s | 0.85 s |
-| Save an HLS stream (372 MB fetched) | 7.2 s | 6.9 s |
-| Memory while saving 30 MB | 15 MB | 18 MB |
-| Web server when idle | 13.7 MB | 5.6 MB |
-
-Downloads are a tie: the network decides.
 
 ## Known limits
 
