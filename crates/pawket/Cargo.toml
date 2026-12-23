@@ -16,7 +16,7 @@ categories = ["command-line-utilities", "multimedia", "multimedia::video", "mult
 bench-fixtures = ["pawket-core/bench-fixtures"]
 
 [dependencies]
-pawket-core = { path = "../pawket-core", version = "0.4.0" }
+pawket-core = { path = "../pawket-core", version = "0.5.0" }
 anyhow = "1"
 axum = { version = "0.8", features = ["form", "json"] }
 clap = { version = "4", features = ["derive", "env"] }
