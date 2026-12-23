@@ -2,6 +2,7 @@
 //! ways to start Pawket with them. Nothing here uses the network.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
@@ -19,7 +20,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Passes Pawket's check of FFmpeg, then answers each kind of run: the scene
 /// times in `scenes`, `wav_bytes` of sound, or a JPEG of `picture_bytes`.
-/// With a file named `stuck`, the third picture never comes.
+/// With a file named `stuck`, the third picture never comes. A clip never
+/// does.
 const FFMPEG: &str = r#"#!/bin/sh
 case "$2" in
   -protocols) printf 'Input:\n  fd\nOutput:\n  fd\n'; exit 0 ;;
@@ -28,9 +30,10 @@ esac
 echo "$*" >> HERE/ffmpeg.log
 case "$*" in
   *metadata=print*) cat HERE/scenes ;;
+  *libx264*) echo $$ > HERE/ffmpeg.pid; exec sleep 600 ;;
   *pcm_s16le*) printf 'RIFF\000\000\000\000WAVEfmt '; head -c "$(cat HERE/wav_bytes)" /dev/zero ;;
   *) echo . >> HERE/pictures
-     [ -f HERE/stuck ] && [ "$(wc -l < HERE/pictures)" -gt 2 ] && exec sleep 600
+     [ -f HERE/stuck ] && [ "$(wc -l < HERE/pictures)" -gt 2 ] && { echo $$ > HERE/ffmpeg.pid; exec sleep 600; }
      printf '\377\330\377\340'; head -c "$(cat HERE/picture_bytes)" /dev/zero ;;
 esac
 "#;
@@ -47,11 +50,15 @@ while [ "$#" -gt 0 ]; do
 done
 "#;
 
+/// The version of `YTDLP`.
+pub const YTDLP_VERSION: &str = "2026.12.12";
+
 /// Lists a playlist of two videos, or one video at three heights, and saves
-/// a small file for a download.
+/// a small file for a download. A site refuses it the option in BROKEN.
 const YTDLP: &str = r#"#!/bin/sh
-if [ "$*" = "--ignore-config --no-plugin-dirs --version" ]; then echo 2026.12.12; exit 0; fi
-echo "$*" >> HERE/ytdlp.log
+if [ "$*" = "--ignore-config --no-plugin-dirs --version" ]; then echo VERSION; exit 0; fi
+echo "VERSION $*" >> HERE/ytdlp.log
+case " $* " in *" BROKEN "*) echo "ERROR: [site] HTTP Error 403: Forbidden" >&2; exit 1 ;; esac
 for link; do :; done
 case " $* " in
   *" -J "*) case "$link" in
@@ -71,23 +78,40 @@ pub enum Page {
     Is(&'static str, Vec<u8>),
     /// This many bytes of a video, and then nothing more.
     Stalls(usize),
+    /// No answer at all.
+    Silent,
+    Moved(String),
 }
 
 pub struct Setup {
     pub dir: tempfile::TempDir,
     pub out: PathBuf,
     pub origin: String,
+    pages: Pages,
     asked: Arc<Mutex<Vec<String>>>,
+}
+
+type Pages = Arc<Mutex<HashMap<String, Page>>>;
+
+/// The release file of yt-dlp for this computer, if there is one.
+fn ytdlp_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", _) => Some("yt-dlp_macos.zip"),
+        ("linux", "x86_64") => Some("yt-dlp_linux"),
+        ("linux", "aarch64") => Some("yt-dlp_linux_aarch64"),
+        _ => None,
+    }
 }
 
 impl Setup {
     pub fn new(pages: &[(&str, Page)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path().to_str().unwrap();
+        let ytdlp = ytdlp_script(here, YTDLP_VERSION, "nothing");
         for (name, script) in [
             ("ffmpeg", FFMPEG),
             ("whisper-cli", WHISPER),
-            ("yt-dlp", YTDLP),
+            ("yt-dlp", ytdlp.as_str()),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, script.replace("HERE", here)).unwrap();
@@ -99,11 +123,18 @@ impl Setup {
         // Ten seconds of the sound Whisper hears.
         std::fs::write(dir.path().join("wav_bytes"), "320000").unwrap();
         std::fs::write(dir.path().join("picture_bytes"), "5000").unwrap();
-        let (origin, asked) = serve(pages);
+        let pages: Pages = Arc::new(Mutex::new(
+            pages
+                .iter()
+                .map(|(path, page)| ((*path).to_string(), page.clone()))
+                .collect(),
+        ));
+        let (origin, asked) = serve(pages.clone());
         let setup = Self {
             out: dir.path().join("out"),
             dir,
             origin,
+            pages,
             asked,
         };
         setup.scenes(120, &[]);
@@ -166,6 +197,66 @@ impl Setup {
     pub fn ytdlp(&self) -> [String; 2] {
         let path = self.dir.path().join("yt-dlp");
         ["--yt-dlp".into(), path.display().to_string()]
+    }
+
+    /// Let the yt-dlp on this computer be an old one, which sites refuse
+    /// this option, and publish `latest`, which works, as the newest release.
+    /// False where yt-dlp has no release for this computer.
+    pub fn outdate_ytdlp(&self, broken: &str, latest: &str) -> bool {
+        let Some(asset) = ytdlp_asset() else {
+            return false;
+        };
+        let here = self.dir.path();
+        let script = |version, broken| ytdlp_script(here.to_str().unwrap(), version, broken);
+        std::fs::write(here.join("yt-dlp"), script("2026.01.01", broken)).unwrap();
+        let mut release = script(latest, "nothing").into_bytes();
+        if let Some(entry) = asset.strip_suffix(".zip") {
+            let folder = here.join("release");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(entry), release).unwrap();
+            let zip = here.join(asset);
+            let mut ditto = Command::new("/usr/bin/ditto");
+            ditto.args(["-c", "-k"]).arg(&folder).arg(&zip);
+            assert!(ditto.status().unwrap().success());
+            release = std::fs::read(zip).unwrap();
+        }
+        let sum: String = Sha256::digest(&release)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let at = |name: &str| format!("/releases/download/{latest}/{name}");
+        let sums = at("SHA2-256SUMS");
+        let list = format!("{sum}  {asset}\n").into_bytes();
+        for (path, page) in [
+            (
+                "/releases/latest/download/SHA2-256SUMS".into(),
+                Page::Moved(sums.clone()),
+            ),
+            (sums, Page::Is("text/plain", list)),
+            (at(asset), Page::Is("application/octet-stream", release)),
+        ] {
+            self.pages.lock().unwrap().insert(path, page);
+        }
+        true
+    }
+
+    /// `pawket ingest` as someone runs it who has the programs on PATH.
+    pub fn run_finding_programs(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pawket"));
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.dir.path().display()),
+            )
+            .env("PAWKET_BENCH_FIXTURE_ORIGIN", &self.origin)
+            .args(["--yt-dlp-releases", &self.link("/releases/")])
+            .arg("--yt-dlp-dir")
+            .arg(self.dir.path().join("tools"))
+            .args(["ingest", "-o"])
+            .arg(&self.out)
+            .args(args);
+        command.output().unwrap()
     }
 
     /// Pawket with only the programs a test gives it, and FFmpeg.
@@ -239,6 +330,13 @@ impl Setup {
         mcp.notify("notifications/initialized", json!({}));
         mcp
     }
+}
+
+fn ytdlp_script(here: &str, version: &str, broken: &str) -> String {
+    YTDLP
+        .replace("HERE", here)
+        .replace("VERSION", version)
+        .replace("BROKEN", broken)
 }
 
 pub fn read_json(done: &Output) -> Value {
@@ -336,15 +434,11 @@ pub fn is_running(pid: &str) -> bool {
     found.status.success()
 }
 
-fn serve(pages: &[(&str, Page)]) -> (String, Arc<Mutex<Vec<String>>>) {
+fn serve(pages: Pages) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let pages: HashMap<String, Page> = pages
-        .iter()
-        .map(|(path, page)| ((*path).to_string(), page.clone()))
-        .collect();
-    let (pages, log) = (Arc::new(pages), asked.clone());
+    let log = asked.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (pages, log) = (pages.clone(), log.clone());
@@ -357,7 +451,7 @@ fn serve(pages: &[(&str, Page)]) -> (String, Arc<Mutex<Vec<String>>>) {
 /// One request, one answer, one connection.
 fn answer(
     mut stream: TcpStream,
-    pages: &HashMap<String, Page>,
+    pages: &Mutex<HashMap<String, Page>>,
     log: &Mutex<Vec<String>>,
 ) -> Option<()> {
     let mut lines = BufReader::new(stream.try_clone().ok()?).lines();
@@ -379,7 +473,8 @@ fn answer(
              {more}connection: close\r\n\r\n"
         )
     };
-    match pages.get(path) {
+    let page = pages.lock().unwrap().get(path).cloned();
+    match page {
         None => stream
             .write_all(head("404 Not Found", "text/plain", 0, "").as_bytes())
             .ok(),
@@ -400,10 +495,16 @@ fn answer(
             let whole = head("200 OK", "video/mp4", bytes * 2, "");
             stream.write_all(whole.as_bytes()).ok()?;
             let mut body = b"\0\0\0\x20ftypisom".to_vec();
-            body.resize(*bytes, 0);
+            body.resize(bytes, 0);
             stream.write_all(&body).ok()?;
             // Until the other side has gone.
             stream.read(&mut [0]).ok().map(|_| ())
+        }
+        Some(Page::Silent) => stream.read(&mut [0]).ok().map(|_| ()),
+        Some(Page::Moved(to)) => {
+            let to = format!("location: {to}\r\n");
+            let head = head("302 Found", "text/plain", 0, &to);
+            stream.write_all(head.as_bytes()).ok()
         }
     }
 }

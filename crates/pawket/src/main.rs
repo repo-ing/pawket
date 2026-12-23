@@ -283,12 +283,10 @@ async fn run(
             if url.is_some() {
                 tokio::fs::create_dir_all(&output).await?;
             }
-            let agent = acquire::Agent {
-                engine,
-                output: tokio::fs::canonicalize(&output).await?,
-                policy: policy::Policy::default().with_max_speech_minutes(max_speech_minutes),
-                budget: policy::Budget::default(),
-            };
+            let output = tokio::fs::canonicalize(&output).await?;
+            let policy = policy::Policy::default().with_max_speech_minutes(max_speech_minutes);
+            let agent =
+                acquire::Agent::new(engine, output, policy).with_updater(updater.map(Arc::new));
             let request = ingest::IngestRequest {
                 url,
                 manifest,
@@ -329,8 +327,9 @@ async fn run(
             max_batch,
             max_speech_minutes,
         } => {
-            if let Some(updater) = updater {
-                ytdlp_update::spawn(engine.clone(), Arc::new(updater));
+            let updater = updater.map(Arc::new);
+            if let Some(updater) = &updater {
+                ytdlp_update::spawn(engine.clone(), updater.clone());
             }
             let policy = policy::Policy::new(
                 &allow_sites,
@@ -341,7 +340,7 @@ async fn run(
             )
             .map_err(anyhow::Error::msg)?
             .with_max_speech_minutes(max_speech_minutes);
-            mcp::run(engine, output, policy).await?
+            mcp::run(engine, output, policy, updater).await?
         }
         Command::Capabilities => println!(
             "{}",

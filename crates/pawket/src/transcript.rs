@@ -123,16 +123,11 @@ fn no_captions(info: &MediaInfo, lang: Option<&str>) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Budget;
     use pawket_core::Engine;
 
     fn agent_in(directory: &std::path::Path, policy: Policy) -> Agent {
-        Agent {
-            engine: Engine::new().unwrap(),
-            output: directory.canonicalize().unwrap(),
-            policy,
-            budget: Budget::default(),
-        }
+        let output = directory.canonicalize().unwrap();
+        Agent::new(Engine::new().unwrap(), output, policy)
     }
 
     fn with_tracks(langs: &[&str]) -> MediaInfo {

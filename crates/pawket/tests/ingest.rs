@@ -304,6 +304,16 @@ fn a_photo_comes_back_as_media() {
     assert_eq!(site.saved().len(), 2);
 }
 
+/// What yt-dlp says about a video of two minutes, at three heights.
+fn a_video(site: &Setup) -> String {
+    let track = |height: u32| {
+        json!({"format_id": height.to_string(), "ext": "mp4", "height": height,
+               "vcodec": "avc1", "acodec": "mp4a", "url": site.link("/v"), "protocol": "https"})
+    };
+    let formats: Vec<_> = [360, 720, 1080].map(track).into();
+    json!({"title": "Part 1", "duration": 120, "formats": formats}).to_string()
+}
+
 #[test]
 fn a_playlist_gives_its_first_video_at_720p_or_less() {
     let site = Setup::new(&[
@@ -318,15 +328,7 @@ fn a_playlist_gives_its_first_video_at_720p_or_less() {
         &json!({"_type": "playlist", "title": "All parts", "entries": [entry(1), entry(2)]})
             .to_string(),
     );
-    let track = |height: u32| {
-        json!({"format_id": height.to_string(), "ext": "mp4", "height": height,
-               "vcodec": "avc1", "acodec": "mp4a", "url": site.link("/v"), "protocol": "https"})
-    };
-    let formats: Vec<_> = [360, 720, 1080].map(track).into();
-    site.write(
-        "video.json",
-        &json!({"title": "Part 1", "duration": 120, "formats": formats}).to_string(),
-    );
+    site.write("video.json", &a_video(&site));
     let mut args = vec![site.link("/list"), "--max-frames".into(), "3".into()];
     args.extend(site.ytdlp());
     let result = site.ingest(&args);
@@ -544,6 +546,145 @@ fn a_cancelled_download_still_costs_its_bytes() {
     assert!(used["bytes"].as_u64().unwrap() > 100_000, "{used}");
 }
 
+/// Cancel a call once the site was asked for this.
+fn cancel_after_asking(site: &Setup, mcp: &mut setup::Mcp, tool: &str, input: Value, path: &str) {
+    let id = mcp.start(tool, input);
+    until(&format!("{tool} asks for {path}"), || {
+        site.asked().contains(&path.to_string())
+    });
+    // Time for what the site sends to arrive.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    mcp.notify("notifications/cancelled", json!({"requestId": id}));
+}
+
+#[test]
+fn a_cancelled_download_stops_and_is_charged_what_it_fetched() {
+    let half = Page::Stalls(600_000);
+    let pages = [("/a.mp4", half.clone()), ("/b.mp4", half), ("/c", page(""))];
+    let site = Setup::new(&pages);
+    let mut mcp = site.mcp(&["--max-saves", "2"]);
+    let (a, b) = (site.link("/a.mp4"), site.link("/b.mp4"));
+    let mut spent = 0;
+    for (tool, input, path, files) in [
+        ("pawket_download", json!({"url": a}), "/a.mp4", 1),
+        (
+            "pawket_download_batch",
+            json!({"items": [{"url": a}, {"url": b}]}),
+            "/b.mp4",
+            2,
+        ),
+    ] {
+        cancel_after_asking(&site, &mut mcp, tool, input, path);
+        until("the saves are given back", || mcp.used()["saves"] == 0);
+        let used = mcp.used()["bytes"].as_u64().unwrap();
+        let fetched = used - spent;
+        assert!(
+            (files * 100_000..=files * 600_000).contains(&fetched),
+            "{tool}: {fetched}"
+        );
+        spent = used;
+    }
+    // Only what a later save carries on from is left, and it is hidden.
+    assert!(site.saved().iter().all(|name| name.starts_with('.')));
+}
+
+#[test]
+fn a_cancelled_call_of_any_tool_makes_room_for_the_next() {
+    let site = Setup::new(&[("/quiet", Page::Silent), ("/talk", page(CAPTIONED))]);
+    let mut mcp = site.mcp(&[]);
+    let link = site.link("/quiet");
+    let began = std::time::Instant::now();
+    // More tools than there are places for calls.
+    for (tool, input) in [
+        ("pawket_inspect", json!({"url": link})),
+        ("pawket_thumbnail", json!({"url": link})),
+        ("pawket_transcript", json!({"url": link})),
+        ("pawket_download", json!({"url": link})),
+        ("pawket_ingest", json!({"url": link})),
+    ] {
+        cancel_after_asking(&site, &mut mcp, tool, input, "/quiet");
+    }
+    let next = mcp.call("pawket_inspect", json!({"url": site.link("/talk")}));
+    assert_eq!(next.unwrap()["title"], "My talk");
+    // Long before the site's silence would have ended the calls.
+    assert!(began.elapsed() < std::time::Duration::from_secs(12));
+    assert_eq!(mcp.used()["saves"], 0);
+}
+
+#[test]
+fn a_cancelled_clip_or_picture_stops_ffmpeg_and_leaves_nothing() {
+    let site = talk();
+    std::fs::create_dir_all(&site.out).unwrap();
+    std::fs::write(site.out.join("talk.mp4"), b"\0\0\0\x20ftypisom video").unwrap();
+    // The next picture is the third, which never comes.
+    site.write("stuck", "");
+    site.write("pictures", ".\n.\n");
+    let mut mcp = site.mcp(&["--max-saves", "1"]);
+    for (tool, input) in [
+        (
+            "pawket_clip",
+            json!({"file": "talk.mp4", "start_ms": 0, "end_ms": 1000}),
+        ),
+        ("pawket_frame", json!({"file": "talk.mp4", "at_ms": 0})),
+    ] {
+        site.write("ffmpeg.pid", "");
+        let id = mcp.start(tool, input);
+        until("FFmpeg starts", || !site.read("ffmpeg.pid").is_empty());
+        let ffmpeg = site.read("ffmpeg.pid").trim().to_string();
+        assert!(is_running(&ffmpeg));
+        mcp.notify("notifications/cancelled", json!({"requestId": id}));
+        until("FFmpeg stops", || !is_running(&ffmpeg));
+        until("its file goes", || site.saved() == ["talk.mp4"]);
+        assert_eq!(mcp.used(), json!({"saves": 0, "bytes": 0}), "{tool}");
+    }
+}
+
+/// Sites change, and an old yt-dlp stops working. Whichever step it fails at,
+/// the newest release gets a try before the ingest gives up.
+#[test]
+fn an_outdated_ytdlp_is_replaced_and_the_step_done_again() {
+    for broken in ["-J", "-P"] {
+        let site = Setup::new(&[("/watch", page(""))]);
+        site.write("video.json", &a_video(&site));
+        if !site.outdate_ytdlp(broken, setup::YTDLP_VERSION) {
+            return;
+        }
+        let link = site.link("/watch");
+        let args = [link.as_str(), "--max-frames", "3"];
+        // The copy someone names is the one that is used.
+        let old = site.dir.path().join("yt-dlp").display().to_string();
+        let named = [&args[..], &["--yt-dlp", &old]].concat();
+        let refused = site.run_finding_programs(&named);
+        assert!(!refused.status.success(), "{broken}");
+        assert!(!site.asked().iter().any(|path| path.contains("releases")));
+
+        let done = site.run_finding_programs(&args);
+        let result = read_json(&done);
+        assert_eq!(times(&result).len(), 3, "{broken}");
+        assert_eq!(codes(&result), ["speech_unavailable"]);
+        let said = String::from_utf8(done.stderr).unwrap();
+        assert!(said.contains(setup::YTDLP_VERSION), "{said}");
+        let still = std::fs::read_to_string(&old).unwrap();
+        assert!(still.contains("2026.01.01"), "the found copy was changed");
+    }
+}
+
+#[test]
+fn a_ytdlp_that_is_already_the_newest_fails_only_once() {
+    let site = Setup::new(&[("/watch", page(""))]);
+    site.write("video.json", &a_video(&site));
+    if !site.outdate_ytdlp("-P", "2026.01.01") {
+        return;
+    }
+    let link = site.link("/watch");
+    let done = site.run_finding_programs(&[&link, "--max-frames", "3"]);
+    let said = String::from_utf8(done.stderr).unwrap();
+    assert!(!done.status.success() && said.contains("No pictures"));
+    let log = site.read("ytdlp.log");
+    let downloads = log.lines().filter(|line| line.contains(" -P ")).count();
+    assert_eq!(downloads, 1, "{log}");
+}
+
 /// Whisper is in a process group of its own, so nothing else would end it.
 #[test]
 fn whisper_ends_with_the_server_and_with_the_command() {
@@ -570,6 +711,7 @@ fn whisper_ends_with_the_server_and_with_the_command() {
         }
         until("Whisper starts", || !site.read("whisper.pid").is_empty());
         let whisper = site.read("whisper.pid").trim().to_string();
+        let ended = std::time::Instant::now();
         match (&mut mcp, &mut command) {
             (Some(mcp), _) if how == "closed" => mcp.close(),
             (Some(mcp), _) => stop(mcp.child.id()),
@@ -577,6 +719,9 @@ fn whisper_ends_with_the_server_and_with_the_command() {
             _ => unreachable!(),
         }
         until("Whisper stops", || !is_running(&whisper));
+        // The SDK alone would give the call five seconds after the client
+        // has closed its side.
+        assert!(ended.elapsed() < std::time::Duration::from_secs(4), "{how}");
         let child = mcp
             .as_mut()
             .map(|mcp| &mut mcp.child)

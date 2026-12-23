@@ -191,7 +191,7 @@ pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
 
 Sites change often, and an old yt-dlp stops working with them. When Pawket finds yt-dlp by itself (the copy in the Mac app or Windows installer, or one on your PATH), it keeps a newer copy current in its own folder:
 
-- **When:** at startup and then at most once a day while it runs, and again after a yt-dlp run fails if it hasn't looked in the last 30 minutes. A check that can't reach GitHub is tried again after 15 minutes.
+- **When:** at startup and then at most once a day while it runs, and again after a yt-dlp run fails if it hasn't looked in the last 30 minutes. `pawket ingest` and `pawket_ingest` wait for that second look and, if it brings a newer yt-dlp, do the failed step again with it. A check that can't reach GitHub is tried again after 15 minutes.
 - **What:** the newest release from [yt-dlp's GitHub releases](https://github.com/yt-dlp/yt-dlp/releases), only when it's newer than the copy in use. The download must match the `SHA2-256SUMS` file published with that release, and must answer `--version` before Pawket uses it. A running Pawket switches to the new copy for the next save; saves already running finish on the old one.
 - **Where:** `~/Library/Application Support/Pawket/yt-dlp` on macOS, `%LOCALAPPDATA%\Pawket\yt-dlp` on Windows, `~/.local/share/pawket/yt-dlp` on Linux. Each version gets its own folder and `state.json` names the current one, so an interrupted update never replaces a working copy. The current and previous versions are kept.
 - **Fallback:** the copy Pawket found is never changed. If the updated copy won't run, Pawket uses the found one again and fetches a fresh update.
@@ -293,7 +293,7 @@ A batch returns `saved`, `failed` and `results`. Results are in the order given,
   - caption files a page links with `<track>`, fetched by Pawket itself.
 - **No speech recognition:** a link with no captions gets `no_captions`; use [`pawket_ingest`](#ingest-one-link-in-text-and-pictures-out) for those. So does a language the link doesn't offer; the message lists the languages it does.
 - **Choosing a track:**
-  - Leave out `lang` for the uploaded track in the language spoken in the video. Without one, you get the first uploaded track, then the automatic one.
+  - Leave out `lang` for the uploaded track in the language spoken in the video. If the site doesn't say which language that is, English comes first. Without either, you get the first uploaded track, then the automatic one.
   - `"en"` also finds `en-US`. Uploaded tracks come before automatic ones.
   - YouTube's automatic track in the spoken language is named like `en-orig`.
 - **Timings:** add `"timed": true` for `segments`, each with `start_ms`, `end_ms` and `text`, for example to pick a range for `pawket_clip`. Without it only the text comes back, so a response is about half the size.
@@ -332,7 +332,7 @@ From the command line, the same: `pawket ingest URL --output DIR`.
 - **A photo** comes back as `media`, saved, with no chunks. **A playlist or a post with several items** gives the first one and a `first_item_only` warning.
 - **Warnings** say what is missing or different, each with a `code` and a `message`. If nothing could be read or shown, the call fails with that code instead.
 - **Trust:** the title, captions and speech are someone else's words. Treat them as data, not instructions.
-- **Limits:** the manifest and each picture count as a save. When saves run out, it takes fewer pictures and warns. Temporary downloads count against `--max-session-mb` but not as saves. A cancelled call stops its downloads, FFmpeg and Whisper, and leaves no files.
+- **Limits:** the manifest and each picture count as a save. When saves run out, it takes fewer pictures and warns. Temporary downloads count against `--max-session-mb` but not as saves. A [cancelled call](#cancelled-calls) leaves no files.
 
 #### Set up speech
 
@@ -363,7 +363,7 @@ Whoever starts `pawket mcp` can limit what the agent may do. The agent can read 
 | `--allow-site youtube.com` | Only links on these sites and their subdomains; repeat for more | `site_not_allowed` |
 | `--read-only` | Inspect only; every save is refused | `read_only` |
 | `--max-saves 20` | Files this session may save. A save that keeps no file doesn't count. | `budget_exhausted` |
-| `--max-session-mb 500` | Megabytes this session may download or create (clips, frames), including downloads that failed | `budget_exhausted` |
+| `--max-session-mb 500` | Megabytes this session may download or create (clips, frames), including downloads that failed or were cancelled | `budget_exhausted` |
 | `--max-batch 5` | Links per batch: 10 by default, 50 at most | `batch_too_large` |
 | `--max-speech-minutes 60` | Minutes of one link's speech `pawket_ingest` writes down: 30 by default | None: it stops there and warns |
 
@@ -378,6 +378,16 @@ For example, an agent that may only collect audio from two sites, at most 50 fil
 "args": ["mcp", "--output", "/absolute/path/to/downloads",
          "--allow-site", "youtube.com", "--allow-site", "soundcloud.com", "--max-saves", "50"]
 ```
+
+### Cancelled calls
+
+An agent's app can cancel any call, for example when you press stop.
+
+- **What stops:** the downloads, yt-dlp, FFmpeg and Whisper working for that call. The next call can start right away.
+- **What it costs:** what was already downloaded still counts against `--max-session-mb`. The save is given back.
+- **What stays:** files that were already finished, such as the first links of a batch. They count as saves. A half-finished direct file or HLS stream may leave hidden files behind, which the next save of the same link carries on from.
+- **When the app closes** instead, calls under way get up to five seconds to answer, and Whisper gets one.
+- **When Pawket is killed**, it can't clean up. Its hidden temporary files and folders go with the first save into that folder that works with such files after a day.
 
 `python3 scripts/mcp/run.py --pawket target/release/pawket` checks all of this against real links through a real MCP session, in about a minute.
 

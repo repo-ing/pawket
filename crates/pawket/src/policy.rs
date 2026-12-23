@@ -3,6 +3,7 @@
 //! The agent can read the limits through `pawket_capabilities` but can't
 //! change them: they come from the command line, never from a tool call.
 
+use pawket_core::Progress;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use url::{Host, Url};
@@ -176,13 +177,15 @@ impl Counts {
     }
 }
 
-/// A save allowed to start. Dropped without `finish`, it gives back its
-/// place and its claimed bytes; that is only for saves that never downloaded.
+/// A save allowed to start. Dropped without `finish`, because it failed or
+/// its call was cancelled, it gives back its place and its claimed bytes, and
+/// charges what the download it watches had fetched.
 pub struct Reservation {
     budget: Budget,
     /// Places held among the saves: one, or none for a temporary file.
     places: u32,
     claimed: u64,
+    download: Option<Arc<Progress>>,
     finished: bool,
 }
 
@@ -235,6 +238,7 @@ impl Budget {
             budget: self.clone(),
             places,
             claimed: 0,
+            download: None,
             finished: false,
         }
     }
@@ -285,7 +289,13 @@ impl Reservation {
         Ok(())
     }
 
-    /// The download ended: charge the bytes received, and keep the save's
+    /// The progress to report this save's download in. However the download
+    /// ends, what it fetched is charged.
+    pub fn watch(&mut self) -> Arc<Progress> {
+        self.download.get_or_insert_default().clone()
+    }
+
+    /// The save ended: charge the bytes received, and keep the save's
     /// place only if a file was kept.
     pub fn finish(mut self, kept_file: bool, received: u64) {
         let mut counts = self.budget.counts();
@@ -304,6 +314,8 @@ impl Drop for Reservation {
         counts.pending -= self.claimed;
         if !self.finished {
             counts.saves -= self.places;
+            let fetched = self.download.as_ref().map_or(0, |it| it.written());
+            counts.bytes = counts.bytes.saturating_add(fetched);
         }
     }
 }

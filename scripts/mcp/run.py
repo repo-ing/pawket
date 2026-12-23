@@ -11,6 +11,7 @@ Starts `pawket mcp` over stdio, as an agent client does, and checks:
   - pawket_ingest: a captioned link as text alone, then read again from its
     manifest; pictures of a link without captions; and, with --whisper and
     --whisper-model, speech written down on this computer;
+  - a cancelled download: it stops, its save is given back and its bytes count;
   - limits set on the command line: allowed sites, read-only, saves per
     session and links per batch.
 
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +46,8 @@ TOOLS = ["pawket_capabilities", "pawket_clip", "pawket_download", "pawket_downlo
 CAPTIONED = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 # 11 seconds of a 1961 speech, without captions.
 SPEECH = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav"
+# A 1951 film of 256 MB, far from saved when the check cancels it.
+LARGE = "https://archive.org/download/DuckandC1951/DuckandC1951.mpeg"
 CALL_TIMEOUT = 180.0
 
 
@@ -87,6 +91,16 @@ class McpSession:
         """Call a tool; returns (is_error, structured content)."""
         result = self.request("tools/call", {"name": tool, "arguments": arguments})
         return bool(result.get("isError")), result.get("structuredContent") or {}
+
+    def start(self, tool: str, arguments: dict[str, Any]) -> int:
+        """Call a tool without waiting for its answer."""
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}})
+        return self.next_id
+
+    def cancel(self, call: int) -> None:
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
 
     def stderr(self) -> str:
         if self.process.poll() is None:
@@ -189,6 +203,12 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
         limited_checks(checks, limited)
     finally:
         limited.close()
+    cancelling = McpSession([*base, "mcp", "--output", str(output / "cancelled")])
+    try:
+        checks.check("A cancelled download stops, gives back its save and counts its bytes",
+                     lambda: cancelled_download(cancelling, output / "cancelled"))
+    finally:
+        cancelling.close()
     checks.check("A site setting that isn't a site name stops startup", lambda: bad_site_stops(base, output))
     read_only = McpSession([*base, "mcp", "--output", str(output / "read-only"), "--read-only"])
     try:
@@ -204,6 +224,30 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     finally:
         read_only.close()
     return checks
+
+
+def cancelled_download(session: McpSession, output: Path) -> list[str]:
+    def used() -> dict[str, int]:
+        return session.call("pawket_capabilities", {})[1]["limits"]["used"]
+
+    def on_disk() -> int:
+        return sum(path.stat().st_blocks * 512 for path in output.iterdir())
+
+    call = session.start("pawket_download", {"url": LARGE})
+    deadline = time.monotonic() + 30
+    while on_disk() < 1_000_000:
+        if time.monotonic() > deadline:
+            return ["nothing was downloaded in 30 seconds"]
+        time.sleep(0.05)
+    session.cancel(call)
+    time.sleep(1)
+    counted, size = used(), on_disk()
+    time.sleep(1)
+    problems = [] if on_disk() == size else ["it went on downloading"]
+    if counted["saves"] != 0 or counted["bytes"] < 500_000:
+        problems.append(f"counted {counted} with {size} bytes on disk")
+    shown = [path.name for path in output.iterdir() if not path.name.startswith(".")]
+    return problems + ([f"left {shown}"] if shown else [])
 
 
 def bad_site_stops(base: list[str], output: Path) -> list[str]:
@@ -296,6 +340,9 @@ def transcript_checks(checks: Checks, session: McpSession) -> None:
         if "elephants" in content.get("text", ""):
             problems.append("text from before 7000 ms came back")
         plain, _ = session.call("pawket_transcript", {"url": CAPTIONED})[1], None
+        # YouTube doesn't say which language is spoken in this one.
+        if plain.get("lang") != "en":
+            problems.append(f"the default captions are {plain.get('lang')}, not English")
         if "segments" in plain:
             problems.append("segments came back without timed")
         return problems

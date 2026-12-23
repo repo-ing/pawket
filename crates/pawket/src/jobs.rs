@@ -6,7 +6,7 @@
 mod selection;
 pub use selection::Selection;
 
-use pawket_core::Progress;
+use pawket_core::{Locked, Progress};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -181,7 +181,7 @@ pub struct JobStore {
     state: Mutex<State>,
     path: Option<PathBuf>,
     // An OS lock is released even after a crash. Never remove its inode.
-    _lock: Option<File>,
+    _lock: Option<Locked>,
 }
 
 impl JobStore {
@@ -192,10 +192,8 @@ impl JobStore {
             .create(true)
             .truncate(false)
             .open(directory.join("jobs.lock"))?;
-        lock.try_lock().map_err(|error| {
-            io::Error::other(format!(
-                "Another Pawket engine is using this download state: {error}"
-            ))
+        let lock = Locked::new(lock).ok_or_else(|| {
+            io::Error::other("Another Pawket engine is using this download state.")
         })?;
         let path = directory.join("jobs.json");
         let mut records = match std::fs::metadata(&path) {
@@ -1014,6 +1012,18 @@ mod tests {
         assert_eq!(job.status, JobStatus::Interrupted);
         assert_eq!(job.error.as_ref().unwrap().code, "cleanup_failed");
         assert!(job.retryable);
+    }
+
+    /// A program started while the store is open holds a copy of its lock
+    /// file for an instant, as this test does for longer.
+    #[test]
+    fn a_closed_store_can_be_opened_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path()).unwrap();
+        assert!(JobStore::load(dir.path()).is_err());
+        let _copy = store._lock.as_ref().unwrap().try_clone().unwrap();
+        drop(store);
+        assert!(JobStore::load(dir.path()).is_ok());
     }
 
     #[test]

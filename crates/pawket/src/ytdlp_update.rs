@@ -183,6 +183,8 @@ pub(crate) struct Updater {
     releases: Url,
     /// One check at a time per process.
     gate: tokio::sync::Mutex<()>,
+    /// Held from before a check until the engine runs what it installed.
+    switching: tokio::sync::Mutex<()>,
 }
 
 impl Updater {
@@ -192,6 +194,7 @@ impl Updater {
             asset,
             releases: Url::parse(RELEASES).expect("valid releases URL"),
             gate: Default::default(),
+            switching: Default::default(),
         }
     }
 
@@ -473,8 +476,21 @@ pub(crate) fn spawn(engine: Engine, updater: Arc<Updater>) {
     });
 }
 
+/// A run of the `used` yt-dlp failed: look for a newer copy, unless that was
+/// done a moment ago. True when the engine runs another one now, so the run
+/// is worth repeating.
+pub(crate) async fn replaced(engine: &Engine, updater: &Arc<Updater>, used: Option<&str>) -> bool {
+    let (theirs, updater) = (engine.clone(), updater.clone());
+    // A task of its own: a call cancelled between installing a copy and
+    // switching to it would leave this process on the old one.
+    let update = tokio::spawn(async move { refresh(&theirs, &updater, AFTER_FAILURE).await });
+    let _ = update.await;
+    engine.ytdlp_version().as_deref() != used
+}
+
 /// One check; switches the engine over when a newer copy was installed.
 pub(crate) async fn refresh(engine: &Engine, updater: &Updater, gap: Duration) -> Option<String> {
+    let _until_switched = updater.switching.lock().await;
     let in_use = engine.ytdlp_version();
     match updater.check(in_use.as_deref(), gap).await {
         Ok(Outcome::Installed { path, version }) => match engine.replace_ytdlp(path).await {

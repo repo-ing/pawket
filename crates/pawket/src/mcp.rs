@@ -3,12 +3,20 @@
 //! The output directory belongs to server configuration, never tool arguments.
 //! Stdout is reserved for MCP; any diagnostics must go to stderr.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use crate::acquire::{Agent, SaveRequest, ToolError};
 use crate::ingest::IngestRequest;
-use crate::policy::{Budget, Policy};
+use crate::policy::Policy;
 use crate::transcript::TranscriptRequest;
+use crate::ytdlp_update::Updater;
 use pawket_core::Engine;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -17,6 +25,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -87,16 +96,28 @@ struct PawketMcp {
 }
 
 impl PawketMcp {
-    fn new(engine: Engine, output: PathBuf, policy: Policy) -> Self {
+    fn new(agent: Agent) -> Self {
         Self {
-            agent: Agent {
-                engine,
-                output,
-                policy,
-                budget: Budget::default(),
-            },
+            agent,
             slots: Arc::new(Semaphore::new(SLOTS)),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Do a call's work, unless too much is under way, until the agent
+    /// cancels the call. The SDK only signals that; dropping the work is what
+    /// stops its downloads and programs and removes its temporary files.
+    async fn call<T: Serialize>(
+        &self,
+        cancelled: CancellationToken,
+        work: impl Future<Output = Result<T, ToolError>>,
+    ) -> CallToolResult {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return busy();
+        };
+        tokio::select! {
+            done = work => result(done),
+            () = cancelled.cancelled() => result::<()>(Err(ToolError::cancelled())),
         }
     }
 }
@@ -114,11 +135,12 @@ impl PawketMcp {
             open_world_hint = true
         )
     )]
-    async fn pawket_inspect(&self, Parameters(input): Parameters<InspectInput>) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(self.agent.inspect(&input.url).await)
+    async fn pawket_inspect(
+        &self,
+        Parameters(input): Parameters<InspectInput>,
+        cancelled: CancellationToken,
+    ) -> CallToolResult {
+        self.call(cancelled, self.agent.inspect(&input.url)).await
     }
 
     #[tool(
@@ -132,11 +154,12 @@ impl PawketMcp {
             open_world_hint = true
         )
     )]
-    async fn pawket_download(&self, Parameters(input): Parameters<SaveRequest>) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(self.agent.save(&input).await)
+    async fn pawket_download(
+        &self,
+        Parameters(input): Parameters<SaveRequest>,
+        cancelled: CancellationToken,
+    ) -> CallToolResult {
+        self.call(cancelled, self.agent.save(&input)).await
     }
 
     #[tool(
@@ -153,11 +176,10 @@ impl PawketMcp {
     async fn pawket_download_batch(
         &self,
         Parameters(input): Parameters<BatchInput>,
+        cancelled: CancellationToken,
     ) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(self.agent.save_batch(&input.items).await)
+        self.call(cancelled, self.agent.save_batch(&input.items))
+            .await
     }
 
     #[tool(
@@ -174,11 +196,9 @@ impl PawketMcp {
     async fn pawket_thumbnail(
         &self,
         Parameters(input): Parameters<ThumbnailInput>,
+        cancelled: CancellationToken,
     ) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(self.agent.thumbnail(&input.url).await)
+        self.call(cancelled, self.agent.thumbnail(&input.url)).await
     }
 
     #[tool(
@@ -192,15 +212,13 @@ impl PawketMcp {
             open_world_hint = false
         )
     )]
-    async fn pawket_clip(&self, Parameters(input): Parameters<ClipInput>) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(
-            self.agent
-                .clip(&input.file, input.start_ms, input.end_ms)
-                .await,
-        )
+    async fn pawket_clip(
+        &self,
+        Parameters(input): Parameters<ClipInput>,
+        cancelled: CancellationToken,
+    ) -> CallToolResult {
+        let clip = self.agent.clip(&input.file, input.start_ms, input.end_ms);
+        self.call(cancelled, clip).await
     }
 
     #[tool(
@@ -214,11 +232,13 @@ impl PawketMcp {
             open_world_hint = false
         )
     )]
-    async fn pawket_frame(&self, Parameters(input): Parameters<FrameInput>) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        result(self.agent.frame(&input.file, input.at_ms).await)
+    async fn pawket_frame(
+        &self,
+        Parameters(input): Parameters<FrameInput>,
+        cancelled: CancellationToken,
+    ) -> CallToolResult {
+        self.call(cancelled, self.agent.frame(&input.file, input.at_ms))
+            .await
     }
 
     #[tool(
@@ -235,16 +255,15 @@ impl PawketMcp {
     async fn pawket_transcript(
         &self,
         Parameters(input): Parameters<TranscriptInput>,
+        cancelled: CancellationToken,
     ) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
         let request = TranscriptRequest {
             lang: input.lang,
             from_ms: input.from_ms.unwrap_or(0),
             timed: input.timed.unwrap_or(false),
         };
-        result(self.agent.transcript(&input.url, &request).await)
+        self.call(cancelled, self.agent.transcript(&input.url, &request))
+            .await
     }
 
     #[tool(
@@ -263,17 +282,7 @@ impl PawketMcp {
         Parameters(input): Parameters<IngestRequest>,
         cancelled: CancellationToken,
     ) -> CallToolResult {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return busy();
-        };
-        // The SDK only signals a cancelled call. Dropping the work is what
-        // stops Whisper, FFmpeg and any download.
-        tokio::select! {
-            done = self.agent.ingest(&input) => result(done),
-            () = cancelled.cancelled() => {
-                result::<()>(Err(ToolError::new("cancelled", "The call was cancelled.")))
-            }
-        }
+        self.call(cancelled, self.agent.ingest(&input)).await
     }
 
     #[tool(
@@ -349,12 +358,49 @@ fn busy() -> CallToolResult {
     }))
 }
 
-pub async fn run(engine: Engine, output: PathBuf, policy: Policy) -> anyhow::Result<()> {
+/// What the client sends, noting when it closes its side.
+struct Input<R> {
+    from: R,
+    client_left: CancellationToken,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Input<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let (before, room) = (buffer.filled().len(), buffer.remaining());
+        let read = Pin::new(&mut self.from).poll_read(context, buffer);
+        let ended = match &read {
+            Poll::Ready(Ok(())) => room > 0 && buffer.filled().len() == before,
+            Poll::Ready(Err(_)) => true,
+            Poll::Pending => false,
+        };
+        if ended {
+            self.client_left.cancel();
+        }
+        read
+    }
+}
+
+pub async fn run(
+    engine: Engine,
+    output: PathBuf,
+    policy: Policy,
+    updater: Option<Arc<Updater>>,
+) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&output).await?;
     let output = tokio::fs::canonicalize(output).await?;
-    let server = PawketMcp::new(engine, output, policy);
+    let agent = Agent::new(engine, output, policy).with_updater(updater);
+    let (stdin, stdout) = rmcp::transport::stdio();
+    let input = Input {
+        from: stdin,
+        client_left: agent.client_left.clone(),
+    };
+    let server = PawketMcp::new(agent);
     let slots = server.slots.clone();
-    let service = server.serve(rmcp::transport::stdio()).await?;
+    let service = server.serve((input, stdout)).await?;
     tokio::select! {
         ended = service.waiting() => {
             ended?;
@@ -376,15 +422,12 @@ mod tests {
     use super::*;
 
     fn server() -> PawketMcp {
-        PawketMcp::new(
-            Engine::new().unwrap(),
-            PathBuf::from("downloads"),
-            Policy::default(),
-        )
+        limited(Policy::default())
     }
 
     fn limited(policy: Policy) -> PawketMcp {
-        PawketMcp::new(Engine::new().unwrap(), PathBuf::from("downloads"), policy)
+        let output = PathBuf::from("downloads");
+        PawketMcp::new(Agent::new(Engine::new().unwrap(), output, policy))
     }
 
     fn error_code(result: &CallToolResult) -> String {
@@ -461,9 +504,12 @@ mod tests {
     #[tokio::test]
     async fn rejected_source_is_a_structured_tool_error() {
         let result = server()
-            .pawket_inspect(Parameters(InspectInput {
-                url: "file:///etc/passwd".into(),
-            }))
+            .pawket_inspect(
+                Parameters(InspectInput {
+                    url: "file:///etc/passwd".into(),
+                }),
+                CancellationToken::new(),
+            )
             .await;
         assert_eq!(error_code(&result), "invalid_url");
         let payload = result.structured_content.unwrap();
@@ -478,9 +524,12 @@ mod tests {
     async fn limits_are_enforced_before_any_network_request() {
         let sites = limited(Policy::new(&["example.com".into()], false, None, None, None).unwrap());
         let outside = sites
-            .pawket_inspect(Parameters(InspectInput {
-                url: "https://youtube.com/watch?v=a".into(),
-            }))
+            .pawket_inspect(
+                Parameters(InspectInput {
+                    url: "https://youtube.com/watch?v=a".into(),
+                }),
+                CancellationToken::new(),
+            )
             .await;
         assert_eq!(error_code(&outside), "site_not_allowed");
         let save = |url: &str| SaveRequest {
@@ -489,7 +538,10 @@ mod tests {
             want: None,
         };
         let outside = sites
-            .pawket_download(Parameters(save("https://vimeo.com/1")))
+            .pawket_download(
+                Parameters(save("https://vimeo.com/1")),
+                CancellationToken::new(),
+            )
             .await;
         assert_eq!(error_code(&outside), "site_not_allowed");
 
@@ -498,12 +550,20 @@ mod tests {
             items: vec![save("https://a.example/1.mp4"); 3],
         };
         assert_eq!(
-            error_code(&batch.pawket_download_batch(Parameters(three)).await),
+            error_code(
+                &batch
+                    .pawket_download_batch(Parameters(three), CancellationToken::new())
+                    .await
+            ),
             "batch_too_large"
         );
         let none = BatchInput { items: Vec::new() };
         assert_eq!(
-            error_code(&batch.pawket_download_batch(Parameters(none)).await),
+            error_code(
+                &batch
+                    .pawket_download_batch(Parameters(none), CancellationToken::new())
+                    .await
+            ),
             "invalid_request"
         );
         let both = SaveRequest {
@@ -512,7 +572,11 @@ mod tests {
             ..save("https://a.example/1.mp4")
         };
         assert_eq!(
-            error_code(&batch.pawket_download(Parameters(both)).await),
+            error_code(
+                &batch
+                    .pawket_download(Parameters(both), CancellationToken::new())
+                    .await
+            ),
             "invalid_request"
         );
     }
@@ -529,7 +593,7 @@ mod tests {
             })
             .collect();
         let result = sites
-            .pawket_download_batch(Parameters(BatchInput { items }))
+            .pawket_download_batch(Parameters(BatchInput { items }), CancellationToken::new())
             .await;
         assert_eq!(result.is_error, Some(false));
         let payload = result.structured_content.unwrap();
@@ -557,5 +621,22 @@ mod tests {
         );
         assert_eq!(limits["used"], json!({"saves": 0, "bytes": 0}));
         assert!(limits.get("max_session_mb").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_client_closing_its_side_is_noticed_at_the_end_of_its_input() {
+        use tokio::io::AsyncReadExt;
+        let client_left = CancellationToken::new();
+        let mut input = Input {
+            from: &b"hello"[..],
+            client_left: client_left.clone(),
+        };
+        let mut read = [0; 5];
+        // Room for nothing is not the end.
+        assert_eq!(input.read(&mut []).await.unwrap(), 0);
+        assert_eq!(input.read(&mut read).await.unwrap(), 5);
+        assert!(!client_left.is_cancelled());
+        assert_eq!(input.read(&mut read).await.unwrap(), 0);
+        assert!(client_left.is_cancelled());
     }
 }

@@ -16,11 +16,12 @@ use crate::transcript::{TranscriptSource, MAX_ECHO_CHARS};
 use chunks::Chunk;
 use pawket_core::{
     choose_caption, CaptionTrack, Conversion, MediaFormat, MediaInfo, MediaKind, PawketError,
-    Progress, Segment, Speech, MAX_TRANSCRIPT_BYTES,
+    Segment, Speech, MAX_TRANSCRIPT_BYTES,
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Key pictures when the agent doesn't say how many.
 const DEFAULT_MAX_FRAMES: u32 = 12;
@@ -34,7 +35,9 @@ const MAX_NESTING: usize = 3;
 const MAX_TITLE_CHARS: usize = 80;
 /// A manifest holds text for one link; hours of it stay far below this.
 const MAX_MANIFEST_BYTES: u64 = 64 * BYTES_PER_MB;
-const WORK_FOLDER: &str = ".pawket-part-";
+/// How long speech goes on after the agent's app closed its side, so that a
+/// short one asked for in a script still gets its answer.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 /// Providers known to have no captions, so yt-dlp isn't asked for any.
 const WITHOUT_CAPTIONS: [&str; 2] = ["direct_https", "soundcloud"];
 /// Warnings that mean something is missing from the result, worst first.
@@ -189,19 +192,22 @@ impl Agent {
             }
         }
 
-        let work = tempfile::Builder::new()
-            .prefix(WORK_FOLDER)
-            .tempdir_in(&self.output)
-            .map_err(PawketError::from)?;
+        let work = pawket_core::temporary_folder(&self.output)?;
         let media = self
             .fetch(&info, listen, places > 0, work.path(), &mut warnings)
             .await?;
         // Whisper and the look for scene changes both read files that are
         // already here, so they can work at the same time.
-        let (heard, seen) = tokio::join!(
-            self.hear(&media, lang, work.path()),
-            self.look(media.picture.as_ref())
-        );
+        let hear_and_look = async {
+            tokio::join!(
+                self.hear(&media, lang, work.path()),
+                self.look(media.picture.as_ref())
+            )
+        };
+        let (heard, seen) = tokio::select! {
+            done = hear_and_look => done,
+            () = self.nobody_waits(), if listen => return Err(ToolError::cancelled()),
+        };
         if listen && heard.is_none() {
             warnings.add(
                 "speech_failed",
@@ -253,11 +259,18 @@ impl Agent {
         Ok(whole)
     }
 
+    /// Returns a moment after the agent's app has closed its side. Speech
+    /// takes a whole processor for minutes, and nobody would read it.
+    async fn nobody_waits(&self) {
+        self.client_left.cancelled().await;
+        tokio::time::sleep(LAST_WORDS).await;
+    }
+
     /// The media to ingest: the first item of a post or playlist. A
     /// playlist's entry is looked up by its own link, which says what
     /// qualities and captions it has.
     async fn first_item(&self, url: &str, warnings: &mut Warnings) -> Result<MediaInfo, ToolError> {
-        let mut info = self.inspect(url).await?;
+        let mut info = self.with_working_ytdlp(|| self.inspect(url)).await?;
         let mut others = false;
         for _ in 0..MAX_NESTING {
             let Some(first) = info.formats.first() else {
@@ -269,7 +282,7 @@ impl Agent {
             if item.is_none() || info.provider != "ytdlp" || link == info.source_url {
                 break;
             }
-            info = self.inspect(&link).await?;
+            info = self.with_working_ytdlp(|| self.inspect(&link)).await?;
         }
         if others {
             warnings.add(
@@ -351,12 +364,16 @@ impl Agent {
             }
             return Ok(None);
         };
-        let (segments, bytes) = match self.engine.caption_segments(&info, track).await {
+        let read = || async { Ok(self.engine.caption_segments(&info, track).await?) };
+        let (segments, bytes) = match self.with_working_ytdlp(read).await {
             Ok(read) => read,
             Err(error) => {
                 warnings.add(
                     "captions_unavailable",
-                    format!("Couldn't read the {} captions: {error}", track.lang),
+                    format!(
+                        "Couldn't read the {} captions: {}",
+                        track.lang, error.message
+                    ),
                 );
                 return Ok(None);
             }
@@ -432,7 +449,8 @@ impl Agent {
         let mut picture = None;
         if let Some(format) = looked_at {
             let other_sound = sound_to_hear(info).is_some_and(|sound| sound.id != format.id);
-            match self.fetch_file(info, format, work).await {
+            let fetch = || self.fetch_file(info, format, work);
+            match self.with_working_ytdlp(fetch).await {
                 Ok(file) => picture = Some(file),
                 Err(error) if listen && !other_sound => return Err(error),
                 Err(error) => {
@@ -449,7 +467,8 @@ impl Agent {
         let sound = match sound_to_hear(info).filter(|_| listen) {
             // A separate sound file, unless the video is all there is.
             Some(format) if !sounds && looked_at.is_none_or(|video| video.id != format.id) => {
-                Some(self.fetch_file(info, format, work).await?)
+                let fetch = || self.fetch_file(info, format, work);
+                Some(self.with_working_ytdlp(fetch).await?)
             }
             _ => picture.clone().filter(|_| listen),
         };
@@ -466,16 +485,12 @@ impl Agent {
     ) -> Result<MediaFile, ToolError> {
         let mut reservation = self.budget.reserve_temporary(&self.policy)?;
         reservation.claim(&self.policy, format.size_bytes)?;
-        let mut spending = Spending {
-            reservation: Some(reservation),
-            progress: Progress::default(),
-            saved: 0,
-        };
+        let progress = reservation.watch();
         let saved = self
             .engine
-            .download_format_tracked(info, format, work, &spending.progress)
+            .download_format_tracked(info, format, work, &progress)
             .await?;
-        spending.saved = saved.bytes;
+        reservation.finish(false, progress.written().max(saved.bytes));
         let path = PathBuf::from(saved.path);
         let facts = self.engine.measure_file(&path).await;
         Ok(MediaFile {
@@ -721,22 +736,6 @@ impl Media {
             .into_iter()
             .flatten()
             .find_map(|file| file.duration_ms)
-    }
-}
-
-/// Counts what a temporary download took from the megabytes, however it ends.
-struct Spending {
-    reservation: Option<Reservation>,
-    progress: Progress,
-    /// The finished file's size, for sources that report no progress.
-    saved: u64,
-}
-
-impl Drop for Spending {
-    fn drop(&mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            reservation.finish(false, self.progress.written().max(self.saved));
-        }
     }
 }
 
