@@ -3,7 +3,22 @@ use scraper::{Html, Selector};
 use std::collections::HashSet;
 use url::Url;
 
+/// The last part of a link's path without its media extension: a saved file
+/// gets the extension of its own format, so `clip.mp4` stays `clip.mp4`.
 pub fn title_from_url(url: &Url) -> String {
+    let name = name_from_url(url);
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty() && mime_by_extension(&extension.to_ascii_lowercase()).is_some() =>
+        {
+            stem.to_owned()
+        }
+        _ => name,
+    }
+}
+
+/// The last part of a link's path, as it is.
+pub fn name_from_url(url: &Url) -> String {
     url.path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
         .unwrap_or("media")
@@ -312,6 +327,21 @@ fn public_link(base: &Url, raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_links_title_leaves_out_its_media_extension() {
+        let title = |path: &str| {
+            title_from_url(&Url::parse(&format!("https://example.com/{path}")).unwrap())
+        };
+        assert_eq!(title("media/trailer-480p.mp4"), "trailer-480p");
+        assert_eq!(title("CLIP.MP3?download=1"), "CLIP");
+        assert_eq!(title("a.b.webm"), "a.b");
+        // Not a media extension, so part of the name.
+        assert_eq!(title("episode-1.5"), "episode-1.5");
+        assert_eq!(title("post.html"), "post.html");
+        assert_eq!(title(".mp4"), ".mp4");
+        assert_eq!(title(""), "media");
+    }
 
     #[test]
     fn parses_explicit_media_and_deduplicates() {

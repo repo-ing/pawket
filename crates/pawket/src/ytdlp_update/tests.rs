@@ -197,7 +197,7 @@ mod releases {
 mod end_to_end {
     use super::releases::{script, start, ASSET};
     use super::*;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn updater(dir: &Path, url: Url) -> Updater {
         Updater::new(dir.to_path_buf(), ASSET).with_releases(url)
@@ -288,9 +288,130 @@ mod end_to_end {
         // A failed check is retried after a short wait, not a whole day.
         assert!(!updater.due(DAILY));
         let mut state = updater.load();
-        state.attempted_at -= RETRY.as_secs();
+        state.failed_at -= RETRY.as_secs();
         updater.save(&state).unwrap();
         assert!(updater.due(DAILY));
+    }
+
+    /// Pawket closed, or a command ended, part-way through a check.
+    #[tokio::test]
+    async fn an_interrupted_check_doesnt_hold_up_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // Accepts connections and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/releases/")).unwrap();
+        let stopped = updater(dir.path(), url);
+        let check = stopped.check(Some("2026.11.23"), DAILY);
+        assert!(tokio::time::timeout(Duration::from_millis(200), check)
+            .await
+            .is_err());
+
+        let (server, url) = start().await;
+        server.publish("2026.12.12", script("2026.12.12"));
+        let next = updater(dir.path(), url);
+        assert!(next.due(DAILY));
+        let outcome = next.check(Some("2026.11.23"), DAILY).await.unwrap();
+        assert!(matches!(outcome, Outcome::Installed { .. }), "{outcome:?}");
+    }
+
+    /// Pawket 0.4.0 and older noted only when a check started, so one that
+    /// was cut off looks like this.
+    #[tokio::test]
+    async fn a_check_an_older_pawket_didnt_finish_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = format!(
+            r#"{{"checked_at":0,"attempted_at":{},"current":null}}"#,
+            now()
+        );
+        std::fs::write(dir.path().join("state.json"), state).unwrap();
+        let (_server, url) = start().await;
+        assert!(updater(dir.path(), url).due(DAILY));
+    }
+
+    #[tokio::test]
+    async fn one_pawket_checks_at_a_time() {
+        let (server, url) = start().await;
+        server.publish("2026.12.12", script("2026.12.12"));
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (updater(dir.path(), url.clone()), updater(dir.path(), url));
+        let checking = first.claim().unwrap();
+        assert!(checking.is_some());
+        let outcome = second.check(Some("2026.11.23"), DAILY).await.unwrap();
+        assert_eq!(outcome, Outcome::NotDue);
+        assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
+        drop(checking);
+        let outcome = second.check(Some("2026.11.23"), DAILY).await.unwrap();
+        assert!(matches!(outcome, Outcome::Installed { .. }), "{outcome:?}");
+    }
+
+    /// An engine on an old yt-dlp, and the updater beside it.
+    async fn on_an_old_copy(dir: &Path, url: Url) -> (Engine, Updater) {
+        let bundled = dir.join("bundled-yt-dlp");
+        std::fs::write(&bundled, script("2026.11.23")).unwrap();
+        make_executable(&bundled).unwrap();
+        let engine = Engine::new().unwrap().with_ytdlp(bundled).await.unwrap();
+        (engine, updater(&dir.join("tools"), url))
+    }
+
+    /// Fails the way an outdated yt-dlp does until `works` is in use, and
+    /// counts how often it ran.
+    async fn save(engine: &Engine, works: &str, runs: &AtomicUsize) -> pawket_core::Result<String> {
+        runs.fetch_add(1, Ordering::SeqCst);
+        let version = engine.ytdlp_version().unwrap();
+        if version == works {
+            return Ok(version);
+        }
+        engine.ytdlp_failures().notify_one();
+        Err(pawket_core::PawketError::Unsupported)
+    }
+
+    #[tokio::test]
+    async fn a_command_yt_dlp_fails_runs_again_on_a_newer_copy() {
+        let (server, url) = start().await;
+        server.publish("2026.12.12", script("2026.12.12"));
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, updater) = on_an_old_copy(dir.path(), url).await;
+        let runs = AtomicUsize::new(0);
+        let saved = with_newer_if_needed(&engine, Some(&updater), || {
+            save(&engine, "2026.12.12", &runs)
+        })
+        .await;
+        assert_eq!(saved.unwrap(), "2026.12.12");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_command_isnt_run_again_without_a_newer_copy() {
+        let (server, url) = start().await;
+        server.publish("2026.11.23", script("2026.11.23"));
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, updater) = on_an_old_copy(dir.path(), url).await;
+        let runs = AtomicUsize::new(0);
+        let never = || save(&engine, "none", &runs);
+        assert!(with_newer_if_needed(&engine, Some(&updater), never)
+            .await
+            .is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Updates turned off.
+        assert!(with_newer_if_needed(&engine, None, never).await.is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_isnt_yt_dlps_doesnt_look_for_a_newer_one() {
+        let (server, url) = start().await;
+        server.publish("2026.12.12", script("2026.12.12"));
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, updater) = on_an_old_copy(dir.path(), url).await;
+        let failed: pawket_core::Result<()> =
+            with_newer_if_needed(&engine, Some(&updater), || async {
+                Err(pawket_core::PawketError::Unsupported)
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -419,7 +540,6 @@ mod end_to_end {
         assert!(!updater.due(DAILY));
         let mut state = updater.load();
         state.checked_at -= AFTER_FAILURE.as_secs();
-        state.attempted_at -= AFTER_FAILURE.as_secs();
         updater.save(&state).unwrap();
 
         spawn(engine.clone(), updater.clone());
