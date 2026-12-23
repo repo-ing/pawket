@@ -38,32 +38,28 @@
             <svg class="link-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2"/></svg>
             <input id="url-input" type="url" placeholder="Paste a link" autocomplete="off" spellcheck="false" required aria-describedby="supported-note">
             <button id="paste-button" type="button" class="ghost-button" title="Paste link from clipboard">Paste</button>
-            <button id="inspect-button" class="primary-button" type="submit"><span data-button-label>Find media</span></button>
+            <button id="quick-mp3" type="button" class="ghost-button" title="Save the sound straight away, at 128 kbps">Save MP3</button>
+            <button id="inspect-button" class="primary-button" type="submit"><span data-button-label>Find</span></button>
           </div>
         </form>
-        <div class="audio-shortcuts">
-            <button id="quick-mp3" class="ghost-button" type="button" title="Quick save at 128 kbps. Use Find media for more quality options.">Save MP3</button>
-            <button type="button" id="quick-original" class="ghost-button" title="Save the original audio track without converting it">Save original audio</button>
-        </div>
-        <div class="save-folder">
-          <span>Save to <strong id="folder-name">Pawket</strong></span>
-          <button class="ghost-button" type="button" id="choose-folder">Choose folder…</button>
-          <button class="ghost-button" type="button" id="open-folder">Open folder</button>
-          <span id="folder-status" role="status"></span>
-        </div>
         <div id="status" class="status-message" role="status" aria-live="polite"></div>
         <section id="jobs" class="jobs" hidden aria-labelledby="jobs-title">
-          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><div class="jobs-actions"><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" hidden>Notify me when saves finish</button><button id="clear-jobs" type="button" class="ghost-button">Clear finished</button></div></div>
+          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><div class="jobs-actions"><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button" title="Clear finished downloads">Clear</button></div></div>
           <ul id="jobs-list" class="jobs-list" aria-live="polite"></ul>
         </section>
         <div id="results" class="results" hidden>
           <h2 id="media-title"></h2>
           <div id="formats" class="formats" role="radiogroup" aria-label="Available files"></div>
-          <div class="result-actions">
-            <p id="save-summary" class="save-summary" aria-live="polite" hidden></p>
-            <button id="save-all-button" class="secondary-button" type="button" hidden><span data-button-label>Save all files</span></button>
-            <button id="save-button" class="primary-button" type="button" hidden><span data-button-label>Save file</span></button>
+        </div>
+        <div class="console-foot">
+          <div class="save-folder">
+            <button class="ghost-button" type="button" id="choose-folder" title="Change folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="visually-hidden">Change folder: </span><span id="folder-name">Pawket</span></button>
+            <button class="ghost-button" type="button" id="open-folder" aria-label="Open folder">Open</button>
+            <span id="folder-status" role="status"></span>
           </div>
+          <p id="save-summary" class="save-summary" aria-live="polite" hidden></p>
+          <button id="save-all-button" class="secondary-button" type="button" hidden><span data-button-label>Save all</span></button>
+          <button id="save-button" class="primary-button" type="button" hidden><span data-button-label>Save</span></button>
         </div>
       </div>
       <p id="supported-note" class="supported-note">Works with YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages. <a href="#support">See what works</a></p>

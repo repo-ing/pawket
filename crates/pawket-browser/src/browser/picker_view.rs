@@ -1,15 +1,15 @@
-//! Draws the format picker: Video / Audio / Photo, quality chips, Sound and
-//! "Plays everywhere" switches, audio format and bitrate chips, playlist
-//! items, and a one-line summary of what Save will produce.
+//! Draws the format picker: Video / Audio / Photo, a quality dropdown, Sound
+//! and "Plays everywhere" switches, audio format and bitrate dropdowns,
+//! playlist items, and the size of what Save will produce.
 //!
-//! Every control is a native radio or checkbox input, so keyboard and
+//! Every control is a native radio, checkbox or select, so keyboard and
 //! screen-reader behaviour come from the browser. Changes reach the page
 //! through one delegated `change` listener on the container.
 
 use super::{document, human_bytes, MediaFormat, MediaInfo};
-use crate::picker::{self, AudioKind, Entry, Mode, Selection};
+use crate::picker::{self, AudioKind, Change, Entry, Mode, Selection};
 use wasm_bindgen::{prelude::*, JsCast};
-use web_sys::{Document, Element, HtmlInputElement};
+use web_sys::{Document, Element, EventTarget, HtmlElement, HtmlInputElement, HtmlSelectElement};
 
 /// Attribute that keeps an input disabled even when the page stops being
 /// busy, for switches with no alternative.
@@ -56,7 +56,8 @@ pub(super) fn chosen_ids(media: &MediaInfo, selection: &Selection, checked: &[u3
 pub(super) struct SaveButton {
     pub(super) label: String,
     pub(super) enabled: bool,
-    /// One line describing what Save will produce.
+    /// The size when it is known, or the whole description of a file that
+    /// came with nothing to choose. May be empty.
     pub(super) summary: String,
 }
 
@@ -87,7 +88,7 @@ pub(super) fn render(
     }
     let items = picker::items(&entries);
     let single = picker::pick(&selection, &entries, None).map(|i| &media.formats[i]);
-    if let Some(text) = hint(&selection, &entries, single) {
+    if let Some(text) = hint(&selection, single) {
         let hint = document.create_element("p")?;
         hint.set_class_name("pk-hint");
         hint.set_text_content(Some(&text));
@@ -108,14 +109,20 @@ pub(super) fn render(
                 n => format!("Save {n} files"),
             },
             enabled: count > 0,
-            summary: format!("{count} of {} · {}", items.len(), describe(&selection)),
+            summary: String::new(),
         }
     } else {
         let format = single.or_else(|| media.formats.first());
         SaveButton {
             label: "Save".into(),
             enabled: format.is_some(),
-            summary: format.map(format_summary).unwrap_or_default(),
+            summary: match format {
+                Some(format) if container.child_element_count() > 0 => {
+                    format.size_bytes.map(human_bytes).unwrap_or_default()
+                }
+                Some(format) => format_summary(format),
+                None => String::new(),
+            },
         }
     };
     restore_focus(container, focused);
@@ -174,28 +181,39 @@ fn mode_tabs(document: &Document, modes: &[Mode], current: Mode) -> Result<Eleme
     Ok(group)
 }
 
-/// A labelled row of chips (radio buttons) for one setting.
-fn chip_row(
+/// A dropdown for one setting. The title is for screen readers: "4K" and
+/// "320 kbps" already say what they are.
+fn dropdown(
     document: &Document,
     title: &str,
     name: &str,
-    chips: &[(String, String, bool)],
+    options: &[(String, String, bool)],
 ) -> Result<Element, JsValue> {
-    let row = div(document, "pk-row")?;
-    let id = format!("{name}-label");
-    let heading = text(document, "pk-label", title)?;
-    heading.set_id(&id);
-    row.append_child(&heading)?;
-    let group = div(document, "pk-chips")?;
-    group.set_attribute("role", "radiogroup")?;
-    group.set_attribute("aria-labelledby", &id)?;
-    for (value, caption, checked) in chips {
-        let (label, _) = control(document, "pk-chip", "radio", name, value, *checked)?;
-        label.append_child(&*text(document, "pk-chip-text", caption)?)?;
-        group.append_child(&label)?;
+    let field: HtmlSelectElement = document.create_element("select")?.dyn_into()?;
+    field.set_class_name("pk-select");
+    field.set_name(name);
+    field.set_attribute("aria-label", title)?;
+    for (value, caption, selected) in options {
+        let option = document.create_element("option")?;
+        option.set_attribute("value", value)?;
+        option.set_text_content(Some(caption));
+        if *selected {
+            option.set_attribute("selected", "")?;
+        }
+        field.append_child(&option)?;
     }
-    row.append_child(&group)?;
-    Ok(row)
+    Ok(field.into())
+}
+
+/// Read what the person changed from the control that fired the event.
+pub(super) fn read_change(target: EventTarget) -> Option<Change> {
+    match target.dyn_into::<HtmlSelectElement>() {
+        Ok(field) => picker::parse_change(&field.name(), &field.value(), true),
+        Err(target) => {
+            let input: HtmlInputElement = target.dyn_into().ok()?;
+            picker::parse_change(&input.name(), &input.value(), input.checked())
+        }
+    }
 }
 
 fn switch(
@@ -207,6 +225,9 @@ fn switch(
 ) -> Result<Element, JsValue> {
     let (label, input) = control(document, "pk-switch", "checkbox", name, "on", on)?;
     input.set_attribute("role", "switch")?;
+    if name == picker::COMPATIBLE && !on {
+        label.set_attribute("title", "Some players can’t open this version.")?;
+    }
     if !can_change {
         input.set_disabled(true);
         input.set_attribute(LOCKED, "")?;
@@ -230,7 +251,7 @@ fn video_controls(
 ) -> Result<(), JsValue> {
     let heights = picker::heights(entries);
     if heights.len() > 1 || heights.first().is_some_and(Option::is_some) {
-        let chips: Vec<(String, String, bool)> = heights
+        let options: Vec<(String, String, bool)> = heights
             .iter()
             .map(|h| {
                 (
@@ -240,7 +261,7 @@ fn video_controls(
                 )
             })
             .collect();
-        body.append_child(&*chip_row(document, "Quality", picker::HEIGHT, &chips)?)?;
+        body.append_child(&*dropdown(document, "Quality", picker::HEIGHT, &options)?)?;
     }
     let can_sound = picker::can_change_sound(selection, entries);
     let can_compatible = picker::can_change_compatible(selection, entries);
@@ -276,7 +297,7 @@ fn audio_controls(
 ) -> Result<(), JsValue> {
     let kinds = picker::audio_kinds(entries);
     if kinds.len() > 1 {
-        let chips: Vec<(String, String, bool)> = kinds
+        let options: Vec<(String, String, bool)> = kinds
             .iter()
             .map(|kind| {
                 (
@@ -286,11 +307,11 @@ fn audio_controls(
                 )
             })
             .collect();
-        body.append_child(&*chip_row(document, "Format", picker::AUDIO, &chips)?)?;
+        body.append_child(&*dropdown(document, "Format", picker::AUDIO, &options)?)?;
     }
     let rates = picker::bitrates(entries);
     if selection.audio == AudioKind::Mp3 && rates.len() > 1 {
-        let chips: Vec<(String, String, bool)> = rates
+        let options: Vec<(String, String, bool)> = rates
             .iter()
             .map(|kbps| {
                 (
@@ -300,52 +321,21 @@ fn audio_controls(
                 )
             })
             .collect();
-        body.append_child(&*chip_row(document, "Quality", picker::KBPS, &chips)?)?;
+        body.append_child(&*dropdown(document, "Quality", picker::KBPS, &options)?)?;
     }
     Ok(())
 }
 
 /// A short note on what the current choice means, when it helps.
-fn hint(selection: &Selection, entries: &[Entry], picked: Option<&MediaFormat>) -> Option<String> {
+fn hint(selection: &Selection, picked: Option<&MediaFormat>) -> Option<String> {
     let re_encodes = picked.is_some_and(|f| f.conversion.as_deref() == Some("mp4"));
     match selection.mode {
-        Mode::Video if selection.compatible && re_encodes => {
-            Some("Converted to H.264 so it opens anywhere. This takes a little longer.".into())
-        }
-        Mode::Video
-            if !selection.compatible && picker::can_change_compatible(selection, entries) =>
-        {
-            Some("Best quality. Some players, like QuickTime, may not open it.".into())
-        }
+        Mode::Video if selection.compatible && re_encodes => Some("Takes a bit longer.".into()),
         Mode::Audio => match selection.audio {
-            AudioKind::Original => Some("Exactly as the site serves it. No conversion.".into()),
-            AudioKind::Wav | AudioKind::Flac => {
-                Some("Lossless: no further quality loss, but a much bigger file.".into())
-            }
-            AudioKind::Mp3 | AudioKind::Opus => None,
+            AudioKind::Wav | AudioKind::Flac => Some("Much bigger file.".into()),
+            AudioKind::Original | AudioKind::Mp3 | AudioKind::Opus => None,
         },
         _ => None,
-    }
-}
-
-/// "4K · with sound" or "MP3 · 320 kbps": the selection in a few words.
-fn describe(selection: &Selection) -> String {
-    match selection.mode {
-        Mode::Video => {
-            let quality = picker::height_label(selection.height);
-            let sound = if selection.sound {
-                "with sound"
-            } else {
-                "no sound"
-            };
-            format!("{quality} video · {sound}")
-        }
-        Mode::Audio => match (selection.audio, selection.kbps) {
-            (AudioKind::Mp3, Some(kbps)) => format!("MP3 · {kbps} kbps"),
-            (AudioKind::Original, _) => "Original audio".into(),
-            (kind, _) => kind.label().into(),
-        },
-        Mode::Image => "Photos".into(),
     }
 }
 
@@ -437,30 +427,31 @@ fn item_list(
 }
 
 /// The name and value of the focused picker control, so focus survives a
-/// re-render (arrow keys inside a chip group keep working).
-fn focused_control(document: &Document, container: &Element) -> Option<(String, String)> {
+/// re-render (arrow keys keep working). A dropdown is known by name alone,
+/// because its value is what just changed.
+fn focused_control(document: &Document, container: &Element) -> Option<(String, Option<String>)> {
     let active = document.active_element()?;
     if !container.contains(Some(&active)) {
         return None;
     }
-    let input: HtmlInputElement = active.dyn_into().ok()?;
-    Some((input.name(), input.value()))
+    match active.dyn_into::<HtmlSelectElement>() {
+        Ok(field) => Some((field.name(), None)),
+        Err(active) => {
+            let input: HtmlInputElement = active.dyn_into().ok()?;
+            Some((input.name(), Some(input.value())))
+        }
+    }
 }
 
-fn restore_focus(container: &Element, focused: Option<(String, String)>) {
+fn restore_focus(container: &Element, focused: Option<(String, Option<String>)>) {
     let Some((name, value)) = focused else { return };
-    let inputs = container.query_selector_all("input").ok();
-    let Some(inputs) = inputs else { return };
-    for index in 0..inputs.length() {
-        let Some(input) = inputs
-            .item(index)
-            .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
-        else {
-            continue;
-        };
-        if input.name() == name && input.value() == value {
-            let _ = input.focus();
-            return;
+    let selector = match value {
+        Some(value) => format!("input[name=\"{name}\"][value=\"{value}\"]"),
+        None => format!("select[name=\"{name}\"]"),
+    };
+    if let Ok(Some(control)) = container.query_selector(&selector) {
+        if let Ok(control) = control.dyn_into::<HtmlElement>() {
+            let _ = control.focus();
         }
     }
 }

@@ -247,28 +247,26 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     alerts::bind()?;
 
     if surface == Surface::Web {
-        for shortcut in ["quick-mp3", "quick-original"] {
-            bind(shortcut, "click", {
-                let state = state.clone();
-                move |_| {
-                    if state.borrow().busy {
-                        return;
-                    }
-                    let Ok(field) = input("url-input") else {
-                        return;
-                    };
-                    let source = field.value().trim().to_owned();
-                    if let Err(message) = valid_source(&source) {
-                        status(&message, "error");
-                        return;
-                    }
-                    let state = state.clone();
-                    spawn_local(
-                        async move { start_jobs(state, source, vec![shortcut.into()]).await },
-                    );
+        bind("quick-mp3", "click", {
+            let state = state.clone();
+            move |_| {
+                if state.borrow().busy {
+                    return;
                 }
-            })?;
-        }
+                let Ok(field) = input("url-input") else {
+                    return;
+                };
+                let source = field.value().trim().to_owned();
+                if let Err(message) = valid_source(&source) {
+                    status(&message, "error");
+                    return;
+                }
+                let state = state.clone();
+                spawn_local(
+                    async move { start_jobs(state, source, vec!["quick-mp3".into()]).await },
+                );
+            }
+        })?;
     }
 
     bind("inspect-form", "submit", {
@@ -299,7 +297,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                         if let Ok(field) = input("url-input") {
                             field.set_value(value.as_string().unwrap_or_default().trim());
                             clear_result(&state);
-                            status("Link pasted. Press Find media.", "idle");
+                            status("", "idle");
                             let _ = field.focus();
                         }
                     }
@@ -315,15 +313,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     bind("formats", "change", {
         let state = state.clone();
         move |event| {
-            let Some(control) = event
-                .target()
-                .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
-            else {
-                return;
-            };
-            let Some(change) =
-                picker::parse_change(&control.name(), &control.value(), control.checked())
-            else {
+            let Some(change) = event.target().and_then(picker_view::read_change) else {
                 return;
             };
             let next = {
@@ -613,12 +603,11 @@ async fn inspect(state: Shared) {
                 return;
             }
             set_badge("online", "Ready");
-            let message = match (uses_picker, formats) {
-                (true, _) => "Pick what you want, then press Save.".to_owned(),
-                (false, 1) => "Found 1 file.".to_owned(),
-                (false, n) => format!("Found {n} files. Pick one to save."),
-            };
-            status(&message, "success");
+            match (uses_picker, formats) {
+                (true, _) => status("Ready to save.", "ready"),
+                (false, 1) => status("Found 1 file.", "success"),
+                (false, n) => status(&format!("Found {n} files. Pick one to save."), "success"),
+            }
         }
         Err(error) => show_error(&state, error),
     }
@@ -693,9 +682,9 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
             ),
             "error",
         ),
-        None if started == 1 => status("Downloading. Feel free to close this window.", "success"),
+        None if started == 1 => status("Downloading. You can close this window.", "success"),
         None => status(
-            &format!("Downloading {started} files. Feel free to close this window."),
+            &format!("Downloading {started} files. You can close this window."),
             "success",
         ),
     }
@@ -728,14 +717,7 @@ fn show_media(state: &Shared) -> Result<(), JsValue> {
     hidden("results", false);
     hidden("save-button", false);
     hidden("save-all-button", true);
-    set_button_text(
-        "save-button",
-        if state.borrow().surface == Surface::Web && save.label == "Save" {
-            "Save to Pawket"
-        } else {
-            &save.label
-        },
-    );
+    set_button_text("save-button", &save.label);
     if let Ok(summary) = element("save-summary") {
         summary.set_text_content(Some(&save.summary));
     }
@@ -821,14 +803,7 @@ fn render_formats(state: &Shared, media: &MediaInfo) -> Result<(), JsValue> {
     }
     hidden("results", false);
     hidden("save-button", false);
-    set_button_text(
-        "save-button",
-        if state.borrow().surface == Surface::Web {
-            "Save to Pawket"
-        } else {
-            "Save file"
-        },
-    );
+    set_button_text("save-button", "Save");
     let items = first_format_per_item(media).len();
     if items >= MIN_ITEMS_FOR_SAVE_ALL {
         set_button_text("save-all-button", &format!("Save all {items} files"));
@@ -1543,15 +1518,8 @@ fn begin_request(state: &Shared) -> (Connection, u64) {
 fn finish_request(state: &Shared, revision: u64) -> bool {
     let mut state = state.borrow_mut();
     state.busy = false;
-    busy(false, "Find media");
-    set_button_text(
-        "save-button",
-        if state.surface == Surface::Web {
-            "Save to Pawket"
-        } else {
-            "Save file"
-        },
-    );
+    busy(false, "Find");
+    set_button_text("save-button", "Save");
     state.request_revision == revision
 }
 
@@ -1579,7 +1547,6 @@ fn busy(value: bool, inspect_label: &str) {
     }
     for id in [
         "inspect-button",
-        "quick-original",
         "quick-mp3",
         "paste-button",
         "save-button",
@@ -1593,15 +1560,19 @@ fn busy(value: bool, inspect_label: &str) {
         }
     }
     if let Ok(container) = element("formats") {
-        if let Ok(radios) = container.query_selector_all("input") {
-            for index in 0..radios.length() {
-                if let Some(node) = radios.item(index) {
-                    if let Ok(radio) = node.dyn_into::<HtmlInputElement>() {
-                        // Switches with no alternative stay disabled.
-                        if value || !radio.has_attribute(picker_view::LOCKED) {
-                            radio.set_disabled(value);
-                        }
-                    }
+        if let Ok(controls) = container.query_selector_all("input, select") {
+            for index in 0..controls.length() {
+                let Some(control) = controls
+                    .item(index)
+                    .and_then(|node| node.dyn_into::<Element>().ok())
+                else {
+                    continue;
+                };
+                if value {
+                    let _ = control.set_attribute("disabled", "");
+                } else if !control.has_attribute(picker_view::LOCKED) {
+                    // Switches with no alternative stay disabled.
+                    let _ = control.remove_attribute("disabled");
                 }
             }
         }
@@ -1634,7 +1605,8 @@ fn status(message: &str, kind: &str) {
     }
     // Repo Cat reacts to the same states: idle, busy, success, error.
     if let Ok(cat) = element("repo-cat") {
-        let _ = cat.set_attribute("data-mood", kind);
+        let mood = if kind == "ready" { "success" } else { kind };
+        let _ = cat.set_attribute("data-mood", mood);
     }
 }
 

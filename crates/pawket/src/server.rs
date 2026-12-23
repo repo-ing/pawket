@@ -690,14 +690,14 @@ async fn planned_selection(
         api_error(
             StatusCode::CONFLICT,
             "inspection_expired",
-            "That list of files is out of date. Press Find media again.",
+            "That list of files is out of date. Press Find again.",
         )
     })?;
     if input.url.trim() != plan.original_url && input.url.trim() != plan.media.source_url {
         return Err(api_error(
             StatusCode::CONFLICT,
             "inspection_mismatch",
-            "That file belongs to a different link. Press Find media again.",
+            "That file belongs to a different link. Press Find again.",
         ));
     }
     let format = plan.media.formats.get(index).cloned().ok_or_else(|| {

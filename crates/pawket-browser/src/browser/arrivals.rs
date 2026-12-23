@@ -86,7 +86,7 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// Put the link from `text` in the box and look it up, as Find media would.
+/// Put the link from `text` in the box and look it up, as Find would.
 pub(super) fn take(state: &Shared, text: &str) {
     let Some(link) = intake::link_in(text) else {
         status(
@@ -113,7 +113,7 @@ pub(super) fn take(state: &Shared, text: &str) {
         let state = state.clone();
         spawn_local(async move { inspect(state).await });
     } else {
-        status("Link added. Press Find media.", "idle");
+        status("Link added. Press Find.", "idle");
     }
 }
 
