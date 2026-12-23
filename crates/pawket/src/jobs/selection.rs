@@ -99,7 +99,7 @@ impl Selection {
     }
 
     /// Inspect the original page on each retry. A changed/ambiguous choice
-    /// requires the user to Find media and select again, never substitution.
+    /// requires the user to press Find and select again, never substitution.
     pub async fn resolve(
         &self,
         engine: &Engine,

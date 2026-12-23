@@ -90,7 +90,7 @@ fn show_permission(permission: NotificationPermission) {
     };
     let (label, pressed) = match permission {
         NotificationPermission::Granted => ("Notifications on", "true"),
-        _ => ("Notify me when saves finish", "false"),
+        _ => ("Notify me", "false"),
     };
     button.set_text_content(Some(label));
     let _ = button.set_attribute("aria-pressed", pressed);

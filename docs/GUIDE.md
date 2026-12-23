@@ -21,7 +21,7 @@ Both installers check the download against the release's `SHA256SUMS` before ins
 
 **Homebrew** (macOS and Linux) installs FFmpeg and yt-dlp with it: `brew install repo-ing/tap/pawket`. **Scoop** (Windows) does the same: `scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawket.json`.
 
-Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find media**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
+Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
 
 On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
 
@@ -75,7 +75,7 @@ Every way in ends the same way: the link lands in the box and Pawket looks it up
 - **Mac Shortcuts:** `pawket://save?url=<link>` opens Pawket with that link, so a Shortcut can hand links to it. The share menu uses the same address. Your browser asks before a web page may open a `pawket://` link, and Pawket takes at most one such link every two seconds.
 - **Share sheets on Windows, Android and ChromeOS:** in Chrome or Edge, install the Pawket page as an app (the install icon in the address bar, or the browser menu ▸ **Install Pawket**). It then appears in the system share sheet, and links shared to it are looked up straight away. The installed app is tied to the page's address, so start the engine on the default port, 3987.
 - **Extension shortcut:** **Alt+Shift+P** opens the extension with the current tab's address filled in. Change it at `chrome://extensions/shortcuts`.
-- **Notifications:** on the Pawket page, choose **Notify me when saves finish** above the download list and allow notifications. When a save finishes or fails while the page is out of sight, a system notification says so. When the page is in view, the list already shows it, so you get no notification. Notifications need the page left open in a tab or window; closing the extension window ends them. Browsers slow down or pause tabs left in the background for a long time, so a notification may come late. Android browsers don't offer the switch.
+- **Notifications:** on the Pawket page, choose **Notify me** above the download list and allow notifications. When a save finishes or fails while the page is out of sight, a system notification says so. When the page is in view, the list already shows it, so you get no notification. Notifications need the page left open in a tab or window; closing the extension window ends them. Browsers slow down or pause tabs left in the background for a long time, so a notification may come late. Android browsers don't offer the switch.
 
 The address bar, a share sheet or the Mac app can open the page with a link, and Pawket looks it up as if you had pasted it. A link from another website opens the plain page instead: the browser marks such visits, and Pawket drops the link. Every lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
 
@@ -95,7 +95,7 @@ The local API's `GET /v1/routes` shows what has been learned.
 
 ### Cancel, retry and restart
 
-Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** when another attempt is available. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find media** to choose again.
+Use **Cancel** on a queued or running download. A failed, cancelled or interrupted row offers **Retry** when another attempt is available. Retry looks up the original link again and checks the selected item and format. It starts the download from the beginning; it does not resume partial bytes. If that item or format is no longer available, use **Find** to choose again.
 
 Cancellation can take a moment while Pawket stops processing and removes partial files. If it cannot finish that cleanup, the unfinished job shows **Interrupted** with an explanation. Read the row's message rather than assuming the Cancel click completed successfully. A file already saved to your Pawket folder stays complete.
 

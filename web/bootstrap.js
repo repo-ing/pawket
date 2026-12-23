@@ -20,7 +20,7 @@ async function folderAction(action) {
     const data = await response.json();
     if (!response.ok) throw Error(data.error?.message || "Could not access the folder.");
     folderName.textContent = data.path.split(/[/\\]/).filter(Boolean).slice(-2).join("/");
-    folderName.title = data.path;
+    document.querySelector("#choose-folder").title = `Change folder (${data.path})`;
     folderStatus.textContent = "";
   } catch (error) { folderStatus.textContent = error.message; }
   finally { folderButtons.forEach(button => button.disabled = false); }
