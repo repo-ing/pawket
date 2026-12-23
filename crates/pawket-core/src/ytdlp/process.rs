@@ -145,8 +145,17 @@ impl Drop for Run {
 #[cfg(not(windows))]
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(group) = self.group.take() {
-            stop_group(group);
+        let Some(group) = self.group.take() else {
+            return;
+        };
+        stop_group(group);
+        // Wait for it to be gone, as on Windows. Left to Tokio, a process
+        // that ends just as it is dropped stays listed until another one
+        // ends. Never block a Tokio worker for long: past the deadline, Tokio
+        // takes over.
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -226,5 +235,22 @@ mod tests {
             .output()
             .unwrap();
         assert!(survivors.stdout.is_empty(), "grandchild survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_run_is_gone_at_once() {
+        for _ in 0..20 {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg("sleep 30 & wait");
+            let run = Run::spawn(command).unwrap();
+            let pid = run.child.id().unwrap().to_string();
+            drop(run);
+            let left = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            assert!(left.stdout.is_empty(), "still listed after the drop");
+        }
     }
 }

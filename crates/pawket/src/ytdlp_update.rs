@@ -3,7 +3,8 @@
 //! The installers ship a fixed yt-dlp, and sites like YouTube change often
 //! enough that an old copy stops working. Pawket looks for a newer release
 //! when it starts (at most once a day while it runs) and again soon after a
-//! yt-dlp run fails. A newer copy is downloaded from yt-dlp's GitHub
+//! yt-dlp run fails; a one-off command looks only after such a failure, then
+//! runs again on what it found. A newer copy is downloaded from yt-dlp's GitHub
 //! releases, checked against the SHA2-256SUMS file published with that
 //! release, test-run, and only then switched in. Each version lives in its
 //! own folder under the tools directory and `state.json` names the current
@@ -11,11 +12,13 @@
 //! use, and the copy that shipped with Pawket stays untouched as the
 //! fallback.
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use pawket_core::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::{File, TryLockError},
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -120,9 +123,10 @@ struct State {
     /// Unix seconds of the last check that finished.
     #[serde(default)]
     checked_at: u64,
-    /// Unix seconds of the last check that started.
+    /// Unix seconds of the last check that went wrong. One that was cut off,
+    /// because Pawket closed, isn't noted and doesn't delay the next.
     #[serde(default)]
-    attempted_at: u64,
+    failed_at: u64,
     #[serde(default)]
     current: Option<Installed>,
     #[serde(default)]
@@ -135,7 +139,8 @@ struct State {
 /// What a check did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Checked too recently; nothing was fetched.
+    /// Checked too recently, or another Pawket is checking; nothing was
+    /// fetched.
     NotDue,
     /// The newest release is no newer than the copy in use.
     UpToDate { latest: String },
@@ -176,6 +181,17 @@ impl From<reqwest::Error> for UpdateError {
 }
 
 type Result<T> = std::result::Result<T, UpdateError>;
+
+/// The lock on the tools folder. Closing the file isn't enough: a program
+/// started at that moment has a copy of it for an instant, and the lock
+/// would last as long.
+struct Claim(File);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 pub(crate) struct Updater {
     dir: PathBuf,
@@ -219,7 +235,7 @@ impl Updater {
         let since = |then: u64| Duration::from_secs(now.saturating_sub(then));
         // A clock set back makes `then` lie in the future: check anyway.
         let finished = state.checked_at > now || since(state.checked_at) >= gap;
-        let retried = state.attempted_at > now || since(state.attempted_at) >= RETRY.min(gap);
+        let retried = state.failed_at > now || since(state.failed_at) >= RETRY.min(gap);
         finished && retried
     }
 
@@ -232,11 +248,40 @@ impl Updater {
             return Ok(Outcome::NotDue);
         }
         tokio::fs::create_dir_all(&self.dir).await?;
-        let mut state = self.load();
-        state.attempted_at = now();
-        self.save(&state)?;
+        let Some(_claim) = self.claim()? else {
+            return Ok(Outcome::NotDue);
+        };
+        // Another Pawket may have finished a check just before the claim.
+        if !self.due(gap) {
+            return Ok(Outcome::NotDue);
+        }
         self.clean_staging();
+        let outcome = self.look(in_use).await;
+        if outcome.is_err() {
+            let mut state = self.load();
+            state.failed_at = now();
+            self.save(&state)?;
+        }
+        outcome
+    }
 
+    /// Hold the tools folder for one check. Nothing when another Pawket has
+    /// it. The system lets go if this one is closed part-way.
+    fn claim(&self) -> Result<Option<Claim>> {
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("check.lock"))?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => Ok(None),
+            // Some network folders can't lock: check without it.
+            Ok(()) | Err(TryLockError::Error(_)) => Ok(Some(Claim(file))),
+        }
+    }
+
+    async fn look(&self, in_use: Option<&str>) -> Result<Outcome> {
+        let mut state = self.load();
         let latest = self.latest_version().await?;
         let newest_here = [in_use, state.current.as_ref().map(|c| c.version.as_str())]
             .into_iter()
@@ -286,7 +331,7 @@ impl Updater {
             state.current = state.previous.take();
         }
         state.checked_at = 0;
-        state.attempted_at = 0;
+        state.failed_at = 0;
         self.save(&state)?;
         self.prune(&state);
         Ok(())
@@ -509,6 +554,33 @@ pub(crate) async fn refresh(engine: &Engine, updater: &Updater, gap: Duration) -
             eprintln!("Couldn't update yt-dlp: {error}");
             None
         }
+    }
+}
+
+/// Do a one-off command. If yt-dlp fails it, look for a newer yt-dlp and,
+/// when there is one, do the command once more.
+pub(crate) async fn with_newer_if_needed<T, F>(
+    engine: &Engine,
+    updater: Option<&Updater>,
+    command: impl Fn() -> F,
+) -> pawket_core::Result<T>
+where
+    F: Future<Output = pawket_core::Result<T>>,
+{
+    let failures = engine.ytdlp_failures();
+    let result = command().await;
+    let Some(updater) = updater.filter(|_| result.is_err()) else {
+        return result;
+    };
+    // Set only when a yt-dlp run was what failed.
+    let ytdlp_failed = failures.notified().now_or_never().is_some();
+    if !ytdlp_failed || !updater.due(AFTER_FAILURE) {
+        return result;
+    }
+    eprintln!("yt-dlp couldn't do that. Looking for a newer yt-dlp...");
+    match refresh(engine, updater, AFTER_FAILURE).await {
+        Some(_) => command().await,
+        None => result,
     }
 }
 
