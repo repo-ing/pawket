@@ -2,12 +2,16 @@
 """Live check of Pawket's agent tools through a real MCP client session.
 
 Starts `pawket mcp` over stdio, as an agent client does, and checks:
-  - the four tools and the limits pawket_capabilities reports;
+  - the nine tools and the limits pawket_capabilities reports;
   - pawket_download with want=video|audio|image on real public links, and
     that each returned artifact matches the saved file (size, SHA-256, and
     length, picture and sound measured independently with ffprobe);
   - pawket_download_batch: results in order, one bad link not stopping the
     others;
+  - pawket_ingest: a captioned link as text alone, then read again from its
+    manifest; pictures of a link without captions; and, with --whisper and
+    --whisper-model, speech written down on this computer;
+  - a cancelled download: it stops, its save is given back and its bytes count;
   - limits set on the command line: allowed sites, read-only, saves per
     session and links per batch.
 
@@ -24,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -36,9 +41,15 @@ NO_MEDIA = "https://www.iana.org/help/example-domains"
 # Redirects to upload.wikimedia.org, which isn't commons.wikimedia.org.
 REDIRECT = "https://commons.wikimedia.org/wiki/Special:FilePath/Example.ogg"
 TOOLS = ["pawket_capabilities", "pawket_clip", "pawket_download", "pawket_download_batch",
-         "pawket_frame", "pawket_inspect", "pawket_thumbnail", "pawket_transcript"]
+         "pawket_frame", "pawket_ingest", "pawket_inspect", "pawket_thumbnail", "pawket_transcript"]
 # "Me at the zoo": uploaded English and German captions.
 CAPTIONED = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+# 11 seconds of a 1961 speech, without captions.
+SPEECH = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav"
+# Films of 372 and 256 MB, far from saved when the check cancels them. Pawket
+# downloads the first itself and leaves the second to yt-dlp.
+LARGE = "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov"
+LARGE_YTDLP = "https://archive.org/download/DuckandC1951/DuckandC1951.mpeg"
 CALL_TIMEOUT = 180.0
 
 
@@ -82,6 +93,16 @@ class McpSession:
         """Call a tool; returns (is_error, structured content)."""
         result = self.request("tools/call", {"name": tool, "arguments": arguments})
         return bool(result.get("isError")), result.get("structuredContent") or {}
+
+    def start(self, tool: str, arguments: dict[str, Any]) -> int:
+        """Call a tool without waiting for its answer."""
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}})
+        return self.next_id
+
+    def cancel(self, call: int) -> None:
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
 
     def stderr(self) -> str:
         if self.process.poll() is None:
@@ -168,10 +189,13 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     base = [args.pawket, "--no-detect", "--ffmpeg", args.ffmpeg]
     if args.yt_dlp:
         base += ["--yt-dlp", args.yt_dlp]
+    if args.whisper:
+        base += ["--whisper", args.whisper, "--whisper-model", args.whisper_model]
     checks = Checks()
     session = McpSession([*base, "mcp", "--output", str(output / "open")])
     try:
         open_checks(checks, session, args.ffprobe, bool(args.yt_dlp))
+        ingest_checks(checks, session, output / "open", bool(args.yt_dlp), bool(args.whisper))
     finally:
         session.close()
     limits = ["--allow-site", "x.com", "--allow-site", "w3schools.com", "--allow-site", "commons.wikimedia.org",
@@ -181,11 +205,22 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
         limited_checks(checks, limited)
     finally:
         limited.close()
+    cancelling = McpSession([*base, "mcp", "--output", str(output / "cancelled")])
+    try:
+        checks.check("A cancelled download stops, gives back its save and counts its bytes",
+                     lambda: cancelled_download(cancelling, output / "cancelled", LARGE))
+        if args.yt_dlp:
+            checks.check("So does one that yt-dlp works on",
+                         lambda: cancelled_download(cancelling, output / "cancelled", LARGE_YTDLP))
+    finally:
+        cancelling.close()
     checks.check("A site setting that isn't a site name stops startup", lambda: bad_site_stops(base, output))
     read_only = McpSession([*base, "mcp", "--output", str(output / "read-only"), "--read-only"])
     try:
         checks.check("Read-only server refuses saves", lambda: expect_error(
             read_only, "pawket_download", {"url": DIRECT_AUDIO}, "read_only"))
+        checks.check("Read-only server refuses to ingest a link", lambda: expect_error(
+            read_only, "pawket_ingest", {"url": DIRECT_VIDEO}, "read_only"))
         checks.check("Read-only server still inspects", lambda: [] if not read_only.call(
             "pawket_inspect", {"url": DIRECT_AUDIO})[0] else ["inspect failed"])
         if args.yt_dlp:
@@ -194,6 +229,38 @@ def run_checks(args: argparse.Namespace, output: Path) -> Checks:
     finally:
         read_only.close()
     return checks
+
+
+def cancelled_download(session: McpSession, output: Path, url: str) -> list[str]:
+    def used() -> dict[str, int]:
+        return session.call("pawket_capabilities", {})[1]["limits"]["used"]
+
+    def on_disk() -> int:
+        """Bytes in the folder and in the hidden folders yt-dlp works in."""
+        total = 0
+        for path in output.rglob("*"):
+            try:
+                total += path.stat().st_blocks * 512
+            except FileNotFoundError:
+                pass
+        return total
+
+    before, there = used(), on_disk()
+    call = session.start("pawket_download", {"url": url})
+    deadline = time.monotonic() + 30
+    while on_disk() < there + 8_000_000:
+        if time.monotonic() > deadline:
+            return ["nothing was downloaded in 30 seconds"]
+        time.sleep(0.05)
+    session.cancel(call)
+    time.sleep(1)
+    counted, size = used(), on_disk()
+    time.sleep(1)
+    problems = [] if on_disk() == size else ["it went on downloading"]
+    if counted["saves"] != 0 or counted["bytes"] < before["bytes"] + 1_000_000:
+        problems.append(f"counted {counted} after {before}, with {size} bytes on disk")
+    shown = [path.name for path in output.iterdir() if not path.name.startswith(".")]
+    return problems + ([f"left {shown}"] if shown else [])
 
 
 def bad_site_stops(base: list[str], output: Path) -> list[str]:
@@ -248,7 +315,7 @@ def open_checks(checks: Checks, session: McpSession, ffprobe: str, has_ytdlp: bo
         saves = report.get("limits", {}).get("used", {}).get("saves")
         return [] if saves == 5 else [f"used saves is {saves}, expected 5"]
 
-    checks.check("Eight tools are listed", tools)
+    checks.check("Nine tools are listed", tools)
     checks.check("Capabilities report the default limits", capabilities)
     checks.check("want=video on an X post saves a measured video with sound", lambda: want(VIDEO, "video"))
     checks.check("want=image on an X post saves the photo", lambda: want(PHOTO, "image"))
@@ -286,6 +353,9 @@ def transcript_checks(checks: Checks, session: McpSession) -> None:
         if "elephants" in content.get("text", ""):
             problems.append("text from before 7000 ms came back")
         plain, _ = session.call("pawket_transcript", {"url": CAPTIONED})[1], None
+        # YouTube doesn't say which language is spoken in this one.
+        if plain.get("lang") != "en":
+            problems.append(f"the default captions are {plain.get('lang')}, not English")
         if "segments" in plain:
             problems.append("segments came back without timed")
         return problems
@@ -302,6 +372,67 @@ def transcript_checks(checks: Checks, session: McpSession) -> None:
     checks.check("A missing language lists the available ones", missing_language)
     checks.check("A file without captions says so", lambda: expect_error(
         session, "pawket_transcript", {"url": DIRECT_AUDIO}, "no_captions"))
+
+
+def ingest_checks(checks: Checks, session: McpSession, output: Path, has_ytdlp: bool, has_whisper: bool) -> None:
+    def words(content: dict[str, Any]) -> str:
+        return " ".join(chunk["text"] for chunk in content.get("chunks", []))
+
+    def codes(content: dict[str, Any]) -> list[str]:
+        return [warning["code"] for warning in content.get("warnings", [])]
+
+    def captions() -> list[str]:
+        before = {path.name for path in output.iterdir()}
+        is_error, content = session.call("pawket_ingest", {"url": CAPTIONED, "lang": "en", "max_frames": 0})
+        if is_error:
+            return [f"ingest failed: {content}"]
+        problems = []
+        if "elephants" not in words(content) or "really long trunks" not in words(content):
+            problems.append(f"unexpected text: {words(content)[:120]!r}")
+        if content["transcript"] != {"origin": "captions", "lang": "en", "model": None}:
+            problems.append(f"transcript is {content['transcript']}")
+        new = {path.name for path in output.iterdir()} - before
+        if new != {content["manifest"]}:
+            problems.append(f"new files are {sorted(new)}")
+        is_error, again = session.call("pawket_ingest", {"manifest": content["manifest"]})
+        if is_error or again != content:
+            problems.append(f"the manifest reads as {again}")
+        return problems
+
+    def pictures() -> list[str]:
+        is_error, content = session.call("pawket_ingest", {"url": DIRECT_VIDEO, "max_frames": 4})
+        if is_error:
+            return [f"ingest failed: {content}"]
+        problems = []
+        times = [frame["at_ms"] for frame in content["frames"]]
+        if len(times) != 4 or times[0] != 0 or min(b - a for a, b in zip(times, times[1:])) < 2000:
+            problems.append(f"pictures are at {times}")
+        for frame in content["frames"]:
+            if not (output / frame["filename"]).read_bytes().startswith(b"\xff\xd8\xff"):
+                problems.append(f"{frame['filename']} is not a JPEG")
+        # The clip has birdsong and music, and nobody speaks.
+        expected = {"no_speech"} if has_whisper else {"speech_unavailable"}
+        if content["transcript"] is None and set(codes(content)) != expected:
+            problems.append(f"warnings are {codes(content)}")
+        if list(output.glob(".pawket-part-*")):
+            problems.append("temporary files were left behind")
+        return problems
+
+    def speech() -> list[str]:
+        if not has_whisper:
+            return expect_error(session, "pawket_ingest", {"url": SPEECH}, "speech_unavailable")
+        is_error, content = session.call("pawket_ingest", {"url": SPEECH})
+        if is_error:
+            return [f"ingest failed: {content}"]
+        problems = [] if "country can do for you" in words(content) else [f"unexpected text: {words(content)!r}"]
+        if (content.get("transcript") or {}).get("origin") != "speech":
+            problems.append(f"transcript is {content.get('transcript')}")
+        return problems
+
+    if has_ytdlp:
+        checks.check("Ingest gives a captioned video as text, downloads no media, and reads it again", captions)
+    checks.check("Ingest takes pictures of a video without captions", pictures)
+    checks.check("Ingest writes down speech" if has_whisper else "Ingest says what speech needs", speech)
 
 
 def edit_checks(checks: Checks, session: McpSession, ffprobe: str, saved: dict[str, dict[str, Any]]) -> None:
@@ -360,9 +491,13 @@ def main() -> int:
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--yt-dlp", default="", help="optional; the checks don't need it")
+    parser.add_argument("--whisper", default="", help="optional: whisper-cli, to check speech; needs --whisper-model")
+    parser.add_argument("--whisper-model", default="", help="a whisper.cpp model file")
     args = parser.parse_args()
+    if bool(args.whisper) != bool(args.whisper_model):
+        parser.error("--whisper and --whisper-model go together")
     # Pawket takes tool paths, not names to look up.
-    for tool in ("pawket", "ffmpeg", "ffprobe", "yt_dlp"):
+    for tool in ("pawket", "ffmpeg", "ffprobe", "yt_dlp", "whisper"):
         value = getattr(args, tool)
         if value:
             found = shutil.which(value)

@@ -55,6 +55,15 @@ pub fn transcript(track: &CaptionTrack, data: &str, from_ms: u64) -> Transcript 
     }
 }
 
+/// Every segment of a caption file, in order of time.
+pub(crate) fn every_segment(track: &CaptionTrack, data: &str) -> Vec<Segment> {
+    let data = data.replace("\r\n", "\n").replace('\r', "\n");
+    let mut found: Vec<Segment> = segments(&data, track.automatic).collect();
+    // Stable, so segments that share a start keep the file's order.
+    found.sort_by_key(|segment| segment.start_ms);
+    found
+}
+
 /// Segments in order. For automatic captions, a cue that follows straight on
 /// from the previous one drops the lines it repeats: that is how rolling
 /// captions show each line twice. Uploaded captions keep every line, so a

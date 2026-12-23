@@ -376,6 +376,31 @@ mod end_to_end {
         assert_eq!(refresh(&engine, &updater, DAILY).await, None);
     }
 
+    /// The server's own check and a failed call look at the same time. One of
+    /// them installs the copy; both must see that the engine runs it.
+    #[tokio::test]
+    async fn a_call_waits_for_a_switch_that_is_under_way() {
+        let (server, url) = start().await;
+        server.publish("2026.12.12", script("2026.12.12"));
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-yt-dlp");
+        std::fs::write(&old, script("2026.11.23")).unwrap();
+        make_executable(&old).unwrap();
+        let engine = Engine::new().unwrap().with_ytdlp(old).await.unwrap();
+        let updater = Arc::new(updater(&dir.path().join("tools"), url));
+        let used = engine.ytdlp_version();
+        let (_, first, second) = tokio::join!(
+            refresh(&engine, &updater, DAILY),
+            replaced(&engine, &updater, used.as_deref()),
+            replaced(&engine, &updater, used.as_deref()),
+        );
+        assert!(first && second);
+        assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+        // The new copy fails too, and it was looked up a moment ago.
+        let used = engine.ytdlp_version();
+        assert!(!replaced(&engine, &updater, used.as_deref()).await);
+    }
+
     #[tokio::test]
     async fn a_failed_yt_dlp_run_brings_the_check_forward() {
         let (server, url) = start().await;

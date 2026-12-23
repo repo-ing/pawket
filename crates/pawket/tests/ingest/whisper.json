@@ -1,0 +1,18 @@
+{
+	"systeminfo": "METAL = 1",
+	"model": { "type": "tiny", "multilingual": true },
+	"params": { "model": "ggml-tiny.bin", "language": "auto", "translate": false },
+	"result": { "language": "en" },
+	"transcription": [
+		{
+			"timestamps": { "from": "00:00:00,000", "to": "00:00:07,000" },
+			"offsets": { "from": 0, "to": 7000 },
+			"text": " Pawket saves media on your own computer; it never sends"
+		},
+		{
+			"timestamps": { "from": "00:00:07,000", "to": "00:00:12,000" },
+			"offsets": { "from": 7000, "to": 12000 },
+			"text": " anything to another service."
+		}
+	]
+}

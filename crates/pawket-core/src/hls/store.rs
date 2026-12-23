@@ -18,12 +18,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tempfile::TempPath;
 
-pub(super) const PREFIX: &str = ".pawket-stream-";
-/// Files untouched for this long belong to saves nobody finished.
-const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) use crate::storage::STREAM as PREFIX;
 /// How often progress is recorded, and at most what share of the time the
 /// disk may spend on it: a stopped save loses what came since.
 const CHECKPOINT: Duration = Duration::from_millis(250);
@@ -80,7 +78,7 @@ impl Store {
     /// of the same `playlist` when there is one.
     pub(super) fn open(directory: &Path, name: &str, playlist: &str, clock: Clock) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
-        clear_abandoned(directory);
+        crate::storage::clear_abandoned(directory);
         let path = directory.join(format!("{PREFIX}{name}.part"));
         let file = File::options()
             .read(true)
@@ -384,31 +382,10 @@ pub(super) fn sync(file: &File) -> std::io::Result<()> {
 
 /// Remove every resume file whose name starts with `tag` in `directory`.
 pub(super) fn discard(directory: &Path, tag: &str) {
-    each_file(directory, &format!("{PREFIX}{tag}"), |entry| {
-        let _ = std::fs::remove_file(entry.path());
-    });
-}
-
-fn clear_abandoned(directory: &Path) {
-    let clear = |entry: &std::fs::DirEntry| {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age > ABANDONED_AFTER);
-        if old {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    };
-    each_file(directory, PREFIX, clear);
-    each_file(directory, crate::storage::TEMPORARY, clear);
-}
-
-fn each_file(directory: &Path, prefix: &str, mut act: impl FnMut(&std::fs::DirEntry)) {
+    let prefix = format!("{PREFIX}{tag}");
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(prefix) {
-            act(&entry);
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }

@@ -18,7 +18,7 @@ Returns engine status and currently declared providers. This is not a live test 
 
 ## GET /v1/capabilities
 
-Returns supported inputs, interfaces, limits, and preview providers enabled for this engine. `transcoding` and `conversion_outputs` reflect the local FFmpeg configuration.
+Returns supported inputs, interfaces, limits, and preview providers enabled for this engine. `transcoding` and `conversion_outputs` reflect the local FFmpeg configuration. `speech` says whether a Whisper model is configured, for `pawket ingest` and the MCP server; the HTTP API itself doesn't transcribe.
 
 ## POST /v1/inspect
 

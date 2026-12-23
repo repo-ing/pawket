@@ -3,14 +3,18 @@
 
 use crate::artifact::{self, Artifact, Derivation};
 use crate::policy::{Budget, Policy, Refusal, Reservation};
+use crate::ytdlp_update::{self, Updater};
 use futures_util::{stream, StreamExt};
 use pawket_core::{
     is_audio_extension, ClipOutput, DownloadResult, Engine, FileFacts, MediaFormat, MediaInfo,
-    MediaKind, PawketError, Progress,
+    MediaKind, PawketError,
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Links of one batch saved at the same time.
 pub const BATCH_CONCURRENCY: usize = 3;
@@ -39,7 +43,7 @@ pub struct SaveRequest {
 }
 
 /// A failure an agent can act on: a stable code and a plain message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolError {
     pub code: String,
     pub message: String,
@@ -70,6 +74,10 @@ impl ToolError {
             message: message.into(),
         }
     }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::new("cancelled", "The call was cancelled.")
+    }
 }
 
 /// One line of a batch result, in the order the links were given.
@@ -97,9 +105,57 @@ pub struct Agent {
     pub output: std::path::PathBuf,
     pub policy: Policy,
     pub budget: Budget,
+    /// Gets a newer yt-dlp when an old one fails. None when the person chose
+    /// the copy to use, or turned updates off.
+    pub updater: Option<Arc<Updater>>,
+    /// Cancelled once the agent's app has closed its side: nobody waits for
+    /// long work any more.
+    pub client_left: CancellationToken,
 }
 
 impl Agent {
+    pub fn new(engine: Engine, output: PathBuf, policy: Policy) -> Self {
+        Self {
+            engine,
+            output,
+            policy,
+            budget: Budget::default(),
+            updater: None,
+            client_left: CancellationToken::new(),
+        }
+    }
+
+    /// The same agent, keeping yt-dlp current with `updater`.
+    pub fn with_updater(self, updater: Option<Arc<Updater>>) -> Self {
+        Self { updater, ..self }
+    }
+
+    /// Do `work`, and do it once more if yt-dlp failed at it and a newer
+    /// yt-dlp could be had: sites change, and old copies stop working.
+    pub(crate) async fn with_working_ytdlp<T, W>(
+        &self,
+        work: impl Fn() -> W,
+    ) -> Result<T, ToolError>
+    where
+        W: Future<Output = Result<T, ToolError>>,
+    {
+        let used = self.engine.ytdlp_version();
+        let failures = self.engine.ytdlp_failure_count();
+        let error = match work().await {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        match &self.updater {
+            Some(updater)
+                if self.engine.ytdlp_failure_count() > failures
+                    && ytdlp_update::replaced(&self.engine, updater, used.as_deref()).await =>
+            {
+                work().await
+            }
+            _ => Err(error),
+        }
+    }
+
     /// Inspect a link on an allowed site. The page it ends up on, after
     /// any redirect, must be on an allowed site too.
     pub async fn inspect(&self, url: &str) -> Result<MediaInfo, ToolError> {
@@ -119,36 +175,29 @@ impl Agent {
         }
         // Limits that need no network are checked before any request.
         self.policy.check_site(&request.url)?;
-        let mut reservation = self.budget.reserve(&self.policy)?;
+        let reservation = self.budget.reserve(&self.policy)?;
         let info = self.inspect(&request.url).await?;
         let format = pick(&info, request.format_id.as_deref(), request.want)?;
+        self.keep(&info, format, reservation).await
+    }
+
+    /// Save one format of an inspected link to the output folder, in the
+    /// place reserved for it, and describe the file.
+    pub(crate) async fn keep(
+        &self,
+        info: &MediaInfo,
+        format: &MediaFormat,
+        mut reservation: Reservation,
+    ) -> Result<Artifact, ToolError> {
         reservation.claim(&self.policy, format.size_bytes)?;
-        let progress = Progress::default();
-        let saved = match self
+        let progress = reservation.watch();
+        let saved = self
             .engine
-            .download_format_tracked(&info, format, &self.output, &progress)
-            .await
-        {
-            Ok(saved) => saved,
-            Err(error) => {
-                // What was downloaded is spent even though nothing was kept.
-                reservation.finish(false, progress.written());
-                return Err(error.into());
-            }
-        };
+            .download_format_tracked(info, format, &self.output, &progress)
+            .await?;
         reservation.finish(true, progress.written().max(saved.bytes));
-        let path = Path::new(&saved.path).to_path_buf();
-        let sha256 = artifact::sha256_file(&path).await.map_err(|error| {
-            ToolError::new(
-                "storage_error",
-                format!(
-                    "Saved {}, but couldn't read it back to describe it: {error}",
-                    saved.filename
-                ),
-            )
-        })?;
-        let measured = self.engine.measure_file(&path).await;
-        Ok(artifact::build(&info, format, saved, sha256, measured))
+        let (sha256, measured) = self.describe_file(&saved).await?;
+        Ok(artifact::build(info, format, saved, sha256, measured))
     }
 
     /// Save the picture the site shows for a link.
@@ -162,13 +211,7 @@ impl Agent {
                 "This link has no picture of its own. Save the video, then use pawket_frame.",
             ));
         }
-        let saved = match self.engine.save_thumbnail(&info, &self.output).await {
-            Ok(saved) => saved,
-            Err(error) => {
-                reservation.finish(false, 0);
-                return Err(error.into());
-            }
-        };
+        let saved = self.engine.save_thumbnail(&info, &self.output).await?;
         reservation.finish(true, saved.bytes);
         let (sha256, measured) = self.describe_file(&saved).await?;
         Ok(artifact::build_thumbnail(&info, saved, sha256, measured))
@@ -255,13 +298,7 @@ impl Agent {
         kind: MediaKind,
         derived: Derivation,
     ) -> Result<Artifact, ToolError> {
-        let saved = match made {
-            Ok(saved) => saved,
-            Err(error) => {
-                reservation.finish(false, 0);
-                return Err(error.into());
-            }
-        };
+        let saved = made?;
         // A new file counts against the megabytes too: clips can be large.
         reservation.finish(true, saved.bytes);
         let (sha256, measured) = self.describe_file(&saved).await?;
@@ -485,7 +522,7 @@ fn kind(info: &MediaInfo, wanted: MediaKind) -> Option<&MediaFormat> {
         .find(|format| artifact::saved_kind(format) == wanted)
 }
 
-fn has_sound(format: &MediaFormat) -> bool {
+pub(crate) fn has_sound(format: &MediaFormat) -> bool {
     format
         .choice
         .as_ref()
@@ -523,12 +560,8 @@ mod tests {
     }
 
     fn agent_in(directory: &Path, policy: Policy) -> Agent {
-        Agent {
-            engine: Engine::new().unwrap(),
-            output: directory.canonicalize().unwrap(),
-            policy,
-            budget: Budget::default(),
-        }
+        let output = directory.canonicalize().unwrap();
+        Agent::new(Engine::new().unwrap(), output, policy)
     }
 
     #[test]
@@ -712,12 +745,9 @@ mod recording_tests {
         };
         let folder = tempfile::tempdir().unwrap();
         recording(&ffmpeg, folder.path()).await;
-        let agent = Agent {
-            engine: Engine::new().unwrap().with_ffmpeg(ffmpeg).await.unwrap(),
-            output: folder.path().canonicalize().unwrap(),
-            policy: Policy::default(),
-            budget: Budget::default(),
-        };
+        let engine = Engine::new().unwrap().with_ffmpeg(ffmpeg).await.unwrap();
+        let output = folder.path().canonicalize().unwrap();
+        let agent = Agent::new(engine, output, Policy::default());
         let facts = agent
             .engine
             .measure_file(&agent.output.join("recording.webm"))

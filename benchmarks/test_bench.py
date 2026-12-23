@@ -93,6 +93,10 @@ class FixtureServerTests(unittest.TestCase):
                                          headers={"Range": "bytes=0-9"})) as answer:
                     self.assertEqual(answer.status, 206)
                     self.assertEqual(answer.read(), bytes(10))
+                # The server counts an answer just after sending it.
+                deadline = time.monotonic() + 5
+                while server.counts() != (2, 100_010) and time.monotonic() < deadline:
+                    time.sleep(0.01)
                 self.assertEqual(server.counts(), (2, 100_010))
 
     def test_a_padded_file_is_exactly_the_size_asked_for(self):
