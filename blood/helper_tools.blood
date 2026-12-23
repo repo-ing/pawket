@@ -1,0 +1,58 @@
+/// Finds optional helper programs (FFmpeg, yt-dlp) on PATH, so `pawket serve`
+/// works without flags when they are installed.
+namespace pawket_blood
+
+/// The first executable called `name` in `dirs`.
+pub fn tools_find_in(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    let file = if std.os.target() is .Windows { "$name.exe" } else { name.clone() }
+    for dir in dirs {
+        let candidate = std.path.join(dir, file)
+        if helper_is_executable(candidate) { return Option.Some(candidate) }
+    }
+    Option.None
+}
+
+/// The first executable called `name` in `path`, the value of the PATH variable. Only `main`
+/// reads the environment, so it hands the value in.
+pub fn tools_find(path: Option<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = path?
+    tools_find_in(std.path.split_paths(raw), name)
+}
+
+/// Whether `path` leads to a file, links followed, that someone may run.
+priv fn helper_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let seen = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return false }
+    seen.kind is .File && (std.os.target() is .Windows || (seen.mode & 0o111) != 0)
+}
+
+/// Sets the permission bits of the file at `path`, whatever the process's umask is.
+priv fn helper_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Writes a test's program and lets everyone run it.
+priv fn helper_test_program(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, script)?
+    helper_set_mode(path, 0o755)?
+}
+
+test "finds the first executable and skips plain files" {
+    provide { std.sys.Host } {
+        let first = std.r#test.TempDir.with_prefix("pawket-tools")?
+        defer std.r#test.TempDir.close_quiet(move first)
+        let second = std.r#test.TempDir.with_prefix("pawket-tools")?
+        defer std.r#test.TempDir.close_quiet(move second)
+        std.sys.write_text("${first.path()}/yt-dlp", "not executable")?
+        let wanted = "${second.path()}/yt-dlp"
+        helper_test_program(wanted, "#!/bin/sh\n")?
+        let dirs: Vec<str> = [first.path().clone(), second.path().clone()]
+        assert tools_find_in(dirs, "yt-dlp") == Option.Some(wanted)
+        assert tools_find_in(dirs, "ffmpeg") is .None
+        assert tools_find_in(Vec.new(), "yt-dlp") is .None
+        // By the value of PATH.
+        assert tools_find(Option.Some("${first.path()}:${second.path()}"), "yt-dlp") == Option.Some("${second.path()}/yt-dlp")
+        assert tools_find(Option.None, "yt-dlp") is .None
+    }
+}

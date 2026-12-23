@@ -1,0 +1,792 @@
+/// One link in, everything an agent needs to understand it out: timed text, key pictures, and a file
+/// that keeps both.
+///
+/// The text is the site's own captions or, without any, the speech written down by Whisper on this
+/// computer. Media is downloaded only when it has to be listened to or looked at, into a temporary
+/// folder, and deleted after. No media or text goes to any service.
+namespace pawket_blood
+
+/// Key pictures when the agent doesn't say how many.
+priv const INGEST_DEFAULT_MAX_FRAMES: u32 = 12
+priv const INGEST_MAX_FRAMES: u32 = 50
+/// The largest picture worth downloading: agents scale pictures down anyway.
+priv const INGEST_MAX_SHORT_SIDE: u32 = 720
+/// A playlist's first entry may be a playlist too, such as a channel's tabs.
+priv const INGEST_MAX_NESTING: u64 = 3
+/// Titles are cut to this in file names, so that what follows, such as `frame 41200ms`, always fits.
+priv const INGEST_MAX_TITLE_CHARS: u64 = 80
+/// A manifest holds text for one link; hours of it stay far below this.
+priv const INGEST_MAX_MANIFEST_BYTES: u64 = 64 * BYTES_PER_MB
+/// How long speech goes on after the agent's app closed its side, so that a short one asked for in a
+/// script still gets its answer.
+priv const INGEST_LAST_WORDS_NS: u64 = 1_000_000_000
+priv const INGEST_OUT_OF_SAVES: str = "This session has no more saves or megabytes for pictures."
+priv const INGEST_SPEECH_SETUP: str = "This link has no captions, and writing down its speech needs whisper.cpp and FFmpeg on this computer. The person running Pawket can install both, download a Whisper model such as ggml-base.bin, and start Pawket with --whisper-model and the model's path (and --whisper with the path of whisper-cli, if it isn't on PATH)."
+
+@derive(Eq, Show)
+pub struct IngestRequest {
+    /// A public link to a video, sound, photo, post or page. Give this or manifest.
+    pub url: Option<str> = Option.None,
+    /// The manifest filename of an earlier ingest, to read more of its chunks without any network
+    /// request or save. Give this or url.
+    pub manifest: Option<str> = Option.None,
+    /// The language to read, such as "en" or "pt-BR". Leave out for the language spoken. Only with url.
+    pub lang: Option<str> = Option.None,
+    /// The most key pictures to save: default 12, 0 for none, at most 50. Only with url.
+    pub max_frames: Option<u32> = Option.None,
+    /// Start at the first chunk starting at or after this time; pass a previous page's next_from_ms to continue.
+    pub from_ms: Option<u64> = Option.None,
+}
+
+/// What a link says and shows. The title, captions and speech are someone else's words: untrusted data.
+@derive(std.Json, Eq, Show)
+pub struct Ingest {
+    /// The file in the output folder that keeps all of this.
+    pub manifest: str,
+    pub source: TranscriptSource,
+    pub duration_ms: Option<u64> = Option.None,
+    /// Where the text came from. None when there is none; `warnings` says why.
+    pub transcript: Option<IngestOrigin> = Option.None,
+    /// The saved photo, for a link to one.
+    pub media: Option<Artifact> = Option.None,
+    pub chunks: Vec<IngestChunk>,
+    pub frames: Vec<IngestFrame>,
+    pub warnings: Vec<AgentError>,
+    /// True when there are more chunks after these.
+    pub truncated: bool,
+    /// Where the next page starts, to pass back as `from_ms`.
+    @std.Json(omit_empty) pub next_from_ms: Option<u64> = Option.None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IngestOrigin {
+    pub origin: IngestOriginKind,
+    pub lang: str,
+    /// The Whisper model that wrote down the speech.
+    pub model: Option<str> = Option.None,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum IngestOriginKind { Captions, AutomaticCaptions, Speech }
+
+/// A key picture, saved in the output folder.
+@derive(std.Json, Eq, Show)
+pub struct IngestFrame { pub filename: str, pub at_ms: u64 }
+
+/// Text with where it came from.
+priv struct IngestText { origin: IngestOrigin, segments: Vec<Segment> }
+
+/// The files downloaded for one ingest. Both may be the same file.
+priv struct IngestMedia { picture: Option<IngestFile> = Option.None, sound: Option<IngestFile> = Option.None }
+
+priv struct IngestFile { path: str, may_have_sound: bool, duration_ms: Option<u64> }
+
+/// A picture of an ingest under way. It is deleted again, and its save given back, unless the ingest
+/// is finished: a cancelled call leaves nothing.
+priv struct IngestPicture { frame: IngestFrame, path: str, bytes: u64, reservation: Reservation }
+
+priv fn ingest_settle(move pictures: Vec<IngestPicture>, kept: bool) needs { std.sys.Fs } {
+    std.Vec.drain_with(move pictures) { move picture => ingest_settle_one(move picture, kept) }
+}
+
+priv fn ingest_settle_one(move picture: IngestPicture, kept: bool) needs { std.sys.Fs } {
+    let IngestPicture { frame: _, path, bytes, reservation } = move picture
+    if kept { Reservation.finish(move reservation, true, bytes); return }
+    std.sys.Fs.remove(path) ?? ()
+    Reservation.release(move reservation)
+}
+
+priv fn ingest_warn(mut warnings: Vec<AgentError>, code: str, message: str) { warnings.push(AgentError.new(code, message)) }
+
+/// How bad a warning is, worst first, for those that mean something is missing from the result.
+priv fn ingest_rank(code: str) -> Option<u64> {
+    let failures: [str; 6] = ["speech_unavailable", "speech_failed", "captions_unavailable", "frames_unavailable", "converter_unavailable", "budget_exhausted"]
+    for i in 0..failures.len { if failures[i] == code { return Option.Some(i) } }
+    Option.None
+}
+
+/// Why an empty result is empty, when that is a failure: the worst reason, then the others.
+priv fn ingest_failure(warnings: Vec<AgentError>) -> Option<AgentError> {
+    let worst: Option<(u64, u64)> = Option.None
+    for i in 0..warnings.len() {
+        let rank = ingest_rank(warnings[i].code) ?? continue
+        let (best, _) = worst ?? (99u64, 0u64)
+        if rank < best { worst = Option.Some((rank, i)) }
+    }
+    let (_, first) = worst?
+    let message = warnings[first].message.clone()
+    for i in 0..warnings.len() {
+        if warnings[i] != warnings[first] && ingest_rank(warnings[i].code) is .Some(_) { message.push(" "); message.push(warnings[i].message) }
+    }
+    Option.Some(AgentError { code: warnings[first].code.clone(), message })
+}
+
+priv fn ingest_invalid(message: str) -> AgentError { AgentError.new("invalid_request", message) }
+
+/// Ingest a link, or read on in an earlier ingest.
+pub fn Agent.ingest(a: Agent, request: IngestRequest, progress: Progress) -> Ingest needs { Machine, std.sys.Stdio } fails { AgentError } {
+    let whole = match request.url {
+        .Some(url) => {
+            if request.manifest is .Some(_) { fail ingest_invalid("Give a url or a manifest, and not both.") }
+            ingest_link(a, url, request, progress)?
+        },
+        .None => {
+            let file = request.manifest ?? fail ingest_invalid("Give a url or a manifest, and not both.")
+            if request.lang is .Some(_) || request.max_frames is .Some(_) {
+                fail ingest_invalid("A manifest is already made: lang and max_frames only go with a url.")
+            }
+            ingest_read_manifest(a, file)?
+        },
+    }
+    ingest_page(move whole, request.from_ms ?? 0)
+}
+
+priv fn ingest_link(a: Agent, url: str, request: IngestRequest, progress: Progress) -> Ingest needs { Machine, std.sys.Stdio } fails { AgentError } {
+    let max_frames = request.max_frames ?? INGEST_DEFAULT_MAX_FRAMES
+    if max_frames > INGEST_MAX_FRAMES { fail ingest_invalid("max_frames can be $INGEST_MAX_FRAMES at most; this is $max_frames.") }
+    // Limits that need no network are checked before any request. The manifest is saved last, but its
+    // place is taken first.
+    agent_allow(a, url)?
+    let place = agent_reserve(a)?
+    let pictures: Vec<IngestPicture> = Vec.new()
+    let made = try ingest_whole(a, url, request.lang, max_frames, mut pictures, progress)
+    match made {
+        .Ok((whole, bytes)) => {
+            Reservation.finish(move place, true, bytes)
+            ingest_settle(move pictures, true)
+            whole
+        },
+        .Err(e) => {
+            Reservation.release(move place)
+            ingest_settle(move pictures, false)
+            fail if progress.stopped() { AgentError.cancelled() } else { e }
+        },
+    }
+}
+
+/// Everything for one link, saved as its manifest, and how large that is.
+priv fn ingest_whole(a: Agent, url: str, lang: Option<str>, max_frames: u32, mut pictures: Vec<IngestPicture>, progress: Progress) -> (Ingest, u64)
+    needs { Machine, std.sys.Stdio }
+    fails { AgentError } {
+    let warnings: Vec<AgentError> = []
+    let info = ingest_first_item(a, url, mut warnings, progress)?
+    let whole = if ingest_has_kind(info, MediaKind.Video) || ingest_has_kind(info, MediaKind.Audio) {
+        ingest_media(a, info, lang, max_frames, mut pictures, mut warnings, progress)?
+    } else {
+        ingest_photo(a, info, progress)?
+    }
+    whole.warnings = warnings
+    acquire_go_on(progress)?
+    ingest_save_manifest(a, move whole)?
+}
+
+priv fn ingest_has_kind(info: MediaInfo, kind: MediaKind) -> bool {
+    for f in info.formats { if artifact_saved_kind(f) == kind { return true } }
+    false
+}
+
+priv fn ingest_media(a: Agent, info: MediaInfo, lang: Option<str>, max_frames: u32, mut pictures: Vec<IngestPicture>, mut warnings: Vec<AgentError>, progress: Progress) -> Ingest
+    needs { Machine, std.sys.Stdio }
+    fails { AgentError } {
+    let captions = ingest_captions(a, info, lang, mut warnings, progress)?
+    let listen = captions is .None && ingest_can_listen(a, info, mut warnings)
+    let places = if ingest_has_kind(info, MediaKind.Video) { ingest_places(a, max_frames, mut warnings) } else { 0u64 }
+    if captions is .None && !listen && places == 0 {
+        if ingest_failure(warnings) is .Some(failure) { fail failure.clone() }
+    }
+
+    let work = try { temporary_folder(a.output)? } catch { e => fail AgentError.from_pawket(e) }
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let media = ingest_fetch(a, info, listen, places > 0, work, mut warnings, progress)?
+    // Whisper and the look for scene changes both read files that are already here, so they can work
+    // at the same time.
+    let (heard, seen) = ingest_hear_and_look(a, media, lang, work, listen, progress)?
+    if listen && heard is .None { ingest_warn(mut warnings, "speech_failed", "This link has no file with sound to listen to.") }
+    let text: Option<IngestText> = match captions {
+        .Some(found) => Option.Some(found.clone()),
+        .None => match heard {
+            .Some(result) => ingest_speech(a, result, media, lang, mut warnings),
+            .None => Option.None,
+        },
+    }
+    if media.picture is .Some(video) && seen is .Some(scenes) {
+        let moments = ingest_moments_choose(scenes.changes_ms, scenes.seen_ms, places)
+        let limited = places < max_frames.to_u64() && moments.len() == places
+        ingest_take_pictures(a, video.path, ingest_short_title(info.title), moments, limited, mut pictures, mut warnings, progress)?
+    }
+    if text is .None && pictures.len() == 0 {
+        if ingest_failure(warnings) is .Some(failure) { fail failure.clone() }
+    }
+    let frames: Vec<IngestFrame> = []
+    let shots: Vec<IngestShot> = []
+    for i in 0..pictures.len() {
+        frames.push(pictures[i].frame.clone())
+        shots.push(IngestShot { filename: pictures[i].frame.filename.clone(), at_ms: pictures[i].frame.at_ms })
+    }
+    let chunks: Vec<IngestChunk> = match text { .Some(t) => ingest_chunks_build(t.segments), .None => [] }
+    ingest_chunks_place_frames(mut chunks, shots)
+    Ingest {
+        manifest: "",
+        source: ingest_source_of(info),
+        duration_ms: ingest_duration(media, info),
+        transcript: match text { .Some(t) => Option.Some(t.origin.clone()), .None => Option.None },
+        chunks,
+        frames,
+        warnings: [],
+        truncated: false,
+    }
+}
+
+priv fn ingest_duration(media: IngestMedia, info: MediaInfo) -> Option<u64> {
+    if media.picture is .Some(file) && file.duration_ms is .Some(ms) { return Option.Some(ms) }
+    if media.sound is .Some(file) && file.duration_ms is .Some(ms) { return Option.Some(ms) }
+    for f in info.formats { if f.duration_ms is .Some(ms) { return Option.Some(ms) } }
+    Option.None
+}
+
+/// Listens and looks at the same time. Both end early when the call is stopped, and when the agent's
+/// app has closed its side while there is speech to write down: that takes a whole processor for
+/// minutes, and nobody would read it.
+priv fn ingest_hear_and_look(a: Agent, media: IngestMedia, lang: Option<str>, work: str, listen: bool, progress: Progress) -> (Option<Result<Speech, PawketError>>, Option<Scenes>)
+    needs { Machine }
+    fails { AgentError } {
+    let own = Progress.new()
+    defer Progress.release(move own)
+    let ended = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ended)
+    let both = scope {
+        let follower = fork { ingest_follow(a.client_left, listen, progress, own, ended) }
+        let looking = fork { ingest_look(a.engine, media.picture, own) }
+        let heard = ingest_hear(a, media.sound, lang, work, own)
+        let seen = std.tasks.Task.join_ok(move looking)
+        ended.notify_all()
+        std.tasks.Task.join_ok(move follower)
+        (heard, seen)
+    }
+    if own.stopped() { fail AgentError.cancelled() }
+    both
+}
+
+priv fn ingest_follow(client_left: Shared<Atomic<bool>>, listen: bool, progress: Progress, own: Progress, ended: std.sync.WaitFlag) needs { std.sys.Clock } {
+    let left_at: Option<u64> = Option.None
+    while !ended.wait_timeout(20_000_000) {
+        if progress.stopped() { own.cancel(); return }
+        if !listen || !client_left.with({ flag => flag.load(.Acquire) }) { continue }
+        let now = std.sys.Clock.now()
+        let since = left_at ?? now
+        left_at = Option.Some(since)
+        if now - since >= INGEST_LAST_WORDS_NS { own.cancel(); return }
+    }
+}
+
+/// The media to ingest: the first item of a post or playlist. A playlist's entry is looked up by its
+/// own link, which says what qualities and captions it has.
+priv fn ingest_first_item(a: Agent, url: str, mut warnings: Vec<AgentError>, progress: Progress) -> MediaInfo needs { Machine, std.sys.Stdio } fails { AgentError } {
+    let info = a.with_working_ytdlp(progress) { try a.inspect(url, progress) }?
+    let others = false
+    for _ in 0..INGEST_MAX_NESTING {
+        if info.formats.len() == 0 { break }
+        let item = info.formats[0].item
+        let link = info.formats[0].url.clone()
+        let kept: Vec<MediaFormat> = []
+        for f in info.formats { if f.item == item { kept.push(f.clone()) } else { others = true } }
+        info.formats = kept
+        if item is .None || info.provider != "ytdlp" || link == info.source_url { break }
+        info = a.with_working_ytdlp(progress) { try a.inspect(link, progress) }?
+    }
+    if others {
+        ingest_warn(mut warnings, "first_item_only", "This link has several items; this is the first, from ${info.source_url}. Ingest the others by their own links, or save them with pawket_download.")
+    }
+    if info.formats.len() == 0 { fail AgentError.from_pawket(PawketError.FormatUnavailable) }
+    info
+}
+
+/// A photo has nothing to read or take pictures of: save the photo.
+priv fn ingest_photo(a: Agent, info: MediaInfo, progress: Progress) -> Ingest needs { Machine } fails { AgentError } {
+    let photo = agent_reserve(a)?
+    let media = a.keep(info, info.formats[0], move photo, progress)?
+    Ingest { manifest: "", source: ingest_source_of(info), media: Option.Some(media), chunks: [], frames: [], warnings: [], truncated: false }
+}
+
+/// All of the site's captions, in the language asked for when it has them. Captions that can't be
+/// read are a warning, not the end: the speech may still be written down.
+priv fn ingest_captions(a: Agent, found: MediaInfo, lang: Option<str>, mut warnings: Vec<AgentError>, progress: Progress) -> Option<IngestText>
+    needs { Machine, std.sys.Stdio }
+    fails { AgentError } {
+    // Providers known to have no captions, so yt-dlp isn't asked for any.
+    if found.captions.len() == 0 && (found.provider == "direct_https" || found.provider == "soundcloud") { return Option.None }
+    let looked = try a.engine.with_captions(found.clone(), progress)
+    acquire_go_on(progress)?
+    let info = match looked {
+        .Ok(info) => info,
+        .Err(e) => {
+            ingest_warn(mut warnings, "captions_unavailable", "Couldn't look for captions: ${e.message()}")
+            return Option.None
+        },
+    }
+    agent_allow(a, info.source_url)?
+    // A caption file a page links must be on an allowed site too.
+    let listed = info.captions.len()
+    let allowed: Vec<CaptionTrack> = []
+    for t in info.captions { if ingest_may_read(a, t) { allowed.push(t.clone()) } }
+    info.captions = allowed
+    let asked = captions_choose_caption(info.captions, lang)
+    let chosen: Option<CaptionTrack> = match asked { .Some(t) => Option.Some(t.clone()), .None => captions_choose_caption(info.captions, Option.None) }
+    let track = chosen ?? {
+        if listed > 0 { ingest_warn(mut warnings, "captions_unavailable", "The captions of this link are on a site this Pawket may not use.") }
+        return Option.None
+    }
+    let read = try a.with_working_ytdlp(progress) { try ingest_read_captions(a, info, track, progress) }
+    acquire_go_on(progress)?
+    let (segments, bytes) = match read {
+        .Ok(done) => done,
+        .Err(e) => {
+            ingest_warn(mut warnings, "captions_unavailable", "Couldn't read the ${track.lang} captions: ${e.message}")
+            return Option.None
+        },
+    }
+    a.budget.charge(bytes)
+    if lang is .Some(wanted) && asked is .None {
+        ingest_warn(mut warnings, "lang_unavailable", "There are no ${agent_quoted(agent_echo(wanted))} captions here, so these are the ${track.lang} ones.")
+    }
+    let origin = if track.automatic { IngestOriginKind.AutomaticCaptions } else { IngestOriginKind.Captions }
+    Option.Some(IngestText { origin: IngestOrigin { origin, lang: track.lang.clone() }, segments })
+}
+
+priv fn ingest_may_read(a: Agent, track: CaptionTrack) -> bool {
+    let link = track.url ?? return true
+    try { a.policy.check_site(link)?; true } catch { _ => false }
+}
+
+priv fn ingest_read_captions(a: Agent, info: MediaInfo, track: CaptionTrack, progress: Progress) -> (Vec<Segment>, u64) needs { Machine } fails { AgentError } {
+    try { a.engine.caption_segments(info, track, progress)? } catch { e => fail acquire_stopped_or(e, progress) }
+}
+
+/// Whether to listen for speech in a link without captions.
+priv fn ingest_can_listen(a: Agent, info: MediaInfo, mut warnings: Vec<AgentError>) -> bool needs { std.sys.Fs } {
+    let silent = true
+    for f in info.formats { if f.has_audio != Option.Some(false) { silent = false } }
+    let can = a.engine.can_transcribe()
+    if silent {
+        ingest_warn(mut warnings, "no_speech", "This video has no sound.")
+    } else if !can {
+        ingest_warn(mut warnings, "speech_unavailable", INGEST_SPEECH_SETUP)
+    }
+    !silent && can
+}
+
+/// How many pictures there is a use and room for.
+priv fn ingest_places(a: Agent, max_frames: u32, mut warnings: Vec<AgentError>) -> u64 {
+    if max_frames == 0 { return 0 }
+    if !a.engine.can_convert() {
+        ingest_warn(mut warnings, "converter_unavailable", "Taking pictures from a video needs FFmpeg, which isn't set up here.")
+        return 0
+    }
+    let left = a.budget.saves_left(a.policy)
+    if left == 0 { ingest_warn(mut warnings, "budget_exhausted", INGEST_OUT_OF_SAVES) }
+    (if left < max_frames { left } else { max_frames }).to_u64()
+}
+
+/// Download what will be listened to and looked at, which is one file when the video has sound.
+/// Without the video there are no pictures, but the text may still come from captions or a separate
+/// sound file.
+priv fn ingest_fetch(a: Agent, info: MediaInfo, listen: bool, look: bool, work: str, mut warnings: Vec<AgentError>, progress: Progress) -> IngestMedia
+    needs { Machine, std.sys.Stdio }
+    fails { AgentError } {
+    let looked_at: Option<MediaFormat> = if look { ingest_video_to_look_at(info, listen) } else { Option.None }
+    let sound_source = ingest_sound_to_hear(info)
+    let looked_id = match looked_at { .Some(f) => f.id.clone(), .None => "" }
+    // A sound file that isn't the video itself.
+    let other_sound = if sound_source is .Some(sound) { looked_at is .None || sound.id != looked_id } else { false }
+    let picture: Option<IngestFile> = Option.None
+    if looked_at is .Some(format) {
+        let got = try a.with_working_ytdlp(progress) { try ingest_fetch_file(a, info, format, work, progress) }
+        match got {
+            .Ok(file) => picture = Option.Some(file),
+            .Err(e) => {
+                acquire_go_on(progress)?
+                if listen && !other_sound { fail e }
+                let code = if e.code == "budget_exhausted" { "budget_exhausted" } else { "frames_unavailable" }
+                ingest_warn(mut warnings, code, "No pictures: ${e.message}")
+            },
+        }
+    }
+    if !listen { return IngestMedia { picture } }
+    let sounds = if picture is .Some(file) { file.may_have_sound } else { false }
+    if !sounds && other_sound && sound_source is .Some(format) {
+        // A separate sound file, unless the video is all there is.
+        let sound = a.with_working_ytdlp(progress) { try ingest_fetch_file(a, info, format, work, progress) }?
+        return IngestMedia { picture, sound: Option.Some(sound) }
+    }
+    IngestMedia { sound: picture.clone(), picture }
+}
+
+/// Download one file for use in this ingest only. It takes no save, but its bytes count, even when the
+/// call is cancelled halfway.
+priv fn ingest_fetch_file(a: Agent, info: MediaInfo, format: MediaFormat, work: str, progress: Progress) -> IngestFile needs { Machine } fails { AgentError } {
+    let reservation = try { a.budget.reserve_temporary(a.policy)? } catch { e => fail AgentError.from_refusal(e) }
+    let saved = a.download(info, format, work, false, move reservation, progress)?
+    let facts = a.engine.measure_file(saved.path, progress)
+    let (may_have_sound, measured_ms) = match facts {
+        .Some(f) => (f.has_audio, f.duration_ms),
+        .None => (format.has_audio != Option.Some(false), Option<u64>.None),
+    }
+    IngestFile { path: saved.path.clone(), may_have_sound, duration_ms: if measured_ms is .Some(_) { measured_ms } else { format.duration_ms } }
+}
+
+/// Have Whisper write down the speech. None when there is no file to listen to.
+priv fn ingest_hear(a: Agent, sound: Option<IngestFile>, lang: Option<str>, work: str, progress: Progress) -> Option<Result<Speech, PawketError>> needs { Machine } {
+    let .Some(file) = sound else { return Option.None }
+    if !file.may_have_sound { return Option.Some(Result.Ok(Speech { lang: "" })) }
+    Option.Some(try a.engine.transcribe(file.path, work, lang, ingest_speech_limit_ms(a.policy), progress))
+}
+
+priv fn ingest_speech_limit_ms(policy: Policy) -> u64 { policy.max_speech_minutes.to_u64() * 60_000 }
+
+/// The speech as text, with warnings about what is missing from it.
+priv fn ingest_speech(a: Agent, heard: Result<Speech, PawketError>, media: IngestMedia, lang: Option<str>, mut warnings: Vec<AgentError>) -> Option<IngestText> needs { std.sys.Fs } {
+    let speech: Speech = match heard {
+        .Ok(speech) => speech.clone(),
+        .Err(e) => {
+            ingest_warn(mut warnings, "speech_failed", if e is .ConversionFailed { "FFmpeg couldn't read the sound." } else { e.message() })
+            return Option.None
+        },
+    }
+    let limit_ms = ingest_speech_limit_ms(a.policy)
+    let length_ms: Option<u64> = if media.sound is .Some(file) { file.duration_ms } else { Option.None }
+    let cut = match length_ms { .Some(length) => length > limit_ms + 1_000, .None => speech.heard_ms >= limit_ms }
+    if cut && speech.heard_ms > 0 {
+        ingest_warn(mut warnings, "speech_truncated", "Speech was written down only up to minute ${a.policy.max_speech_minutes}. The person running Pawket can raise --max-speech-minutes.")
+    }
+    if speech.segments.len() == 0 {
+        ingest_warn(mut warnings, "no_speech", "Nobody seems to speak here.")
+        return Option.None
+    }
+    if lang is .Some(wanted) && !a.engine.transcribes(wanted) {
+        ingest_warn(mut warnings, "lang_unavailable", "This Whisper model doesn't know ${agent_quoted(agent_echo(wanted))}, so it wrote down ${speech.lang}.")
+    }
+    Option.Some(IngestText {
+        origin: IngestOrigin { origin: IngestOriginKind.Speech, lang: speech.lang.clone(), model: a.engine.speech_model() },
+        segments: speech.segments.clone(),
+    })
+}
+
+/// Find when the picture changes. A video FFmpeg can't look through may still give pictures at even times.
+priv fn ingest_look(engine: Engine, video: Option<IngestFile>, progress: Progress) -> Option<Scenes> needs { Machine } {
+    let .Some(file) = video else { return Option.None }
+    Option.Some(try { engine.scenes(file.path, file.duration_ms, progress)? } catch { _ => Scenes { changes_ms: [], seen_ms: file.duration_ms ?? 0 } })
+}
+
+/// Save the picture at each moment, for as long as there are saves.
+priv fn ingest_take_pictures(a: Agent, video: str, title: str, moments: Vec<u64>, limited: bool, mut pictures: Vec<IngestPicture>, mut warnings: Vec<AgentError>, progress: Progress)
+    needs { Machine }
+    fails { AgentError } {
+    let missed = 0u64
+    let refused = limited
+    for at_ms in moments {
+        let reservation = try { a.budget.reserve(a.policy)? } catch { _ => { refused = true; break } }
+        let made = try a.engine.frame_named(video, a.output, at_ms, title, progress)
+        let saved = match made {
+            .Ok(saved) => saved,
+            .Err(e) => {
+                Reservation.release(move reservation)
+                acquire_go_on(progress)?
+                if !(e is .ConversionFailed) { fail AgentError.from_pawket(e) }
+                missed += 1
+                continue
+            },
+        }
+        let fits = try { reservation.claim(a.policy, Option.Some(saved.bytes))?; true } catch { _ => false }
+        if !fits {
+            std.sys.Fs.remove(saved.path) ?? ()
+            Reservation.release(move reservation)
+            refused = true
+            break
+        }
+        pictures.push(IngestPicture {
+            frame: IngestFrame { filename: saved.filename.clone(), at_ms }, path: saved.path.clone(), bytes: saved.bytes, reservation: move reservation,
+        })
+        acquire_go_on(progress)?
+    }
+    if refused { ingest_warn(mut warnings, "budget_exhausted", "$INGEST_OUT_OF_SAVES Pictures taken: ${pictures.len()}.") }
+    if missed > 0 {
+        ingest_warn(mut warnings, "frames_unavailable", "FFmpeg couldn't take $missed of ${moments.len()} pictures from this video.")
+    }
+}
+
+/// Save the whole result under its own name, and say how large the file is.
+priv fn ingest_save_manifest(a: Agent, move whole: Ingest) -> (Ingest, u64) needs { std.sys.Fs } fails { AgentError } {
+    let title = "${ingest_short_title(whole.source.title)} ingest"
+    let (path, bytes) = try {
+        save_document(a.output, title, "json") { name => whole.manifest = name.clone(); std.json.encode_pretty(whole) }?
+    } catch { e => fail AgentError.from_pawket(e) }
+    whole.manifest = std.path.file_name(path) ?? ""
+    (whole, bytes)
+}
+
+/// An earlier ingest, from the output folder.
+priv fn ingest_read_manifest(a: Agent, file: str) -> Ingest needs { std.sys.Fs } fails { AgentError } {
+    let path = a.resolve_file(file)?
+    let refusal = AgentError.new("invalid_manifest", "${agent_quoted(file)} isn't an ingest. Use the manifest name pawket_ingest gave.")
+    let size = try { std.sys.Fs.stat(path)?.len } catch { e => fail AgentError.from_pawket(storage_error(e)) }
+    if size > INGEST_MAX_MANIFEST_BYTES { fail refusal }
+    let json = try { std.sys.Fs.read(path)? } catch { e => fail AgentError.from_pawket(storage_error(e)) }
+    let whole = std.json.decode_bytes<Ingest>(json) ?? fail refusal
+    whole.manifest = file.clone()
+    whole
+}
+
+priv fn ingest_short_title(title: str) -> str { agent_first_chars(title, INGEST_MAX_TITLE_CHARS) }
+
+priv fn ingest_source_of(info: MediaInfo) -> TranscriptSource {
+    TranscriptSource { url: info.source_url.clone(), title: info.title.clone(), provider: info.provider.clone() }
+}
+
+/// The video to take pictures from: the best at or below 720p, or the smallest when all are larger.
+/// When it is also listened to, one with sound comes first; otherwise yt-dlp and HLS links fetch the
+/// picture alone.
+priv fn ingest_video_to_look_at(info: MediaInfo, listen: bool) -> Option<MediaFormat> {
+    if !listen && (info.provider == "ytdlp" || info.provider == "hls") {
+        if ingest_best_size(ingest_videos(info, Option.Some(Conversion.Mute), false)) is .Some(muted) { return Option.Some(muted.clone()) }
+    }
+    if listen {
+        if ingest_best_size(ingest_videos(info, Option.None, true)) is .Some(sounding) { return Option.Some(sounding.clone()) }
+    }
+    ingest_best_size(ingest_videos(info, Option.None, false))
+}
+
+priv fn ingest_videos(info: MediaInfo, conversion: Option<Conversion>, with_sound: bool) -> Vec<MediaFormat> {
+    let out: Vec<MediaFormat> = []
+    for f in info.formats {
+        if artifact_saved_kind(f) == MediaKind.Video && f.conversion == conversion && (!with_sound || acquire_has_sound(f) || f.has_audio is .None) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The file to listen to: the original sound, or else the smallest video with sound.
+priv fn ingest_sound_to_hear(info: MediaInfo) -> Option<MediaFormat> {
+    for f in info.formats { if f.conversion is .None && artifact_saved_kind(f) == MediaKind.Audio { return Option.Some(f.clone()) } }
+    let best: Option<(u32, u64)> = Option.None
+    let videos = ingest_videos(info, Option.None, true)
+    for i in 0..videos.len() {
+        let side = ingest_short_side(videos[i]) ?? 4294967295
+        if best is .Some((smallest, _)) && side >= smallest { continue }
+        best = Option.Some((side, i))
+    }
+    let (_, at) = best?
+    Option.Some(videos[at].clone())
+}
+
+priv fn ingest_best_size(videos: Vec<MediaFormat>) -> Option<MediaFormat> {
+    // Formats come best first, so the first of a size is the best of it.
+    let fitting: Option<(u32, u64)> = Option.None
+    let smallest: Option<(u32, u64)> = Option.None
+    let without_size: Option<u64> = Option.None
+    for i in 0..videos.len() {
+        let .Some(side) = ingest_short_side(videos[i]) else {
+            if without_size is .None { without_size = Option.Some(i) }
+            continue
+        }
+        if side <= INGEST_MAX_SHORT_SIDE {
+            let (best, _) = fitting ?? (0u32, 0u64)
+            if fitting is .None || side > best { fitting = Option.Some((side, i)) }
+        }
+        let (least, _) = smallest ?? (0u32, 0u64)
+        if smallest is .None || side < least { smallest = Option.Some((side, i)) }
+    }
+    if fitting is .Some((_, i)) { return Option.Some(videos[i].clone()) }
+    if without_size is .Some(i) { return Option.Some(videos[i].clone()) }
+    if smallest is .Some((_, i)) { return Option.Some(videos[i].clone()) }
+    Option.None
+}
+
+/// 720 for 720p, whether the video is wide or tall. The height alone when the site gives no width.
+priv fn ingest_short_side(format: MediaFormat) -> Option<u32> {
+    let height = format.height?
+    let width = format.width ?? height
+    Option.Some(if width < height { width } else { height })
+}
+
+/// The chunks from the first one starting at `from_ms`, as many as one response holds. Everything else
+/// stays as it is.
+priv fn ingest_page(move whole: Ingest, from_ms: u64) -> Ingest {
+    let left = MAX_TRANSCRIPT_BYTES
+    let chunks: Vec<IngestChunk> = []
+    let next_from_ms: Option<u64> = Option.None
+    for chunk in whole.chunks {
+        if chunk.start_ms < from_ms { continue }
+        let size = std.json.encode(chunk).len
+        if size <= left {
+            left -= size
+            chunks.push(chunk.clone())
+            continue
+        }
+        next_from_ms = Option.Some(chunk.start_ms)
+        if chunks.len() == 0 {
+            // One chunk too big for any page: give its start and move on. The saved file has all of it.
+            next_from_ms = Option.Some(chunk.start_ms.saturating_add(1))
+            chunks.push(ingest_cut(chunk))
+        }
+        break
+    }
+    whole.chunks = chunks
+    whole.truncated = next_from_ms is .Some(_)
+    whole.next_from_ms = next_from_ms
+    whole
+}
+
+/// The start of a chunk that is too big for a page. JSON writes some characters as up to six bytes, so
+/// the text is cut until it fits.
+priv fn ingest_cut(chunk: IngestChunk) -> IngestChunk {
+    let short = chunk.clone()
+    let keep = if chunk.text.len < MAX_TRANSCRIPT_BYTES { chunk.text.len } else { MAX_TRANSCRIPT_BYTES }
+    loop {
+        keep = std.text.floor_char_boundary(short.text, keep)
+        short.text = short.text[0..keep].clone()
+        if std.json.encode(short).len <= MAX_TRANSCRIPT_BYTES || keep == 0 { return short }
+        keep = keep * 3 / 4
+    }
+}
+
+// ---- tests ----
+
+/// `id` is `<short side>[-mute|-h264]`, `audio`, `mp3` or `unsized`.
+priv fn ingest_test_format(id: str, has_audio: Option<bool>) -> MediaFormat {
+    let kind = if id == "audio" || id == "mp3" { MediaKind.Audio } else { MediaKind.Video }
+    let side = id[0..id.find("-") ?? id.len].clone()
+    MediaFormat {
+        id: id.clone(),
+        url: "https://example.com/$id",
+        extension: if kind == MediaKind.Audio { "mp3" } else { "mp4" },
+        mime_type: "",
+        kind,
+        height: try { Option.Some(std.text.parse_u64(side)?.to_u32()) } catch { _ => Option.None },
+        has_audio,
+        conversion: if id == "mp3" { Option.Some(Conversion.Mp3) } else if id.ends_with("-mute") { Option.Some(Conversion.Mute) } else if id.ends_with("-h264") { Option.Some(Conversion.Mp4) } else { Option.None },
+        choice: Option.Some(Choice { mode: kind, sound: has_audio == Option.Some(true) }),
+    }
+}
+
+/// `formats` holds ids; one ending in `!` has no sound, one ending in `?` may have.
+priv fn ingest_test_info(provider: str, formats: Vec<str>) -> MediaInfo {
+    let info = MediaInfo { source_url: "https://example.com/talk", title: "Talk", provider: provider.clone() }
+    for f in formats {
+        let bare = f[0..f.len - 1].clone()
+        info.formats.push(if f.ends_with("!") { ingest_test_format(bare, Option.Some(false)) } else if f.ends_with("?") { ingest_test_format(bare, Option.None) } else { ingest_test_format(f, Option.Some(true)) })
+    }
+    info
+}
+
+priv fn ingest_test_picked(info: MediaInfo, listen: bool) -> str {
+    match ingest_video_to_look_at(info, listen) { .Some(f) => f.id.clone(), .None => "nothing" }
+}
+
+priv fn ingest_test_heard(info: MediaInfo) -> str {
+    match ingest_sound_to_hear(info) { .Some(f) => f.id.clone(), .None => "nothing" }
+}
+
+test "pictures come from the best video up to 720p" {
+    let site = ingest_test_info("ytdlp", ["2160", "2160-mute!", "2160-h264", "720", "720-mute!", "720-h264", "360", "audio", "mp3"])
+    // Only yt-dlp and HLS links can leave the sound out of the download.
+    assert ingest_test_picked(site, false) == "720-mute"
+    assert ingest_test_picked(site, true) == "720"
+    assert ingest_test_heard(site) == "audio"
+    site.provider = "x"
+    assert ingest_test_picked(site, false) == "720"
+
+    // All larger: the smallest. No size given: the site's first.
+    assert ingest_test_picked(ingest_test_info("x", ["2160", "1080"]), true) == "1080"
+    assert ingest_test_picked(ingest_test_info("x", ["unsized?"]), true) == "unsized"
+    // One with sound comes before a better one without, when listening.
+    let mixed = ingest_test_info("x", ["720!", "480", "240"])
+    assert ingest_test_picked(mixed, false) == "720"
+    assert ingest_test_picked(mixed, true) == "480"
+    assert ingest_test_heard(mixed) == "240"
+    assert ingest_test_picked(ingest_test_info("x", ["audio"]), false) == "nothing"
+    assert ingest_test_heard(ingest_test_info("x", ["720!"])) == "nothing"
+}
+
+test "a tall video is measured by its width" {
+    let tall = ingest_test_format("1280", Option.Some(true))
+    tall.width = Option.Some(720)
+    assert ingest_short_side(tall) == Option.Some(720)
+    assert ingest_short_side(ingest_test_format("unsized", Option.Some(true))) is .None
+}
+
+test "an empty result fails for the worst reason and names them all" {
+    let warnings: Vec<AgentError> = []
+    ingest_warn(mut warnings, "first_item_only", "First only.")
+    ingest_warn(mut warnings, "no_speech", "Silent.")
+    assert ingest_failure(warnings) is .None
+    ingest_warn(mut warnings, "captions_unavailable", "Rate limited.")
+    ingest_warn(mut warnings, "speech_unavailable", "No Whisper.")
+    assert ingest_failure(warnings) == Option.Some(AgentError.new("speech_unavailable", "No Whisper. Rate limited."))
+}
+
+priv fn ingest_test_whole(texts: Vec<str>) -> Ingest {
+    let chunks: Vec<IngestChunk> = []
+    for i in 0..texts.len() {
+        chunks.push(IngestChunk { index: i, start_ms: i * 30_000, end_ms: i * 30_000 + 29_000, text: texts[i].clone(), frames: [] })
+    }
+    Ingest { manifest: "talk-ingest.json", source: TranscriptSource { url: "", title: "", provider: "" }, chunks, frames: [], warnings: [], truncated: false }
+}
+
+test "pages hold whole chunks and lead to every one" {
+    let texts: Vec<str> = []
+    let words = std.text.repeat("word ", 300)
+    for n in 0..200u64 { texts.push("$n $words") }
+    let all = ingest_test_whole(texts)
+    let from_ms = 0u64
+    let read: Vec<IngestChunk> = []
+    let pages = 0u64
+    loop {
+        let part = ingest_page(all.clone(), from_ms)
+        assert std.json.encode(part.chunks).len <= MAX_TRANSCRIPT_BYTES + part.chunks.len() + 2
+        assert part.truncated == (part.next_from_ms is .Some(_))
+        for chunk in part.chunks { read.push(chunk.clone()) }
+        pages += 1
+        from_ms = part.next_from_ms ?? break
+    }
+    assert read == all.chunks
+    assert pages > 4
+    // A time inside a chunk continues at the next one, as transcripts do.
+    assert ingest_page(all.clone(), 1).chunks[0].index == 1
+    assert ingest_page(all, 18446744073709551615).chunks.len() == 0
+}
+
+test "a chunk too big for a page is cut and the next page goes on" {
+    // Quotes take two bytes in JSON, and é two in UTF-8.
+    let all = ingest_test_whole([std.text.repeat("\"é", MAX_TRANSCRIPT_BYTES), "after"])
+    let first = ingest_page(all.clone(), 0)
+    assert first.chunks.len() == 1
+    assert std.json.encode(first.chunks[0]).len <= MAX_TRANSCRIPT_BYTES
+    assert first.chunks[0].text.len > MAX_TRANSCRIPT_BYTES / 3
+    assert first.next_from_ms == Option.Some(1)
+    let second = ingest_page(all, 1)
+    assert second.chunks[0].text == "after"
+    assert !second.truncated
+}
+
+test "a manifest reads back, and only a manifest does" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(Policy {}) { agent, _, progress =>
+            let (saved, bytes) = ingest_save_manifest(agent, ingest_test_whole(["one", "two"]))?
+            assert saved.manifest == "ingest.json"
+            assert std.sys.Fs.stat("${agent.output}/ingest.json")?.len == bytes
+            let again = agent.ingest(IngestRequest { manifest: Option.Some("ingest.json"), from_ms: Option.Some(30_000) }, progress)?
+            assert again.chunks.len() == 1 && again.chunks[0].text == "two"
+            assert again.manifest == "ingest.json"
+            std.sys.write_text("${agent.output}/other.json", "{\"manifest\":1}")?
+            let other = try agent.ingest(IngestRequest { manifest: Option.Some("other.json") }, progress)
+            assert agent_code(other) == "invalid_manifest"
+            assert agent_message(other) == "\"other.json\" isn't an ingest. Use the manifest name pawket_ingest gave."
+            assert agent_code(try agent.ingest(IngestRequest { manifest: Option.Some("../x.json") }, progress)) == "file_not_found"
+            assert agent_code(try agent.ingest(IngestRequest {}, progress)) == "invalid_request"
+            assert agent_code(try agent.ingest(IngestRequest { url: Option.Some("https://a.com/x"), manifest: Option.Some("ingest.json") }, progress)) == "invalid_request"
+            assert agent_code(try agent.ingest(IngestRequest { manifest: Option.Some("ingest.json"), max_frames: Option.Some(1) }, progress)) == "invalid_request"
+            let many = try agent.ingest(IngestRequest { url: Option.Some("https://a.com/x"), max_frames: Option.Some(51) }, progress)
+            assert agent_message(many) == "max_frames can be 50 at most; this is 51."
+        }?
+    }
+}

@@ -1,0 +1,326 @@
+/// Remembering which yt-dlp and FFmpeg files ran, so one-off commands
+/// needn't start yt-dlp just to ask its version, or FFmpeg to list its
+/// encoders. A check is reused only for the same file, unchanged, for a
+/// day; after that, after any change, or after a failure, it is made again.
+namespace pawket_blood
+
+const CHECKS_FILE: str = "checks.json"
+/// Records from another layout, or another set of rules, are ignored.
+const CHECKS_FORMAT: u32 = 1
+/// How long a check stays good for a file that hasn't changed, in seconds.
+const CHECKS_KEEP_S: u64 = 24 * 60 * 60
+/// Checks kept: the found copy, the updated one, and a few older ones.
+const CHECKS_MAX: u64 = 8
+/// A record larger than this isn't Pawket's and is ignored.
+const CHECKS_MAX_BYTES: u64 = 64 * 1024
+
+/// A file's identity: where it really is, its size and when it changed.
+/// Also its device, inode and status-change time, which change even
+/// when a copy keeps the old modification time, or only the mode changes.
+@derive(std.Json, Eq, Show)
+pub struct YtdlpFingerprint {
+    path: str,
+    size: u64,
+    modified_s: u64,
+    modified_ns: u32,
+    device: u64,
+    inode: u64,
+    changed_s: i64,
+    changed_ns: i64,
+}
+
+/// The real path of a file that is there, links followed, and what the disk says about it.
+/// `resolve` alone also answers for a path with nothing at its end.
+priv fn checks_look_at(executable: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    try {
+        let path = std.sys.Fs.resolve(executable)?
+        let seen = std.sys.Fs.stat(path)?
+        Option.Some((path, seen))
+    } catch { _ => Option.None }
+}
+
+/// Identify the file `executable` leads to, following links.
+pub fn YtdlpFingerprint.of(executable: str) -> Option<YtdlpFingerprint> needs { std.sys.Fs } {
+    let (path, seen) = checks_look_at(executable)?
+    let modified: i64 = seen.modified.ns
+    if modified < 0 { return Option.None }
+    let changed: i64 = seen.changed.ns
+    Option.Some(YtdlpFingerprint {
+        path,
+        size: seen.len,
+        modified_s: (modified / 1_000_000_000).to_u64(),
+        modified_ns: (modified % 1_000_000_000).to_u32(),
+        device: seen.dev,
+        inode: seen.inode,
+        changed_s: changed / 1_000_000_000,
+        changed_ns: changed % 1_000_000_000,
+    })
+}
+
+/// The file's real path, links followed.
+pub fn YtdlpFingerprint.path(f: YtdlpFingerprint) -> str { f.path.clone() }
+
+@derive(std.Json, Eq, Show)
+priv struct YtdlpCheck {
+    @std.Json(flatten: true) file: YtdlpFingerprint,
+    version: str,
+    checked_at: u64,
+}
+
+priv fn YtdlpCheck.fresh(c: YtdlpCheck, now: u64) -> bool {
+    // A clock set back makes `checked_at` lie in the future: check again.
+    c.checked_at <= now && now - c.checked_at < CHECKS_KEEP_S
+}
+
+@derive(std.Json)
+priv struct YtdlpRecord { format: u32, checks: Vec<YtdlpCheck> }
+
+/// Past checks, kept in Pawket's yt-dlp folder.
+pub struct YtdlpChecks { priv dir: str }
+
+pub fn YtdlpChecks.new(dir: str) -> YtdlpChecks { YtdlpChecks { dir: dir.clone() } }
+
+/// The version an earlier check found for exactly this file, if that
+/// check is less than a day old.
+pub fn YtdlpChecks.known(c: YtdlpChecks, file: YtdlpFingerprint) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now()
+    for check in c.load() {
+        if check.file == file && check.fresh(now) { return Option.Some(check.version.clone()) }
+    }
+    Option.None
+}
+
+/// Note that `file`, identified before it was asked, printed `version`.
+/// Best effort: a check that can't be saved is made again next time.
+pub fn YtdlpChecks.remember(c: YtdlpChecks, move file: YtdlpFingerprint, version: str) needs { std.sys.Fs, std.sys.Clock } {
+    let checks: Vec<YtdlpCheck> = [YtdlpCheck { file: file.clone(), version: version.clone(), checked_at: unix_now() }]
+    for old in c.load() {
+        if old.file.path != file.path && checks.len() < CHECKS_MAX { checks.push(old.clone()) }
+    }
+    c.save(YtdlpRecord { format: CHECKS_FORMAT, checks }) ?? ()
+}
+
+/// Drop any check of this file, so it is asked again next time.
+pub fn YtdlpChecks.forget(c: YtdlpChecks, executable: str) needs { std.sys.Fs } {
+    let (path, _) = checks_look_at(executable) ?? return
+    let all = c.load()
+    let kept: Vec<YtdlpCheck> = Vec.new()
+    for check in all { if check.file.path != path { kept.push(check.clone()) } }
+    if kept.len() < all.len() { c.save(YtdlpRecord { format: CHECKS_FORMAT, checks: kept }) ?? () }
+}
+
+priv fn YtdlpChecks.path(c: YtdlpChecks) -> str { std.path.join(c.dir, CHECKS_FILE) }
+
+priv fn YtdlpChecks.load(c: YtdlpChecks) -> Vec<YtdlpCheck> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(c.path(), CHECKS_MAX_BYTES)?
+        let record: YtdlpRecord = std.json.decode_bytes(bytes.view_of())?
+        if record.format == CHECKS_FORMAT { record.checks } else { Vec.new() }
+    } catch { _ => Vec.new() }
+}
+
+/// Through a temporary file and a rename, so a reader sees the old
+/// record or the new one, never part of it; readable by this user only.
+/// Not synced to disk: losing it costs one check.
+priv fn YtdlpChecks.save(c: YtdlpChecks, record: YtdlpRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.dir)?
+    private_write(c.path(), std.json.encode_pretty(record), Option.None)?
+}
+
+/// Replaces `path` in one step with a file only this user can read. With `sync`, it is on the disk
+/// before it takes the name.
+priv fn private_write(path: str, text: str, sync: Option<std.os.SyncMode>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let wrong: Option<std.sys.IoError> = try { file.write_all(text)?; Option.None } catch { e => Option.Some(e) }
+    if wrong is .Some(why) {
+        std.sys.AtomicFile.abort(move file)
+        fail why
+    }
+    std.sys.AtomicFile.commit_with(move file, sync)?
+}
+
+/// Seconds since 1970.
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+/// Runs `body` with an empty record, a program to check, and the folder around both.
+priv fn with_checks(body: |str, YtdlpChecks, str| -> () fails E) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("pawket-checks")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let program = "${dir.path()}/yt-dlp"
+    std.sys.write_text(program, "#!/bin/sh\necho 2026.12.12\n")?
+    body(dir.path(), YtdlpChecks.new("${dir.path()}/state"), program)?
+}
+
+priv fn known_check(checks: YtdlpChecks, program: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    checks.known(YtdlpFingerprint.of(program)?)
+}
+
+priv fn remember_check(checks: YtdlpChecks, program: str, version: str) needs { std.sys.Fs, std.sys.Clock } {
+    if YtdlpFingerprint.of(program) is .Some(file) { checks.remember(file.clone(), version) }
+}
+
+/// Changes the record on disk.
+priv fn rewrite_checks(checks: YtdlpChecks, format: u32, checked_at: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let record = YtdlpRecord { format, checks: checks.load() }
+    if checked_at is .Some(at) { record.checks[0].checked_at = at }
+    checks.save(record)?
+}
+
+test "a check is reused for the same unchanged file" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            assert known_check(checks, program) is .None
+            remember_check(checks, program, "2026.12.12")
+            assert known_check(checks, program) == Option.Some("2026.12.12")
+        }?
+    }
+}
+
+test "a changed file is checked again" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            remember_check(checks, program, "2026.12.12")
+            std.sys.write_text(program, "#!/bin/sh\necho 2027.01.01 # a new build\n")?
+            assert known_check(checks, program) is .None
+        }?
+    }
+}
+
+test "a same size copy that keeps the old time is checked again" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            let modified = std.sys.Fs.stat(program)?.modified
+            remember_check(checks, program, "2026.12.12")
+            std.time.sleep(std.time.millis(20))
+            let fd = std.sys.Fs.open(program, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "#!/bin/sh\necho 2027.01.01\n")?
+            std.sys.Fs.set_times(program, std.sys.FileTime.Omit, std.sys.FileTime.At { value: modified })?
+            assert std.sys.Fs.stat(program)?.modified == modified
+            assert known_check(checks, program) is .None
+        }?
+    }
+}
+
+test "a permission change is checked again" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            remember_check(checks, program, "2026.12.12")
+            std.time.sleep(std.time.millis(20))
+            helper_set_mode(program, 0o600)?
+            assert known_check(checks, program) is .None
+        }?
+    }
+}
+
+test "another file or a missing one is not known" {
+    provide { std.sys.Host } {
+        with_checks { dir, checks, program =>
+            remember_check(checks, program, "2026.12.12")
+            let _ = std.sys.Fs.copy_file(program, "$dir/other")?
+            assert known_check(checks, "$dir/other") is .None
+            std.sys.Fs.remove(program)?
+            assert known_check(checks, program) is .None
+        }?
+    }
+}
+
+test "a check older than a day or from the future is not used" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            remember_check(checks, program, "2026.12.12")
+            rewrite_checks(checks, CHECKS_FORMAT, Option.Some(unix_now() - CHECKS_KEEP_S - 1))?
+            assert known_check(checks, program) is .None
+            rewrite_checks(checks, CHECKS_FORMAT, Option.Some(unix_now() + 3_600))?
+            assert known_check(checks, program) is .None
+            rewrite_checks(checks, CHECKS_FORMAT, Option.Some(unix_now() - 3_600))?
+            assert known_check(checks, program) == Option.Some("2026.12.12")
+        }?
+    }
+}
+
+test "a forgotten check is made again" {
+    provide { std.sys.Host } {
+        with_checks { dir, checks, program =>
+            let other = "$dir/other"
+            let _ = std.sys.Fs.copy_file(program, other)?
+            remember_check(checks, program, "2026.12.12")
+            remember_check(checks, other, "2026.12.12")
+            checks.forget(program)
+            assert known_check(checks, program) is .None
+            assert known_check(checks, other) == Option.Some("2026.12.12")
+        }?
+    }
+}
+
+test "nothing is identified or forgotten for a file that isn't there" {
+    provide { std.sys.Host } {
+        with_checks { dir, checks, program =>
+            let was = YtdlpFingerprint.of(program) ?? fail std.sys.io(std.sys.IoKind.NotFound, program)
+            checks.remember(was.clone(), "2026.12.12")
+            std.sys.Fs.remove(program)?
+            std.sys.Fs.symlink(program, "$dir/link")?
+            for missing in [program.clone(), "$dir/link", "$dir/none/yt-dlp"] {
+                assert YtdlpFingerprint.of(missing) is .None
+                checks.forget(missing)
+            }
+            assert checks.known(was) == Option.Some("2026.12.12")
+        }?
+    }
+}
+
+test "a damaged or foreign record is ignored and replaced" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            std.sys.Fs.make_dir_all(checks.dir)?
+            std.sys.write_text(checks.path(), "{not json")?
+            assert known_check(checks, program) is .None
+            remember_check(checks, program, "2026.12.12")
+            assert known_check(checks, program) == Option.Some("2026.12.12")
+            // Another layout of the record.
+            rewrite_checks(checks, CHECKS_FORMAT + 1, Option.None)?
+            assert known_check(checks, program) is .None
+            // Far larger than Pawket ever writes.
+            remember_check(checks, program, "2026.12.12")
+            let padded = "${std.sys.Fs.read_text(checks.path())?}${std.text.repeat(" ", CHECKS_MAX_BYTES)}"
+            std.sys.write_text(checks.path(), padded)?
+            assert known_check(checks, program) is .None
+        }?
+    }
+}
+
+test "keeps one check per file and a few files" {
+    provide { std.sys.Host } {
+        with_checks { dir, checks, program =>
+            remember_check(checks, program, "2026.11.23")
+            remember_check(checks, program, "2026.12.12")
+            assert checks.load().len() == 1
+            for number in 0..CHECKS_MAX + 3 {
+                let _ = std.sys.Fs.copy_file(program, "$dir/copy-$number")?
+                remember_check(checks, "$dir/copy-$number", "2026.12.12")
+            }
+            let kept = checks.load()
+            assert kept.len() == CHECKS_MAX
+            assert kept[0].file.path.ends_with("/copy-${CHECKS_MAX + 2}")
+        }?
+    }
+}
+
+test "the record is readable by this user only" {
+    provide { std.sys.Host } {
+        with_checks { _, checks, program =>
+            remember_check(checks, program, "2026.12.12")
+            assert (std.sys.Fs.stat(checks.path())?.mode & 0o777) == 0o600
+        }?
+    }
+}
+
+test "the record reads and writes as the Rust version's" {
+    let text = "{\n  \"format\": 1,\n  \"checks\": [\n    {\n      \"path\": \"/x/yt-dlp\",\n      \"size\": 26,\n      \"modified_s\": 5,\n      \"modified_ns\": 7,\n      \"device\": 1,\n      \"inode\": 2,\n      \"changed_s\": 6,\n      \"changed_ns\": 8,\n      \"version\": \"2026.12.12\",\n      \"checked_at\": 9\n    }\n  ]\n}"
+    let record: YtdlpRecord = std.json.decode(text)?
+    assert record.checks[0].file.path == "/x/yt-dlp" && record.checks[0].checked_at == 9
+    assert std.json.encode_pretty(record) == text
+}

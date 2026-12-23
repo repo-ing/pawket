@@ -1,0 +1,505 @@
+/// Which choices Pawket offers for a yt-dlp result, and what a chosen one means: yt-dlp's
+/// selection arguments, and the conversion Pawket's own FFmpeg step applies afterwards.
+///
+/// Every video height comes with sound, without sound, and (when the site has no H.264 at that
+/// height) re-encoded so it plays everywhere. Audio is offered as the original track, MP3 at three
+/// bitrates, WAV, FLAC and Opus.
+namespace pawket_blood
+
+const YTDLP_MAX_HEIGHTS: u64 = 6
+pub const YTDLP_ITEM_PREFIX: str = "ytdlp-item-"
+/// The bitrates MP3 is offered at, as in `convert`.
+const YTDLP_MP3_KBPS: [u32; 3] = [320, 192, 128]
+const YTDLP_DEFAULT_MP3_KBPS: u32 = 192
+
+/// What the local tools can do with yt-dlp's downloads.
+@derive(Copy, Eq, Show)
+pub struct YtdlpAbilities {
+    /// FFmpeg is configured: tracks can be joined and converted.
+    pub merge: bool = false,
+    /// FFmpeg has the Opus encoder.
+    pub opus: bool = false,
+}
+
+/// One stream yt-dlp listed, reduced to what offering needs.
+pub struct YtdlpTrack {
+    pub height: Option<u32> = Option.None,
+    pub has_video: bool = false,
+    pub audio_only: bool = false,
+    /// None when the site doesn't say.
+    pub has_audio: Option<bool> = Option.None,
+    pub h264: bool = false,
+    pub extension: Option<str> = Option.None,
+    pub size: Option<u64> = Option.None,
+    pub audio_rate: f64 = 0.0,
+}
+
+/// One public playlist entry.
+pub struct YtdlpEntry {
+    pub url: str,
+    pub title: str,
+    pub duration_ms: Option<u64> = Option.None,
+}
+
+/// Rust's `MediaFormat::default()`.
+priv fn ytdlp_blank_format() -> MediaFormat {
+    MediaFormat { id: "", url: "", extension: "", mime_type: "", kind: MediaKind.Video }
+}
+
+priv fn ytdlp_mime_for(kind: MediaKind, ext: str) -> str {
+    match ext {
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "opus" => "audio/ogg",
+        _ => if kind is .Audio { "audio/$ext" } else { "video/$ext" },
+    }
+}
+
+priv fn ytdlp_video(base: MediaFormat, id: str, label: str, extension: str, choice: Choice) -> MediaFormat {
+    let f = base.clone()
+    f.id = id.clone()
+    f.mime_type = ytdlp_mime_for(MediaKind.Video, extension)
+    f.extension = extension.clone()
+    f.kind = MediaKind.Video
+    f.label = Option.Some(label.clone())
+    f.height = choice.height
+    f.has_audio = Option.Some(choice.sound)
+    f.conversion = Option.None
+    f.choice = Option.Some(choice.clone())
+    f
+}
+
+priv fn ytdlp_muted(move format: MediaFormat) -> MediaFormat {
+    format.conversion = Option.Some(Conversion.Mute)
+    format.has_audio = Option.Some(false)
+    format
+}
+
+priv fn ytdlp_converted_audio(base: MediaFormat, id: str, conversion: Conversion, kbps: Option<u32>, label: str) -> MediaFormat {
+    let extension = conversion.extension()
+    let f = base.clone()
+    f.id = id.clone()
+    f.mime_type = ytdlp_mime_for(MediaKind.Audio, extension)
+    f.extension = extension.clone()
+    f.kind = MediaKind.Audio
+    f.label = Option.Some(label.clone())
+    f.has_audio = Option.Some(true)
+    f.bitrate = if kbps is .Some(rate) { Option.Some(rate.to_u64() * 1000) } else { Option.None }
+    f.conversion = Option.Some(conversion)
+    f.choice = Option.Some(Choice.audio(conversion.audio_format() ?? AudioFormat.Original, kbps))
+    f
+}
+
+/// MP3 at each bitrate, WAV, FLAC and Opus, each as a conversion of the best audio. `prefix` is
+/// `ytdlp-` or a playlist item's prefix.
+priv fn ytdlp_audio_conversions(base: MediaFormat, prefix: str, abilities: YtdlpAbilities) -> Vec<MediaFormat> {
+    let all: Vec<MediaFormat> = []
+    for i in 0..YTDLP_MP3_KBPS.len() {
+        let kbps = YTDLP_MP3_KBPS[i]
+        let suffix = if kbps == YTDLP_DEFAULT_MP3_KBPS { "mp3" } else { "mp3-$kbps" }
+        all.push(ytdlp_converted_audio(base, "$prefix$suffix", Conversion.Mp3, Option.Some(kbps), "MP3 · $kbps kbps"))
+    }
+    all.push(ytdlp_converted_audio(base, "${prefix}wav", Conversion.Wav, Option.None, "WAV"))
+    all.push(ytdlp_converted_audio(base, "${prefix}flac", Conversion.Flac, Option.None, "FLAC"))
+    if abilities.opus { all.push(ytdlp_converted_audio(base, "${prefix}opus", Conversion.Opus, Option.None, "Opus")) }
+    all
+}
+
+/// Choices for one video page.
+pub fn ytdlp_single(base: MediaFormat, tracks: Vec<YtdlpTrack>, abilities: YtdlpAbilities) -> Vec<MediaFormat> {
+    let any_audio = false
+    for t in tracks { if t.has_audio != Option.Some(false) { any_audio = true } }
+    let formats = ytdlp_height_choices(base, tracks, abilities, any_audio)
+    if formats.len() == 0 { formats = ytdlp_best_choices(base, tracks, abilities, any_audio) }
+    if ytdlp_original_audio(base, tracks) is .Some(original) { formats.push(original.clone()) }
+    if abilities.merge && any_audio { formats.append_move(ytdlp_audio_conversions(base, "ytdlp-", abilities)) }
+    formats
+}
+
+priv fn ytdlp_height_choices(base: MediaFormat, tracks: Vec<YtdlpTrack>, abilities: YtdlpAbilities, any_audio: bool) -> Vec<MediaFormat> {
+    let heights: Vec<u32> = []
+    for t in tracks {
+        if !ytdlp_eligible(t, abilities) { continue }
+        if t.height is .Some(h) && !heights.contains(h) { heights.push(h) }
+    }
+    heights.sort_by({ a, b => b.cmp(a) })
+    let formats: Vec<MediaFormat> = []
+    for n in 0..std.num.min(heights.len(), YTDLP_MAX_HEIGHTS) {
+        let height = heights[n]
+        let h264 = false
+        let found: Option<str> = Option.None
+        for t in tracks {
+            if !ytdlp_eligible(t, abilities) || t.height != Option.Some(height) { continue }
+            if t.h264 { h264 = true }
+            if found is .None { found = t.extension.clone() }
+        }
+        let extension = if abilities.merge { "mp4" } else { found ?? "mp4" }
+        let sound = if any_audio { "with sound" } else { "no sound" }
+        let at: Option<u32> = Option.Some(height)
+        formats.push(ytdlp_video(base, "ytdlp-${height}p", "${height}p · $sound", extension, Choice.video(at, any_audio, h264)))
+        if !abilities.merge { continue }
+        if any_audio {
+            formats.push(ytdlp_muted(ytdlp_video(base, "ytdlp-${height}p-mute", "${height}p · no sound", "mp4", Choice.video(at, false, h264))))
+        }
+        if !h264 {
+            let again = ytdlp_video(base, "ytdlp-${height}p-h264", "${height}p · plays everywhere", "mp4", Choice.video(at, any_audio, true))
+            again.conversion = Option.Some(Conversion.Mp4)
+            formats.push(again)
+        }
+    }
+    formats
+}
+
+priv fn ytdlp_eligible(t: YtdlpTrack, abilities: YtdlpAbilities) -> bool {
+    t.has_video && t.height is .Some(_) && (abilities.merge || t.has_audio == Option.Some(true))
+}
+
+/// "Best quality" choices for sources that state no video heights.
+priv fn ytdlp_best_choices(base: MediaFormat, tracks: Vec<YtdlpTrack>, abilities: YtdlpAbilities, any_audio: bool) -> Vec<MediaFormat> {
+    let formats: Vec<MediaFormat> = []
+    let has_video = false
+    let only_audio = true
+    for t in tracks {
+        if t.has_video { has_video = true }
+        if !t.audio_only { only_audio = false }
+    }
+    if only_audio { return formats }
+    let last = tracks[tracks.len() - 1]
+    let extension = if abilities.merge && has_video { "mp4" } else { last.extension.clone() ?? "mp4" }
+    let best = ytdlp_video(base, "ytdlp-best", "Best quality", extension, Choice.video(Option.None, any_audio, false))
+    best.size_bytes = last.size
+    formats.push(best)
+    if abilities.merge && any_audio {
+        formats.push(ytdlp_muted(ytdlp_video(base, "ytdlp-best-mute", "Best quality · no sound", "mp4", Choice.video(Option.None, false, false))))
+    }
+    formats
+}
+
+/// The best audio-only track, kept in its original format. The last of equals wins.
+priv fn ytdlp_original_audio(base: MediaFormat, tracks: Vec<YtdlpTrack>) -> Option<MediaFormat> {
+    let best: Option<u64> = Option.None
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if !t.audio_only || t.has_audio == Option.Some(false) || t.extension is .None { continue }
+        if best is .Some(b) && t.audio_rate < tracks[b].audio_rate { continue }
+        best = Option.Some(i)
+    }
+    let .Some(at) = best else { return Option.None }
+    let extension = tracks[at].extension.clone() ?? ""
+    let rate = tracks[at].audio_rate
+    let f = base.clone()
+    f.id = "ytdlp-audio-$extension"
+    f.mime_type = ytdlp_mime_for(MediaKind.Audio, extension)
+    f.extension = extension
+    f.kind = MediaKind.Audio
+    f.label = Option.Some(if rate > 0.0 { "Original audio · ${(rate + 0.5).to_u64()} kbps" } else { "Original audio" })
+    f.size_bytes = tracks[at].size
+    f.has_audio = Option.Some(true)
+    f.choice = Option.Some(Choice.audio(AudioFormat.Original, Option.None))
+    Option.Some(f)
+}
+
+/// Choices for playlist entry `item` (counted from 1). Every choice of an entry shares its label,
+/// so interfaces can name the entry from any of them.
+pub fn ytdlp_playlist_item(item: u32, entry: YtdlpEntry, abilities: YtdlpAbilities) -> Vec<MediaFormat> {
+    let label = "$item. ${entry.title}"
+    let base = ytdlp_blank_format()
+    base.url = entry.url.clone()
+    base.duration_ms = entry.duration_ms
+    base.item = Option.Some(item)
+    base.label = Option.Some(label.clone())
+    let prefix = "$YTDLP_ITEM_PREFIX$item-"
+    let formats: Vec<MediaFormat> = []
+    formats.push(ytdlp_video(base, "${prefix}best", label, "mp4", Choice.video(Option.None, true, false)))
+    if !abilities.merge { return formats }
+    formats.push(ytdlp_muted(ytdlp_video(base, "${prefix}mute", label, "mp4", Choice.video(Option.None, false, false))))
+    let audio = base.clone()
+    audio.id = "${prefix}audio"
+    audio.extension = "m4a"
+    audio.mime_type = "audio/mp4"
+    audio.kind = MediaKind.Audio
+    audio.has_audio = Option.Some(true)
+    audio.choice = Option.Some(Choice.audio(AudioFormat.Original, Option.None))
+    formats.push(audio)
+    for f in ytdlp_audio_conversions(base, prefix, abilities) {
+        let named = f.clone()
+        named.label = Option.Some(label.clone())
+        formats.push(named)
+    }
+    formats
+}
+
+// ---- From a format ID back to what to run ----
+
+/// Prefer H.264 video and AAC audio at the highest resolution allowed.
+const YTDLP_SORT_COMPATIBLE: str = "res,vcodec:h264,acodec:aac"
+const YTDLP_MAX_HEIGHT: u32 = 10000
+
+@derive(Eq, Show)
+pub struct YtdlpPlan {
+    pub args: Vec<str>,
+    /// Applied by Pawket after yt-dlp finishes, with an optional bitrate.
+    pub post: Option<YtdlpPost> = Option.None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct YtdlpPost { pub conversion: Conversion, pub kbps: Option<u32> = Option.None }
+
+/// Best video and audio joined, or the best single file without FFmpeg.
+priv fn ytdlp_joined(filter: str, can_merge: bool, container: str) -> Vec<str> {
+    if !can_merge { return ["-f", "b$filter"] }
+    ["-f", "bv*$filter+ba/b$filter", "-S", YTDLP_SORT_COMPATIBLE, "--merge-output-format", container.clone()]
+}
+
+/// The best video track; Pawket strips any audio afterwards.
+priv fn ytdlp_video_only(filter: str) -> Vec<str> {
+    ["-f", "bv$filter/bv*$filter/b$filter", "-S", YTDLP_SORT_COMPATIBLE]
+}
+
+/// The best audio, then `conversion`. None without FFmpeg.
+priv fn ytdlp_audio_then(conversion: Conversion, kbps: Option<u32>, can_merge: bool) -> Option<YtdlpPlan> {
+    if !can_merge { return Option.None }
+    Option.Some(YtdlpPlan { args: ["-f", "ba/b"], post: Option.Some(YtdlpPost { conversion, kbps }) })
+}
+
+priv fn ytdlp_mute_plan(filter: str, can_merge: bool) -> Option<YtdlpPlan> {
+    if !can_merge { return Option.None }
+    Option.Some(YtdlpPlan { args: ytdlp_video_only(filter), post: Option.Some(YtdlpPost { conversion: Conversion.Mute }) })
+}
+
+/// Rust's `str::parse::<u32>`: digits, with one leading `+` allowed.
+priv fn ytdlp_parse_u32(text: str) -> Option<u32> {
+    let digits = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.len == 0 { return Option.None }
+    let n = 0u64
+    let raw: [u8] = digits
+    for b in raw {
+        if b < 48 || b > 57 { return Option.None }
+        n = n * 10 + (b - 48).to_u64()
+        if n > 4294967295 { return Option.None }
+    }
+    Option.Some(n.to_u32())
+}
+
+/// Letters and digits only, one to `most` of them.
+priv fn ytdlp_alphanumeric(text: str, most: u64) -> bool {
+    if text.len == 0 || text.len > most { return false }
+    let raw: [u8] = text
+    for b in raw {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+    }
+    true
+}
+
+/// What to run for one of the IDs offering produces. None for an unknown ID or one that needs
+/// FFmpeg when it isn't configured.
+pub fn ytdlp_plan(id: str, can_merge: bool) -> Option<YtdlpPlan> {
+    let id = ytdlp_strip_item(id)?
+    if !id.starts_with("ytdlp-") { return Option.None }
+    let choice = id[6..].clone()
+    match choice {
+        "quick-original" => return Option.Some(YtdlpPlan { args: ["-f", "ba"] }),
+        "quick-mp3" => return ytdlp_audio_then(Conversion.Mp3, Option.Some(128), can_merge),
+        // A save with no format chosen: yt-dlp finds the video and its best format in the same run.
+        "best" | "quick-video" => return Option.Some(YtdlpPlan { args: ytdlp_joined("", can_merge, "mp4") }),
+        "best-mute" | "mute" => return ytdlp_mute_plan("", can_merge),
+        "audio" => return Option.Some(YtdlpPlan { args: ["-f", "ba/b"] }),
+        "mp3" => return ytdlp_audio_then(Conversion.Mp3, Option.Some(YTDLP_DEFAULT_MP3_KBPS), can_merge),
+        "wav" => return ytdlp_audio_then(Conversion.Wav, Option.None, can_merge),
+        "flac" => return ytdlp_audio_then(Conversion.Flac, Option.None, can_merge),
+        "opus" => return ytdlp_audio_then(Conversion.Opus, Option.None, can_merge),
+        _ => {},
+    }
+    if choice.starts_with("mp3-") {
+        let kbps = ytdlp_parse_u32(choice[4..])?
+        for i in 0..YTDLP_MP3_KBPS.len() {
+            if YTDLP_MP3_KBPS[i] == kbps { return ytdlp_audio_then(Conversion.Mp3, Option.Some(kbps), can_merge) }
+        }
+        return Option.None
+    }
+    if choice.starts_with("audio-") {
+        let ext = choice[6..].clone()
+        // It becomes part of yt-dlp's selection, so nothing but a plain extension may.
+        if !ytdlp_alphanumeric(ext, 5) { return Option.None }
+        return Option.Some(YtdlpPlan { args: ["-f", "ba[ext=$ext]/ba/b[ext=$ext]"] })
+    }
+    let digits = ""
+    let variant = ""
+    if choice.contains("p-") {
+        let cut = choice.split_once("p-") ?? return Option.None
+        digits = cut.before.clone()
+        variant = cut.after.clone()
+        if variant == "" { return Option.None }
+    } else {
+        if !choice.ends_with("p") { return Option.None }
+        digits = choice[0..choice.len - 1].clone()
+    }
+    let height = ytdlp_parse_u32(digits)?
+    if height < 1 || height > YTDLP_MAX_HEIGHT { return Option.None }
+    let filter = "[height<=$height]"
+    match variant {
+        "" => Option.Some(YtdlpPlan { args: ytdlp_joined(filter, can_merge, "mp4") }),
+        "mute" => ytdlp_mute_plan(filter, can_merge),
+        // Matroska holds any codec pair; Pawket re-encodes it to H.264/AAC.
+        "h264" => {
+            if !can_merge { return Option.None }
+            Option.Some(YtdlpPlan { args: ytdlp_joined(filter, true, "mkv"), post: Option.Some(YtdlpPost { conversion: Conversion.Mp4 }) })
+        },
+        _ => Option.None,
+    }
+}
+
+/// `ytdlp-item-<n>-<choice>` becomes `ytdlp-<choice>`; other IDs pass through. None when an item ID
+/// is malformed.
+priv fn ytdlp_strip_item(id: str) -> Option<str> {
+    if !id.starts_with(YTDLP_ITEM_PREFIX) { return Option.Some(id.clone()) }
+    let cut = id[YTDLP_ITEM_PREFIX.len..].split_once("-") ?? return Option.None
+    let _ = ytdlp_parse_u32(cut.before)?
+    Option.Some("ytdlp-${cut.after}")
+}
+
+/// True when the format belongs to a playlist entry rather than the page.
+pub fn ytdlp_is_item(id: str) -> bool { id.starts_with(YTDLP_ITEM_PREFIX) }
+
+// ---- Tests ----
+
+const YTDLP_BOTH: YtdlpAbilities = YtdlpAbilities { merge: true, opus: true }
+
+priv fn ytdlp_test_track(height: Option<u32>, h264: bool, has_audio: Option<bool>) -> YtdlpTrack {
+    let picture = height is .Some(_)
+    YtdlpTrack {
+        height,
+        has_video: picture,
+        audio_only: !picture,
+        has_audio,
+        h264,
+        extension: Option.Some(if picture { "mp4" } else { "m4a" }),
+        audio_rate: if picture { 0.0 } else { 129.8 },
+    }
+}
+
+priv fn ytdlp_ids(formats: Vec<MediaFormat>) -> str {
+    let all = ""
+    for f in formats { if all.len > 0 { all.push(" ") }; all.push(f.id) }
+    all
+}
+
+priv fn ytdlp_choice_of(formats: Vec<MediaFormat>, id: str) -> Choice {
+    for f in formats { if f.id == id && f.choice is .Some(c) { return c.clone() } }
+    Choice { mode: MediaKind.Image }
+}
+
+test "every height has sound, mute and a plays everywhere choice" {
+    let tracks: Vec<YtdlpTrack> = [
+        ytdlp_test_track(Option.Some(2160), false, Option.Some(false)),
+        ytdlp_test_track(Option.Some(1080), true, Option.Some(false)),
+        ytdlp_test_track(Option.None, false, Option.Some(true)),
+    ]
+    let formats = ytdlp_single(ytdlp_blank_format(), tracks, YTDLP_BOTH)
+    assert ytdlp_ids(formats) == "ytdlp-2160p ytdlp-2160p-mute ytdlp-2160p-h264 ytdlp-1080p ytdlp-1080p-mute ytdlp-audio-m4a ytdlp-mp3-320 ytdlp-mp3 ytdlp-mp3-128 ytdlp-wav ytdlp-flac ytdlp-opus"
+    assert ytdlp_choice_of(formats, "ytdlp-2160p") == Choice.video(Option.Some(2160), true, false)
+    assert ytdlp_choice_of(formats, "ytdlp-2160p-h264") == Choice.video(Option.Some(2160), true, true)
+    assert ytdlp_choice_of(formats, "ytdlp-1080p") == Choice.video(Option.Some(1080), true, true)
+    assert ytdlp_choice_of(formats, "ytdlp-1080p-mute") == Choice.video(Option.Some(1080), false, true)
+    assert ytdlp_choice_of(formats, "ytdlp-mp3-320") == Choice.audio(AudioFormat.Mp3, Option.Some(320))
+    assert ytdlp_choice_of(formats, "ytdlp-audio-m4a").audio == Option.Some(AudioFormat.Original)
+}
+
+test "without ffmpeg only files with sound and the original audio" {
+    let tracks: Vec<YtdlpTrack> = [
+        ytdlp_test_track(Option.Some(360), true, Option.Some(true)),
+        ytdlp_test_track(Option.Some(1080), true, Option.Some(false)),
+        ytdlp_test_track(Option.None, false, Option.Some(true)),
+    ]
+    assert ytdlp_ids(ytdlp_single(ytdlp_blank_format(), tracks, YtdlpAbilities {})) == "ytdlp-360p ytdlp-audio-m4a"
+}
+
+test "opus is left out when ffmpeg lacks it" {
+    let tracks: Vec<YtdlpTrack> = [ytdlp_test_track(Option.None, false, Option.Some(true))]
+    let ids = ytdlp_ids(ytdlp_single(ytdlp_blank_format(), tracks, YtdlpAbilities { merge: true }))
+    assert !ids.contains("ytdlp-opus")
+    assert ids.contains("ytdlp-flac")
+}
+
+test "sources without heights get best and best without sound" {
+    let tracks: Vec<YtdlpTrack> = [YtdlpTrack { extension: Option.Some("webm") }]
+    let formats = ytdlp_single(ytdlp_blank_format(), tracks, YTDLP_BOTH)
+    assert formats[0].id == "ytdlp-best"
+    assert formats[1].id == "ytdlp-best-mute"
+    let plain = ytdlp_single(ytdlp_blank_format(), tracks, YtdlpAbilities {})
+    assert ytdlp_ids(plain) == "ytdlp-best"
+    assert plain[0].extension == "webm"
+}
+
+test "playlist entries offer video, mute and every audio format" {
+    let entry = YtdlpEntry { url: "https://www.youtube.com/watch?v=MMxFDaIOHsE", title: "First", duration_ms: Option.Some(1000) }
+    let formats = ytdlp_playlist_item(3, entry, YTDLP_BOTH)
+    assert ytdlp_ids(formats) == "ytdlp-item-3-best ytdlp-item-3-mute ytdlp-item-3-audio ytdlp-item-3-mp3-320 ytdlp-item-3-mp3 ytdlp-item-3-mp3-128 ytdlp-item-3-wav ytdlp-item-3-flac ytdlp-item-3-opus"
+    for f in formats {
+        assert f.item == Option.Some(3) && f.url == entry.url
+        assert f.label == Option.Some("3. First")
+    }
+    assert ytdlp_ids(ytdlp_playlist_item(1, entry, YtdlpAbilities {})) == "ytdlp-item-1-best"
+}
+
+priv fn ytdlp_joined_words(words: Vec<str>) -> str {
+    let all = ""
+    for i in 0..words.len() { if i > 0 { all.push(" ") }; all.push(words[i]) }
+    all
+}
+
+priv fn ytdlp_args_of(id: str, can_merge: bool) -> str {
+    match ytdlp_plan(id, can_merge) {
+        .Some(plan) => ytdlp_joined_words(plan.args),
+        .None => "refused",
+    }
+}
+
+priv fn ytdlp_post_of(id: str) -> Option<YtdlpPost> {
+    match ytdlp_plan(id, true) { .Some(plan) => plan.post, .None => Option.None }
+}
+
+test "a quick video asks yt-dlp for what best asks" {
+    for can_merge in [true, false] {
+        assert ytdlp_args_of("ytdlp-quick-video", can_merge) == ytdlp_args_of("ytdlp-best", can_merge)
+        assert ytdlp_args_of("ytdlp-best", can_merge) != "refused"
+    }
+    assert ytdlp_post_of("ytdlp-quick-video") is .None
+}
+
+test "video choices join, strip or re-encode" {
+    assert ytdlp_args_of("ytdlp-1080p", true) == "-f bv*[height<=1080]+ba/b[height<=1080] -S res,vcodec:h264,acodec:aac --merge-output-format mp4"
+    assert ytdlp_post_of("ytdlp-1080p") is .None
+    assert ytdlp_args_of("ytdlp-720p-mute", true) == "-f bv[height<=720]/bv*[height<=720]/b[height<=720] -S res,vcodec:h264,acodec:aac"
+    assert ytdlp_post_of("ytdlp-720p-mute") == Option.Some(YtdlpPost { conversion: Conversion.Mute })
+    assert ytdlp_args_of("ytdlp-2160p-h264", true).ends_with("--merge-output-format mkv")
+    assert ytdlp_post_of("ytdlp-2160p-h264") == Option.Some(YtdlpPost { conversion: Conversion.Mp4 })
+    assert ytdlp_args_of("ytdlp-360p", false) == "-f b[height<=360]"
+}
+
+test "audio choices download best audio then convert" {
+    assert ytdlp_plan("ytdlp-quick-mp3", true) == ytdlp_plan("ytdlp-mp3-128", true)
+    assert ytdlp_plan("ytdlp-quick-mp3", false) is .None
+    assert ytdlp_args_of("ytdlp-quick-original", false) == "-f ba"
+    assert ytdlp_post_of("ytdlp-quick-original") is .None
+    assert ytdlp_post_of("ytdlp-mp3") == Option.Some(YtdlpPost { conversion: Conversion.Mp3, kbps: Option.Some(192) })
+    assert ytdlp_post_of("ytdlp-mp3-320") == Option.Some(YtdlpPost { conversion: Conversion.Mp3, kbps: Option.Some(320) })
+    assert ytdlp_post_of("ytdlp-flac") == Option.Some(YtdlpPost { conversion: Conversion.Flac })
+    assert ytdlp_post_of("ytdlp-item-4-opus") == Option.Some(YtdlpPost { conversion: Conversion.Opus })
+    assert ytdlp_args_of("ytdlp-item-4-audio", false) == "-f ba/b"
+    // The last choice covers audio files whose codec yt-dlp doesn't state, which its `ba` never
+    // selects (Wikimedia's audio pages).
+    assert ytdlp_args_of("ytdlp-audio-m4a", false) == "-f ba[ext=m4a]/ba/b[ext=m4a]"
+    assert ytdlp_args_of("ytdlp-item-7-best", false) == "-f b"
+}
+
+test "unknown IDs, and choices that need ffmpeg without it, are refused" {
+    for bad in ["ytdlp-mp3-256", "ytdlp-audio-m4a]/b", "ytdlp-0p", "ytdlp-99999p", "ytdlp-1080p-hdr", "ytdlp-1080p-", "youtube-18",
+        "ytdlp-item-x-best", "ytdlp-item-3", "ytdlp-", "ytdlp-99999999999999999999999p", "ytdlp-audio-日本"] {
+        std.test.assert_msg(ytdlp_plan(bad, true) is .None, "accepted $bad")
+    }
+    for id in ["ytdlp-mp3", "ytdlp-wav", "ytdlp-1080p-mute", "ytdlp-1080p-h264", "ytdlp-item-2-mute"] {
+        std.test.assert_msg(ytdlp_plan(id, false) is .None, id)
+    }
+    assert ytdlp_is_item("ytdlp-item-2-best") && !ytdlp_is_item("ytdlp-best")
+}

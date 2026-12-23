@@ -1,0 +1,311 @@
+/// The few MP4 boxes the engine reads or changes: what an init section says about its tracks,
+/// and each fragment's start time (`tfdt`) and length.
+namespace pawket_blood
+
+/// A box's type, and where its body starts and ends in the data searched.
+@derive(Copy)
+priv struct HlsBox { kind: u32, body: u64, end: u64 }
+
+/// A track as an init section describes it. Two init sections with equal tracks describe streams
+/// that can follow each other in one file.
+@derive(Eq, Show)
+priv struct HlsMp4Track {
+    id: u32,
+    timescale: u32,
+    is_video: bool,
+    /// Its `stsd`: codec, picture size, parameter sets.
+    description: Vec<u8>,
+    /// Its `trex`: defaults its fragments rely on.
+    defaults: Vec<u8>,
+}
+
+/// Version and flags, track ID, description index, then the duration.
+priv fn HlsMp4Track.default_duration(t: HlsMp4Track) -> u32 { hls_u32_at(t.defaults, 12) ?? 0 }
+
+/// When one fragment's samples of one track start, and how long they last, in the track's
+/// timescale.
+@derive(Copy, Eq, Show)
+priv struct HlsFragment {
+    track: u64,
+    start: u64,
+    ticks: u64,
+    /// Where its `tfdt` keeps the start, and whether in 64 bits.
+    place: u64,
+    wide: bool,
+}
+
+/// A box's type as the number its four letters make.
+priv fn hls_kind(name: str) -> u32 {
+    (name.byte(0).to_u32() << 24) | (name.byte(1).to_u32() << 16) | (name.byte(2).to_u32() << 8) | name.byte(3).to_u32()
+}
+
+/// Whether data starts like an MP4 file, init section or media segment.
+priv fn hls_mp4_is(data: [u8]) -> bool {
+    let kind = hls_u32_at(data, 4) ?? return false
+    for known in ["ftyp", "styp", "moov", "moof", "sidx", "emsg", "prft", "mdat", "free"] {
+        if kind == hls_kind(known) { return true }
+    }
+    false
+}
+
+/// The boxes in `data[from..to]`, one level deep. None when they don't fit.
+priv fn hls_boxes(data: [u8], from: u64, to: u64) -> Option<Vec<HlsBox>> {
+    let found: Vec<HlsBox> = []
+    let at = from
+    while at + 8 <= to {
+        let kind = hls_u32_at(data, at + 4)?
+        let size = hls_u32_at(data, at)?.to_u64()
+        let header: u64 = 8
+        if size == 0 {
+            size = to - at
+        } else if size == 1 {
+            size = hls_u64_at(data, at + 8)?
+            header = 16
+        }
+        if size < header || size > to - at { return .None }
+        found.push(HlsBox { kind, body: at + header, end: at + size })
+        at += size
+    }
+    .Some(found)
+}
+
+priv fn hls_children(data: [u8], parent: HlsBox, kind: str) -> Option<Vec<HlsBox>> {
+    let wanted = hls_kind(kind)
+    let found = hls_boxes(data, parent.body, parent.end)?
+    found.retain { b => b.kind == wanted }
+    .Some(found)
+}
+
+/// The box down `path`, box types with a `/` between them.
+priv fn hls_child(data: [u8], parent: HlsBox, path: str) -> Option<HlsBox> {
+    let at = parent
+    for kind in path.split("/") {
+        let found = hls_children(data, at, kind)?
+        if found.len() == 0 { return .None }
+        at = found[0]
+    }
+    .Some(at)
+}
+
+priv fn hls_u32_at(data: [u8], at: u64) -> Option<u32> {
+    if data.len() < 4 || at > data.len() - 4 { return .None }
+    .Some((data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32())
+}
+
+priv fn hls_u64_at(data: [u8], at: u64) -> Option<u64> {
+    let high = hls_u32_at(data, at)?
+    let low = hls_u32_at(data, at + 4)?
+    .Some((high.to_u64() << 32) | low.to_u64())
+}
+
+priv fn hls_bytes_at(data: [u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    if from > to || to > data.len() { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(data[from..to])
+    .Some(out)
+}
+
+/// Where the fields after a box's version, flags and times are. A version 1 box has 64-bit
+/// creation and modification times.
+priv fn hls_after_times(data: [u8], b: HlsBox) -> Option<u64> {
+    if b.body >= data.len() { return .None }
+    .Some(b.body + if data[b.body] == 1 { 20u64 } else { 12u64 })
+}
+
+/// The tracks an init section describes.
+priv fn hls_mp4_tracks(init: [u8]) -> Option<Vec<HlsMp4Track>> {
+    let whole = HlsBox { kind: 0, body: 0, end: init.len() }
+    let moov = hls_child(init, whole, "moov")?
+    let mvex = hls_child(init, moov, "mvex")?
+    let defaults = hls_children(init, mvex, "trex")?
+    let found: Vec<HlsMp4Track> = []
+    for trak in hls_children(init, moov, "trak")? {
+        let tkhd = hls_child(init, trak, "tkhd")?
+        let mdhd = hls_child(init, trak, "mdia/mdhd")?
+        let id = hls_u32_at(init, hls_after_times(init, tkhd)?)?
+        let timescale = hls_u32_at(init, hls_after_times(init, mdhd)?)?
+        let handler = hls_child(init, trak, "mdia/hdlr")?
+        let stsd = hls_child(init, trak, "mdia/minf/stbl/stsd")?
+        let at = defaults.find_index { trex => hls_u32_at(init, trex.body + 4) == .Some(id) } ?? return .None
+        let trex = defaults[at]
+        if timescale == 0 { return .None }
+        found.push(HlsMp4Track {
+            id,
+            timescale,
+            is_video: hls_u32_at(init, handler.body + 8)? == hls_kind("vide"),
+            description: hls_bytes_at(init, stsd.body, stsd.end)?,
+            defaults: hls_bytes_at(init, trex.body, trex.end)?,
+        })
+    }
+    .Some(found)
+}
+
+/// Every fragment in a media segment, in file order.
+priv fn hls_mp4_fragments(data: [u8], tracks: Vec<HlsMp4Track>) -> Option<Vec<HlsFragment>> {
+    let found: Vec<HlsFragment> = []
+    for moof in hls_boxes(data, 0, data.len())? {
+        if moof.kind != hls_kind("moof") { continue }
+        for traf in hls_children(data, moof, "traf")? {
+            let tfhd = hls_child(data, traf, "tfhd")?
+            let flags = hls_u32_at(data, tfhd.body)? & 0x00ff_ffff
+            let id = hls_u32_at(data, tfhd.body + 4)?
+            let track = tracks.find_index { t => t.id == id }?
+            let duration_at = tfhd.body + 8 + if (flags & 1) != 0 { 8u64 } else { 0u64 } + if (flags & 2) != 0 { 4u64 } else { 0u64 }
+            let default_duration = if (flags & 8) != 0 { hls_u32_at(data, duration_at)? } else { tracks[track].default_duration() }
+            let tfdt = hls_child(data, traf, "tfdt")?
+            if tfdt.body >= data.len() { return .None }
+            let wide = data[tfdt.body] == 1
+            let start = if wide { hls_u64_at(data, tfdt.body + 4)? } else { hls_u32_at(data, tfdt.body + 4)?.to_u64() }
+            let ticks: u64 = 0
+            for trun in hls_children(data, traf, "trun")? {
+                let length = hls_run_length(data, trun, default_duration)?
+                if length > std.u64.MAX - ticks { return .None }
+                ticks += length
+            }
+            found.push(HlsFragment { track, start, ticks, place: tfdt.body + 4, wide })
+        }
+    }
+    .Some(found)
+}
+
+/// How long the samples of a `trun` last.
+priv fn hls_run_length(data: [u8], trun: HlsBox, default_duration: u32) -> Option<u64> {
+    let flags = hls_u32_at(data, trun.body)? & 0x00ff_ffff
+    let count = hls_u32_at(data, trun.body + 4)?.to_u64()
+    if (flags & 0x100) == 0 { return .Some(count * default_duration.to_u64()) }
+    let first = trun.body + 8 + if (flags & 1) != 0 { 4u64 } else { 0u64 } + if (flags & 4) != 0 { 4u64 } else { 0u64 }
+    // Duration comes first of up to four 32-bit fields per sample.
+    let stride: u64 = 0
+    for bit in 8u32..12u32 {
+        if (flags & (1u32 << bit)) != 0 { stride += 4 }
+    }
+    if first > trun.end || count * stride > trun.end - first { return .None }
+    let total: u64 = 0
+    for sample in 0..count { total += hls_u32_at(data, first + sample * stride)?.to_u64() }
+    .Some(total)
+}
+
+/// Moves fragments later, each track by its own number of ticks. False, with `data` as it was,
+/// when a start would not fit its field or come before zero.
+priv fn hls_mp4_shift(mut data: Vec<u8>, fragments: Vec<HlsFragment>, ticks: Vec<i64>) -> bool {
+    let moved: Vec<u64> = []
+    for fragment in fragments {
+        if fragment.track >= ticks.len() { return false }
+        let by = ticks[fragment.track]
+        let limit: u64 = if fragment.wide { std.u64.MAX } else { 0xffff_ffff }
+        if by < 0 {
+            let back = (-(by + 1)).to_u64() + 1
+            if back > fragment.start { return false }
+            moved.push(fragment.start - back)
+        } else {
+            if fragment.start > limit || by.to_u64() > limit - fragment.start { return false }
+            moved.push(fragment.start + by.to_u64())
+        }
+    }
+    for n in 0..fragments.len() {
+        let place = fragments[n].place
+        if fragments[n].wide { data.put_u64_be(place, moved[n]) } else { data.put_u32_be(place, moved[n].to_u32()) }
+    }
+    true
+}
+
+priv fn hls_test_box(kind: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_str(kind)
+    out.push_bytes(body)
+    out
+}
+
+priv fn hls_test_words(words: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in words { out.push_u32_be(word) }
+    out
+}
+
+priv struct HlsTestTrack { id: u32, timescale: u32, handler: str }
+
+/// An init section with these tracks, each fragment sample lasting `duration` ticks unless it
+/// says otherwise.
+priv fn hls_test_init(tracks: Vec<HlsTestTrack>, duration: u32, codec: str) -> Vec<u8> {
+    let zeros: Vec<u8> = std.Vec.zeroed_u8(100)
+    let moov = hls_test_box("mvhd", zeros)
+    let mvex: Vec<u8> = []
+    for track in tracks {
+        let tkhd = hls_test_box("tkhd", hls_test_words([0, 0, 0, track.id]))
+        let mdhd = hls_test_box("mdhd", hls_test_words([0, 0, 0, track.timescale, 0]))
+        let handler = hls_test_words([0, 0])
+        handler.push_str(track.handler)
+        let stbl = hls_test_box("stbl", hls_test_box("stsd", codec))
+        let mdia = hls_test_joined([mdhd, hls_test_box("hdlr", handler), hls_test_box("minf", stbl)])
+        moov.push_bytes(hls_test_box("trak", hls_test_joined([tkhd, hls_test_box("mdia", mdia)])))
+        mvex.push_bytes(hls_test_box("trex", hls_test_words([0, track.id, 1, duration, 0, 0])))
+    }
+    moov.push_bytes(hls_test_box("mvex", mvex))
+    hls_test_joined([hls_test_box("ftyp", "iso6"), hls_test_box("moov", moov)])
+}
+
+/// A media segment of one fragment: track, start, sample durations.
+priv fn hls_test_segment(track: u32, start: u64, wide: bool, samples: Vec<u32>) -> Vec<u8> {
+    let time = hls_test_words([if wide { 1u32 << 24 } else { 0u32 }])
+    if wide { time.push_u64_be(start) } else { time.push_u32_be(start.to_u32()) }
+    // Each sample states its duration and its size.
+    let trun = hls_test_words([0x301, samples.len().to_u32(), 0])
+    for sample in samples {
+        trun.push_u32_be(sample)
+        trun.push_u32_be(9)
+    }
+    let traf = hls_test_joined([
+        hls_test_box("tfhd", hls_test_words([0x0002_0000, track])),
+        hls_test_box("tfdt", time),
+        hls_test_box("trun", trun),
+    ])
+    let zeros: Vec<u8> = std.Vec.zeroed_u8(8)
+    let moof = hls_test_joined([hls_test_box("mfhd", zeros), hls_test_box("traf", traf)])
+    hls_test_joined([hls_test_box("styp", "msdh"), hls_test_box("moof", moof), hls_test_box("mdat", "media")])
+}
+
+priv fn hls_test_both_tracks() -> Vec<HlsTestTrack> {
+    [HlsTestTrack { id: 1, timescale: 90_000, handler: "vide" }, HlsTestTrack { id: 2, timescale: 48_000, handler: "soun" }]
+}
+
+test "hls mp4: init sections describe tracks and equal ones can follow each other" {
+    let found = hls_mp4_tracks(hls_test_init(hls_test_both_tracks(), 1024, "avc1")) ?? []
+    assert found.len() == 2
+    assert found[0].id == 1 && found[0].timescale == 90_000 && found[0].is_video && found[0].default_duration() == 1024
+    assert found[1].id == 2 && found[1].timescale == 48_000 && !found[1].is_video && found[1].default_duration() == 1024
+    let other = hls_mp4_tracks(hls_test_init(hls_test_both_tracks(), 1024, "hvc1")) ?? []
+    assert other.len() == 2 && other != found
+    assert hls_mp4_tracks("not an init section") is .None
+}
+
+test "hls mp4: fragments know their length and move by their own track" {
+    let tracks = hls_mp4_tracks(hls_test_init(hls_test_both_tracks(), 1024, "")) ?? []
+    let data = hls_test_joined([
+        hls_test_segment(1, 9_000, true, [3_000, 3_000, 1_500]),
+        hls_test_segment(2, 4_800, false, [1_024, 1_024]),
+    ])
+    let found = hls_mp4_fragments(data, tracks) ?? []
+    assert found.len() == 2
+    assert found[0].track == 0 && found[0].start == 9_000 && found[0].ticks == 7_500
+    assert found[1].track == 1 && found[1].start == 4_800 && found[1].ticks == 2_048
+    assert hls_mp4_shift(mut data, found, [90_000, 48_000])
+    let moved = hls_mp4_fragments(data, tracks) ?? []
+    assert moved.len() == 2 && moved[0].start == 99_000 && moved[1].start == 52_800
+    // Never before zero, and never half done.
+    let before = data.clone()
+    assert !hls_mp4_shift(mut data, moved, [1, -90_000])
+    assert data == before
+}
+
+test "hls mp4: broken boxes are refused" {
+    let tracks = hls_mp4_tracks(hls_test_init([HlsTestTrack { id: 1, timescale: 1_000, handler: "vide" }], 10, "")) ?? []
+    assert tracks.len() == 1
+    let whole = hls_test_segment(1, 5, false, [10, 10])
+    for length in 0..whole.len() { let _ = hls_mp4_fragments(whole.view_of()[0..length], tracks) }
+    let lying = hls_test_segment(1, 5, false, [10])
+    let count: u64 = 0
+    while hls_u32_at(lying, count) != .Some(hls_kind("trun")) { count += 1 }
+    lying.put_u32_be(count + 8, std.u32.MAX)
+    assert hls_mp4_fragments(lying, tracks) is .None
+}

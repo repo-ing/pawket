@@ -1,0 +1,94 @@
+/// What a segment holds, told from its first bytes, so an error page sent as media is caught and
+/// the saved file gets the right name.
+namespace pawket_blood
+
+/// `Audio` is bare AAC, MP3 or AC-3 frames, maybe after an ID3 tag.
+@derive(Copy, Eq, Show, std.Json)
+priv enum HlsContainer { Ts, Mp4, Audio }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct HlsContents {
+    container: HlsContainer,
+    video: bool,
+    /// The sound is MP3, which belongs in an `.mp3` rather than an MP4.
+    mp3: bool,
+}
+
+priv fn hls_container(data: [u8]) -> Option<HlsContainer> {
+    if hls_ts_is(data) {
+        .Some(.Ts)
+    } else if hls_mp4_is(data) {
+        .Some(.Mp4)
+    } else if hls_has_tag(data) || hls_is_audio_frame(data) {
+        .Some(.Audio)
+    } else {
+        .None
+    }
+}
+
+priv fn hls_has_tag(data: [u8]) -> bool { data.len() >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3' }
+
+/// An AAC (ADTS), MP3 or AC-3 frame.
+priv fn hls_is_audio_frame(data: [u8]) -> bool {
+    if data.len() < 2 { return false }
+    (data[0] == 0xff && (data[1] & 0xe0) == 0xe0) || (data[0] == 0x0b && data[1] == 0x77)
+}
+
+/// MPEG audio layer III; ADTS has the same sync bits but says layer 0.
+priv fn hls_is_mp3_frame(data: [u8]) -> bool {
+    hls_is_audio_frame(data) && data[0] == 0xff && (data[1] & 0x06) == 0x02
+}
+
+/// Where the data after an ID3 tag starts.
+priv fn hls_after_tag(data: [u8]) -> u64 {
+    if data.len() < 10 || !hls_has_tag(data) { return 0 }
+    let size: u64 = 0
+    for at in 6..10 { size = (size << 7) | (data[at] & 0x7f).to_u64() }
+    if 10 + size > data.len() { data.len() } else { 10 + size }
+}
+
+/// Looks at a segment, and at the init section for the first one.
+priv fn hls_contents_of(data: [u8], init: Option<Vec<u8>>) -> HlsContents fails { PawketError } {
+    let container = hls_container(data) ?? fail PawketError.NotMedia
+    let video = false
+    let mp3 = false
+    match container {
+        .Ts => {
+            video = hls_ts_has_video(data)
+            if hls_ts_first_sound(data) is .Some(sound) { mp3 = hls_is_mp3_frame(data[sound.0..sound.1]) }
+        },
+        // Without an init section to say, assume the usual.
+        .Mp4 => {
+            let tracks: Option<Vec<HlsMp4Track>> = if init is .Some(section) { hls_mp4_tracks(section) } else { .None }
+            video = if tracks is .Some(found) { found.any({ t => t.is_video }) } else { true }
+        },
+        .Audio => mp3 = hls_is_mp3_frame(data[hls_after_tag(data)..]),
+    }
+    HlsContents { container, video, mp3: mp3 && !video }
+}
+
+test "hls sniff: tells media from pages and video from sound" {
+    let mp3_frame: Vec<u8> = [0xff, 0xfb, 0x90, 0x00]
+    let both = hls_test_joined([
+        hls_test_packet(256, 0xe0, 0, .None, "picture"),
+        hls_test_packet(257, 0xc0, 0, .None, HLS_TEST_AAC),
+    ])
+    assert hls_contents_of(both, .None)? == HlsContents { container: .Ts, video: true, mp3: false }
+    assert hls_contents_of(hls_test_packet(257, 0xc0, 0, .None, HLS_TEST_AAC), .None)? == HlsContents { container: .Ts, video: false, mp3: false }
+    assert hls_contents_of(hls_test_packet(257, 0xc0, 0, .None, mp3_frame), .None)? == HlsContents { container: .Ts, video: false, mp3: true }
+    let tagged: Vec<u8> = b"ID3\x04\x00\x00\x00\x00\x00\x02xx"
+    tagged.push_bytes(mp3_frame)
+    assert hls_contents_of(tagged, .None)?.mp3
+    assert !hls_contents_of(HLS_TEST_AAC, .None)?.mp3
+    for page in ["<html>", "{\"error\":1}", "", "#EXTM3U\n"] {
+        let refused = try { let _ = hls_contents_of(page, .None)?; false } catch { e => e is PawketError.NotMedia }
+        assert refused
+    }
+}
+
+test "hls sniff: an init section says whether there is a picture" {
+    let sound = hls_test_init([HlsTestTrack { id: 1, timescale: 48_000, handler: "soun" }], 1024, "mp4a")
+    let data = hls_test_segment(1, 0, true, [1024])
+    assert !hls_contents_of(data, .Some(sound))?.video
+    assert hls_contents_of(data, .None)?.video
+}

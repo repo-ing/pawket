@@ -1,0 +1,68 @@
+/// Which links Pawket opens: public https sites on the usual port, nothing else.
+namespace pawket_blood
+
+priv fn blocked_name(host: str) -> bool {
+    for suffix in ["localhost", "local", "internal", "invalid", "test", "example", "onion", "home.arpa"] {
+        if host == suffix || host.ends_with(".$suffix") { return true }
+    }
+    false
+}
+
+/// True for an address on the public internet. Stricter than `http.is_private` about IPv6: only
+/// global unicast (2000::/3) counts, without documentation space and the transition mechanisms that
+/// can carry an otherwise blocked IPv4 address.
+pub fn is_public_address(address: str) -> bool {
+    if http.is_private(address) { return false }
+    match http.parse_ip(address) {
+        Option.Some { value: http.Ip.V4 { .. } } => true,
+        Option.Some { value: http.Ip.V6 { hi, .. } } => {
+            let first = hi >> 48
+            let second = (hi >> 32) & 65535
+            (first & 57344) == 8192
+                && first != 8194
+                && !(first == 8193 && (second < 512 || second == 3512))
+                && !(first == 16383 && (second & 61440) == 0)
+        },
+        .None => false,
+    }
+}
+
+/// Checks a link's spelling and any address written in it. Names are looked up and checked again
+/// when connecting.
+pub fn validate_url(input: str) -> std.url.Url fails { PawketError } {
+    let text = input.trim()
+    if text.len == 0 || text.len > 8192 { fail PawketError.InvalidUrl }
+    let raw: [u8] = text
+    for b in raw {
+        if b < 32 || b == 127 { fail PawketError.InvalidUrl }
+    }
+    let url = try { std.url.parse(text)? } catch { std.Malformed { .. } => fail PawketError.InvalidUrl }
+    if url.scheme != "https" || url.host.len == 0 || url.userinfo.len > 0 { fail PawketError.InvalidUrl }
+    if url.port is .Some(_) { fail PawketError.BlockedAddress }
+    let host = if url.host.ends_with(".") { url.host[0..url.host.len - 1].clone() } else { url.host.clone() }
+    let bare = if host.starts_with("[") { host[1..host.len - 1].clone() } else { host.clone() }
+    match http.parse_ip(bare) {
+        .Some(_) => { if !is_public_address(bare) { fail PawketError.BlockedAddress } },
+        .None => { if blocked_name(host) || !host.contains(".") { fail PawketError.BlockedAddress } },
+    }
+    // No server is ever sent the `#...` part, and two links that differ only there are the same.
+    let hash = url.text.find("#") ?? return url
+    std.url.parse(url.text[0..hash]) ?? fail PawketError.InvalidUrl
+}
+
+test "ordinary links pass" {
+    let url = validate_url("https://upload.wikimedia.org/a/b.webm?x=1")?
+    assert url.host == "upload.wikimedia.org"
+    let marked = validate_url("https://a.com/x?y=1#t=5")?
+    assert marked.text == "https://a.com/x?y=1" && marked.fragment is .None
+}
+
+test "links that aren't public https are refused" {
+    for bad in ["http://a.com/x", "ftp://a.com/x", "nope", "", "https://user:pw@a.com/", "https://a.com:8443/x",
+        "https://127.0.0.1/x", "https://10.1.2.3/", "https://169.254.169.254/latest", "https://[::1]/", "https://localhost/x",
+        "https://printer.local/", "https://a.internal/", "https://2130706433/", "https://0x7f.1/", "https://intranet/",
+        "https://[2002:a00:1::1]/", "https://[3fff::1]/", "https://[5f00::1]/", "https://[4000::1]/", "https://[fe80::1]/", "https://[::ffff:8.8.8.8]/"] {
+        let passed = try { let _ = validate_url(bad)?; true } catch { _ => false }
+        std.test.assert_msg(!passed, bad)
+    }
+}

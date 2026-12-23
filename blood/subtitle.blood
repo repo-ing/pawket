@@ -1,0 +1,390 @@
+/// WebVTT and SRT text, read into timed segments.
+///
+/// Captions are a site's text: every number is bounded, unknown markup is kept as text rather than
+/// guessed at, and the file is read lazily so a page of transcript never needs the whole file in
+/// segments.
+namespace pawket_blood
+
+/// The most text one page of transcript carries, in bytes.
+pub const MAX_TRANSCRIPT_BYTES: u64 = 60_000
+/// The most segments one page of transcript carries.
+pub const MAX_SEGMENTS: u64 = 2_000
+/// Digits allowed in one part of a timestamp: bounds the arithmetic.
+const SUBTITLE_TIME_DIGITS: u64 = 9
+/// Longest `&name;` entity read.
+const SUBTITLE_ENTITY_BYTES: u64 = 10
+
+/// One page of a transcript, from the first segment starting at `from_ms`.
+pub fn subtitle_transcript(track: CaptionTrack, data: str, from_ms: u64) -> Transcript {
+    let text = data.replace("\r\n", "\n").replace("\r", "\n")
+    let kept: Vec<Segment> = Vec.new()
+    let bytes = 0u64
+    let next_from_ms: Option<u64> = Option.None
+    let reader = subtitle_reader(track.automatic)
+    while subtitle_next(text, mut reader) is .Some(segment) {
+        if segment.start_ms < from_ms { continue }
+        let size = segment.text.len + 1
+        if kept.len() < MAX_SEGMENTS && bytes + size <= MAX_TRANSCRIPT_BYTES {
+            bytes += size
+            kept.push(segment.clone())
+            continue
+        }
+        if kept.len() == 0 {
+            // One cue longer than a page: keep its start rather than nothing.
+            next_from_ms = Option.Some(segment.start_ms + 1)
+            let end = segment.text.floor_char_boundary(std.num.min(segment.text.len, MAX_TRANSCRIPT_BYTES))
+            kept.push(Segment { start_ms: segment.start_ms, end_ms: segment.end_ms, text: segment.text[0..end].clone() })
+        } else {
+            next_from_ms = Option.Some(segment.start_ms)
+        }
+        break
+    }
+    let all = ""
+    for i in 0..kept.len() {
+        if i > 0 { all.push("\n") }
+        all.push(kept[i].text)
+    }
+    Transcript {
+        lang: track.lang.clone(),
+        automatic: track.automatic,
+        text: all,
+        segments: kept,
+        truncated: next_from_ms is .Some(_),
+        next_from_ms,
+    }
+}
+
+/// Every segment of a caption file, in order of time.
+pub fn subtitle_every_segment(track: CaptionTrack, data: str) -> Vec<Segment> {
+    let text = data.replace("\r\n", "\n").replace("\r", "\n")
+    let found: Vec<Segment> = Vec.new()
+    let reader = subtitle_reader(track.automatic)
+    while subtitle_next(text, mut reader) is .Some(segment) { found.push(segment.clone()) }
+    // Stable, so segments that share a start keep the file's order.
+    found.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    found
+}
+
+/// How far into a file reading is. For automatic captions (`rolling`), a cue that follows straight
+/// on from the previous one drops the lines it repeats: that is how rolling captions show each line
+/// twice. Uploaded captions keep every line, so a chorus or a repeated "No." stays.
+priv struct SubtitleReader {
+    at: u64,
+    rolling: bool,
+    /// When the last cue with text ended, and its lines.
+    until_ms: u64,
+    shown: std.BTreeSet<str>,
+}
+
+priv fn subtitle_reader(rolling: bool) -> SubtitleReader {
+    SubtitleReader { at: 0, rolling, until_ms: 0, shown: std.BTreeSet.new<str>() }
+}
+
+/// The next segment with something new to say. `data` has `\n` line ends.
+priv fn subtitle_next(data: str, mut reader: SubtitleReader) -> Option<Segment> {
+    loop {
+        let cue = subtitle_cue(data, mut reader.at)?
+        let follows_on = reader.rolling && cue.start_ms <= reader.until_ms
+        let text = ""
+        let lines: Vec<str> = Vec.new()
+        for raw in cue.lines {
+            let line = subtitle_clean_line(raw)
+            if line.len == 0 { continue }
+            if !(follows_on && reader.shown.contains(line)) {
+                if text.len > 0 { text.push(" ") }
+                text.push(line)
+            }
+            if reader.rolling { lines.push(line) }
+        }
+        if lines.len() > 0 {
+            reader.until_ms = cue.end_ms
+            reader.shown = std.BTreeSet.new<str>()
+            for line in lines { let _ = reader.shown.insert(line.clone()) }
+        }
+        if text.len > 0 {
+            return Option.Some(Segment { start_ms: cue.start_ms, end_ms: cue.end_ms, text })
+        }
+    }
+}
+
+priv struct SubtitleCue { start_ms: u64, end_ms: u64, lines: Vec<str> }
+
+/// The next cue of WebVTT or SRT from byte `at` on, read one block at a time. Blocks are separated
+/// by lines that are blank or only spaces. A block's text is what follows its timing line; ids,
+/// NOTE, STYLE and REGION blocks have no timing and are skipped.
+priv fn subtitle_cue(data: str, mut at: u64) -> Option<SubtitleCue> {
+    let lines: Vec<str> = Vec.new()
+    let times: Option<(u64, u64)> = Option.None
+    // Whether this block had its timing line, and whether that could be read.
+    let timed = false
+    while at < data.len {
+        let end = data.find_from("\n", at) ?? data.len
+        let line: view str = data[at..end]
+        at = std.num.min(end + 1, data.len)
+        if pages_trim(line).len == 0 {
+            if times is .Some(t) { return Option.Some(SubtitleCue { start_ms: t.0, end_ms: t.1, lines }) }
+            timed = false
+        } else if times is .Some(_) {
+            lines.push(line.to_owned())
+        } else if !timed && line.contains("-->") {
+            timed = true
+            times = subtitle_timing(line)
+        }
+    }
+    let t = times?
+    Option.Some(SubtitleCue { start_ms: t.0, end_ms: t.1, lines })
+}
+
+/// `00:01:02.500 --> 00:01:04.000 align:start` (or SRT's commas).
+priv fn subtitle_timing(line: str) -> Option<(u64, u64)> {
+    let arrow = line.find("-->") ?? return Option.None
+    let rest = pages_trim(line[arrow + 3..line.len])
+    let end = 0u64
+    while end < rest.len {
+        let c = rest.decode_char(end)
+        if std.text.is_whitespace(c.c) { break }
+        end += c.len
+    }
+    let start_ms = subtitle_timestamp(pages_trim(line[0..arrow]))?
+    let end_ms = subtitle_timestamp(rest[0..end])?
+    Option.Some((start_ms, end_ms))
+}
+
+/// A run of digits, few enough of them that the sums can't overflow.
+priv fn subtitle_number(part: str) -> Option<u64> {
+    if part.len == 0 || part.len > SUBTITLE_TIME_DIGITS { return Option.None }
+    let raw: [u8] = part
+    let n = 0u64
+    for b in raw {
+        if b < '0' || b > '9' { return Option.None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    Option.Some(n)
+}
+
+/// `mm:ss.ttt` or `hh:mm:ss.ttt`, digits only.
+priv fn subtitle_timestamp(text: str) -> Option<u64> {
+    let raw: [u8] = text
+    let dot = 0u64
+    while dot < raw.len && raw[dot] != '.' && raw[dot] != ',' { dot += 1 }
+    let seconds = 0u64
+    let parts = 0u64
+    let from = 0u64
+    for i in 0..dot + 1 {
+        if i < dot && raw[i] != ':' { continue }
+        parts += 1
+        if parts > 3 { return Option.None }
+        seconds = seconds * 60 + subtitle_number(text[from..i])?
+        from = i + 1
+    }
+    if parts < 2 { return Option.None }
+    let millis = 0u64
+    if dot < raw.len {
+        let fraction: view str = text[dot + 1..text.len]
+        let _ = subtitle_number(fraction)?
+        let digits: [u8] = fraction
+        for i in 0..3 { millis = millis * 10 + (if i < digits.len { (digits[i] - '0').to_u64() } else { 0 }) }
+    }
+    Option.Some(seconds * 1000 + millis)
+}
+
+/// A caption line without markup or extra spaces. `<` starts a tag only when a tag can follow
+/// (`<i>`, `</c>`, `<00:00:01.000>`, `<v Name>`); a bare `<`, as in "a < b", is text.
+priv fn subtitle_clean_line(line: str) -> str {
+    let raw: [u8] = line
+    let out = ""
+    let from = 0u64
+    // The next `>` at or after the place being read; looked for once per `>`, however many `<`.
+    let close = 0u64
+    while from < raw.len {
+        let open = std.bytes.find_byte(raw, from, raw.len, '<')
+        if open == raw.len { break }
+        out.push(line[from..open])
+        from = open + 1
+        let next = if from < raw.len { raw[from] } else { 0u8 }
+        let starts_tag = (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z')
+            || (next >= 'A' && next <= 'Z') || next == '/' || next == '.'
+        if close < from { close = std.bytes.find_byte(raw, from, raw.len, '>') }
+        if starts_tag && close < raw.len {
+            from = close + 1
+        } else {
+            out.push("<")
+        }
+    }
+    out.push(line[from..line.len])
+    pages_squash(subtitle_decode_entities(out))
+}
+
+/// Named and numeric entities, in one pass so `&amp;lt;` stays `&lt;`. Direction marks are dropped;
+/// unknown entities are kept as written.
+priv fn subtitle_decode_entities(text: str) -> str {
+    let raw: [u8] = text
+    let out = ""
+    let from = 0u64
+    while from < raw.len {
+        let mark = std.bytes.find_byte(raw, from, raw.len, '&')
+        if mark == raw.len { break }
+        out.push(text[from..mark])
+        from = mark + 1
+        let limit = std.num.min(raw.len, from + SUBTITLE_ENTITY_BYTES + 1)
+        let end = std.bytes.find_byte(raw, from, limit, ';')
+        if end < limit && subtitle_entity(text[from..end]) is .Some(c) {
+            out.push_scalar(c)
+            from = end + 1
+        } else {
+            out.push("&")
+        }
+    }
+    out.push(text[from..text.len])
+    out.replace("\u{200E}", "").replace("\u{200F}", "")
+}
+
+/// The character an entity stands for; the direction marks are dropped by the caller.
+priv fn subtitle_entity(name: str) -> Option<u32> {
+    let named: u32 = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => 39,
+        "nbsp" => ' ',
+        "lrm" => 0x200E,
+        "rlm" => 0x200F,
+        _ => 0,
+    }
+    if named != 0 { return Option.Some(named) }
+    if !name.starts_with("#") { return Option.None }
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let code = if hex {
+        std.num.parse_u64_radix(name[2..name.len], 16) ?? return Option.None
+    } else {
+        std.num.parse_u64_radix(name[1..name.len], 10) ?? return Option.None
+    }
+    let control = code < 0x20 || (code >= 0x7F && code <= 0x9F)
+    if control || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return Option.None }
+    Option.Some(code.to_u32())
+}
+
+priv fn subtitle_track(automatic: bool) -> CaptionTrack { CaptionTrack { lang: "en", automatic } }
+
+priv fn subtitle_read(data: str) -> Transcript { subtitle_transcript(subtitle_track(false), data, 0) }
+
+priv fn subtitle_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "reads uploaded WebVTT with styling and settings" {
+    let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.200 --> 00:00:03.360 align:start position:0%\n<v Jawed>All right, so here we are, in front of the\nelephants\n\nNOTE a comment\n\nSTYLE\n::cue { color: red }\n\n1\n00:01:05.318 --> 00:01:07.974\nthe cool thing &amp; <c.yellow>trunks</c>\n"
+    let result = subtitle_read(vtt)
+    assert result.segments[0] == Segment { start_ms: 1200, end_ms: 3360, text: "All right, so here we are, in front of the elephants" }
+    assert result.segments[1].start_ms == 65_318
+    assert result.segments[1].text == "the cool thing & trunks"
+    assert result.segments.len() == 2
+    assert !result.truncated
+}
+
+test "reads SRT with any line ends and space-only separators" {
+    let srt = "1\r\n00:00:00,500 --> 00:00:02,000\r\nHello there\r\n\r\n2\r\n01:00:02,000 --> 01:00:04,250\r\n<i>General Kenobi</i>\r\n"
+    let result = subtitle_read(srt)
+    assert result.text == "Hello there\nGeneral Kenobi"
+    assert result.segments[1].start_ms == 3_602_000 && result.segments[1].end_ms == 3_604_250
+    let spaced = "1\n00:00:01,000 --> 00:00:02,000\nhello\n \n2\n00:00:03,000 --> 00:00:04,000\nworld\n"
+    assert subtitle_read(spaced).text == "hello\nworld"
+    let old_mac = "WEBVTT\r\r00:00:01.000 --> 00:00:02.000\rhello\r\r00:00:03.000 --> 00:00:04.000\rworld\r"
+    assert subtitle_read(old_mac).text == "hello\nworld"
+}
+
+test "rolling automatic captions are not repeated" {
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello everyone<00:00:01.000><c> and</c>\n\n00:00:02.000 --> 00:00:02.010\nhello everyone and\n\n00:00:02.010 --> 00:00:04.000\nhello everyone and\nwelcome back\n\n00:00:04.000 --> 00:00:06.000\nwelcome back\nto the show\n"
+    let result = subtitle_transcript(subtitle_track(true), vtt, 0)
+    assert result.text == "hello everyone and\nwelcome back\nto the show"
+    assert result.automatic
+}
+
+test "real repeats are kept" {
+    let chorus = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nla la la\n\n00:00:02.000 --> 00:00:03.000\nla la la\n\n00:00:04.000 --> 00:00:05.000\nNo.\n\n00:00:05.000 --> 00:00:06.000\nNo.\n"
+    assert subtitle_read(chorus).segments.len() == 4
+    // Automatic captions with a pause between them are separate lines too.
+    let paused = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nno\n\n00:00:03.000 --> 00:00:04.000\nno\n"
+    assert subtitle_transcript(subtitle_track(true), paused, 0).segments.len() == 2
+}
+
+test "long transcripts come in pages" {
+    let vtt = ""
+    let words = "word ".repeat(60)
+    for n in 0u64..400 {
+        let clock = "00:${subtitle_two(n / 60)}:${subtitle_two(n % 60)}"
+        vtt.push("$clock.000 --> $clock.500\n$words$n\n\n")
+    }
+    let first = subtitle_read(vtt)
+    assert first.truncated && first.text.len <= MAX_TRANSCRIPT_BYTES
+    let next = first.next_from_ms ?? 0
+    assert next == first.segments[first.segments.len() - 1].start_ms + 1000
+    let second = subtitle_transcript(subtitle_track(false), vtt, next)
+    assert second.segments[0].start_ms == next
+    let from = 0u64
+    let pages = 0u64
+    let total = 0u64
+    loop {
+        let page = subtitle_transcript(subtitle_track(false), vtt, from)
+        total += page.segments.len()
+        pages += 1
+        from = page.next_from_ms ?? break
+    }
+    assert total == 400 && pages > 1
+    assert subtitle_every_segment(subtitle_track(false), vtt).len() == 400
+}
+
+test "segments are capped per page" {
+    let vtt = ""
+    let letters: Vec<str> = ["a", "b", "c"]
+    for n in 0u64..5000 {
+        let thousandth = "${n % 1000 + 1000}"
+        let clock = "00:00:${subtitle_two(n / 1000)}.${thousandth[1..4]}"
+        vtt.push("$clock --> $clock\n${letters[n % 3]}\n\n")
+    }
+    let page = subtitle_read(vtt)
+    assert page.segments.len() == MAX_SEGMENTS
+    assert page.truncated
+}
+
+test "one huge cue is cut, not lost" {
+    let long = "é".repeat(MAX_TRANSCRIPT_BYTES)
+    let vtt = "00:00:01.000 --> 00:00:02.000\n$long\n\n00:00:03.000 --> 00:00:04.000\nafter\n"
+    let page = subtitle_read(vtt)
+    assert page.segments.len() == 1
+    assert page.text.len <= MAX_TRANSCRIPT_BYTES && page.text.starts_with("é")
+    assert page.next_from_ms == Option.Some(1001)
+    assert subtitle_transcript(subtitle_track(false), vtt, 1001).text == "after"
+}
+
+test "timestamps are bounded and digits only" {
+    assert subtitle_timestamp("100:00:01.000") == Option.Some(360_001_000)
+    assert subtitle_timestamp("01:02.5") == Option.Some(62_500)
+    for bad in ["99999999999999999:00:00.000", "18446744073709551:00", "+5:00.000", "1:2:3:4.000", "00:01.x", "", "5", "1::2", "1:2.", "1:2.3.4"] {
+        std.test.assert_msg(subtitle_timestamp(bad) is .None, bad)
+    }
+    let vtt = "WEBVTT\n\n99999999999999999:00:00.000 --> 00:00:02.000\nbad\n\n00:00:01.000 --> 00:00:02.000\nkept\n\nnot --> a time\ntext\n"
+    assert subtitle_read(vtt).text == "kept"
+}
+
+test "markup is removed and text kept" {
+    assert subtitle_clean_line("if a < b then c") == "if a < b then c"
+    assert subtitle_clean_line("a <3 b") == "a <3 b"
+    assert subtitle_clean_line("<v.loud Bob>Hi</v> <i>there</i>") == "Hi there"
+    assert subtitle_clean_line("tail <") == "tail <"
+    assert subtitle_clean_line("it&#39;s &#x27;x&#X27; &#8217;y&rlm;&lrm;") == "it's 'x' \u{2019}y"
+    assert subtitle_clean_line("&amp;lt; &unknown; & alone &#0; &#xZZ;") == "&lt; &unknown; & alone &#0; &#xZZ;"
+    assert subtitle_clean_line("a&nbsp;&nbsp;b \u{200F}") == "a b"
+    assert subtitle_clean_line("&#; &#x; &#é; &#x110000; &#xD800; &é;") == "&#; &#x; &#é; &#x110000; &#xD800; &é;"
+}
+
+test "a hostile caption file is read in a moment" {
+    let size = 1_000_000u64
+    assert subtitle_clean_line("<a".repeat(size)).len == 2 * size
+    assert subtitle_clean_line("&".repeat(size)).len == size
+    let lines = ""
+    for n in 0..100_000 { lines.push("$n\n") }
+    let twice = "00:00.000 --> 00:01.000\n$lines\n00:01.000 --> 00:02.000\n$lines"
+    assert subtitle_every_segment(subtitle_track(true), twice).len() == 1
+    assert subtitle_every_segment(subtitle_track(true), "-->\n".repeat(size)).len() == 0
+    assert subtitle_every_segment(subtitle_track(true), "00:01 --> 00:02\n").len() == 0
+}

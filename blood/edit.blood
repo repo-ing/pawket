@@ -1,0 +1,213 @@
+/// New files made for agents: a site's thumbnail, and a clip or still frame cut from a file Pawket
+/// already saved.
+///
+/// FFmpeg gets the same protection as for conversions: it receives only opened files, network
+/// protocols are off, and only common media containers are read. Every result is checked to be
+/// media and committed without replacing an existing file.
+namespace pawket_blood
+
+/// Thumbnails are small; anything bigger is not a thumbnail.
+const EDIT_MAX_THUMBNAIL_BYTES: u64 = 16_777_216
+/// A long clip re-encodes for a while, but never for this long.
+pub const EDIT_TIMEOUT_MS: u64 = 1_200_000
+/// The containers FFmpeg may read when clipping. The same list as conversions.
+const EDIT_INPUT_FORMATS: str = "mov,matroska,webm,ogg,mp3,aac,wav,flac"
+
+@derive(Copy, Eq, Show)
+pub enum AudioOutput { Mp3, Flac, Wav, M4a }
+
+/// What a clip should be encoded as.
+@derive(Copy, Eq, Show)
+pub enum ClipOutput {
+    /// H.264 and AAC in MP4: plays everywhere.
+    Video,
+    /// Sound only, in the same family as the source where that is common.
+    Audio(AudioOutput),
+}
+
+/// The output for a source: video when it has a picture, otherwise sound in the source's own format
+/// when that is MP3, FLAC or WAV, else AAC.
+pub fn ClipOutput.for_source(has_picture: bool, extension: str) -> ClipOutput {
+    if has_picture { return ClipOutput.Video }
+    match std.text.ascii_lower_str(extension) {
+        "mp3" => ClipOutput.Audio(AudioOutput.Mp3),
+        "flac" => ClipOutput.Audio(AudioOutput.Flac),
+        "wav" => ClipOutput.Audio(AudioOutput.Wav),
+        _ => ClipOutput.Audio(AudioOutput.M4a),
+    }
+}
+
+pub fn ClipOutput.extension(o: ClipOutput) -> str {
+    match o {
+        ClipOutput.Video => "mp4",
+        ClipOutput.Audio(kind) => match kind {
+            AudioOutput.Mp3 => "mp3",
+            AudioOutput.Flac => "flac",
+            AudioOutput.Wav => "wav",
+            AudioOutput.M4a => "m4a",
+        },
+    }
+}
+
+pub fn ClipOutput.encode_args(o: ClipOutput) -> Vec<str> {
+    match o {
+        ClipOutput.Video => [
+            "-map", "0:V:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-f", "mp4",
+        ],
+        ClipOutput.Audio(kind) => match kind {
+            AudioOutput.Mp3 => ["-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"],
+            AudioOutput.Flac => ["-map", "0:a:0", "-c:a", "flac", "-f", "flac"],
+            AudioOutput.Wav => ["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "wav"],
+            AudioOutput.M4a => ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-f", "ipod"],
+        },
+    }
+}
+
+/// Whether a file of this extension usually has no picture.
+pub fn edit_is_audio_extension(extension: str) -> bool {
+    match std.text.ascii_lower_str(extension) {
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "wav" | "weba" => true,
+        _ => false,
+    }
+}
+
+/// Saves the picture the site shows for this media.
+pub fn Engine.save_thumbnail(_e: Engine, info: MediaInfo, directory: str) -> DownloadResult
+    needs { Online, std.sys.Fs }
+    fails { PawketError } {
+    let link = info.thumbnail_url.clone() ?? fail PawketError.FormatUnavailable
+    let Fetched { url: _, stream } = fetch(LinkPolicy.check(link)?, Option.None)?
+    let image = network_read_limited(move stream, EDIT_MAX_THUMBNAIL_BYTES)?
+    let extension = sniff_image_extension(image) ?? fail PawketError.NotMedia
+    let Temporary { path: temporary, fd } = create_temporary(directory)?
+    defer std.sys.Fs.remove(temporary) ?? ()
+    let written: Option<PawketError> = try {
+        std.sys.Fs.write_all(fd, image)?
+        std.sys.Fs.sync(fd, .Stable)?
+        Option.None
+    } catch { e => Option.Some(storage_error(e)) }
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Some(e) { fail e }
+    let path = commit_temporary(temporary, directory, with_ending(info.title, "thumbnail"), extension)?
+    named_result(path, image.len(), info.source_url)
+}
+
+/// Cuts `start_ms..end_ms` of a saved file into a new file.
+pub fn Engine.clip_file(e: Engine, source: str, directory: str, output: ClipOutput, start_ms: u64, end_ms: u64, progress: Progress) -> DownloadResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    if end_ms <= start_ms { fail PawketError.FormatUnavailable }
+    let cut: Vec<str> = ["-ss", edit_seconds(start_ms), "-t", edit_seconds(end_ms - start_ms)]
+    let name = with_ending(edit_stem(source), "clip ${start_ms}ms-${end_ms}ms")
+    edit_make(e, source, directory, cut, output.encode_args(), name, output.extension(), progress)?
+}
+
+/// Saves the picture at `at_ms` of a saved video as a JPEG.
+pub fn Engine.frame_file(e: Engine, source: str, directory: str, at_ms: u64, progress: Progress) -> DownloadResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    e.frame_named(source, directory, at_ms, edit_stem(source), progress)?
+}
+
+/// Like `frame_file`, naming the picture after `title` instead of the video's file.
+pub fn Engine.frame_named(e: Engine, source: str, directory: str, at_ms: u64, title: str, progress: Progress) -> DownloadResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let seek: Vec<str> = ["-ss", edit_seconds(at_ms)]
+    let encode: Vec<str> = ["-map", "0:V:0", "-frames:v", "1", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2"]
+    edit_make(e, source, directory, seek, encode, with_ending(title, "frame ${at_ms}ms"), "jpg", progress)?
+}
+
+/// Runs FFmpeg from `source` (seeking with `input_args`) to a new file.
+priv fn edit_make(e: Engine, source: str, directory: str, input_args: Vec<str>, encode_args: Vec<str>, name: str, extension: str, progress: Progress) -> DownloadResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let (temporary, bytes) = e.encode(source, directory, input_args, encode_args, progress)?
+    defer std.sys.Fs.remove(temporary) ?? ()
+    let path = commit_temporary(temporary, directory, name, extension)?
+    named_result(path, bytes, "")
+}
+
+/// Runs FFmpeg from `source` to a new temporary file, which the caller removes, and gives its size.
+pub fn Engine.encode(e: Engine, source: str, directory: str, input_args: Vec<str>, encode_args: Vec<str>, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let run = e.reading(source, input_args)?
+    for a in ["-map_metadata", "-1", "-map_chapters", "-1"] { run.args.push(a.clone()) }
+    run.args.append_cloned(encode_args)
+    for a in ["-fd", "1", "fd:"] { run.args.push(a.clone()) }
+    let path = convert_empty_file(directory)?
+    run.output = Option.Some(path.clone())
+    let bytes = try {
+        let bytes = convert_run_to_file(run, EDIT_TIMEOUT_MS, progress)?
+        require_media(path)?
+        bytes
+    } catch { why => { std.sys.Fs.remove(path) ?? (); fail why } }
+    (path, bytes)
+}
+
+/// FFmpeg reading `source`, with the protection every run here gets: it receives an opened file, may
+/// not use the network or open other files, and reads only common media containers. The caller adds
+/// the output.
+pub fn Engine.reading(e: Engine, source: str, input_args: Vec<str>) -> FdRun needs { std.sys.Fs } fails { PawketError } {
+    let program = e.ffmpeg.clone() ?? fail PawketError.ConverterUnavailable
+    convert_can_open(source)?
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", "quiet", "-nostdin", "-xerror", "-abort_on", "empty_output+empty_output_stream",
+        "-threads", "2", "-protocol_whitelist", "fd", "-format_whitelist", EDIT_INPUT_FORMATS,
+        "-max_pixels", "67108864", "-fd", "0",
+    ]
+    args.append_cloned(input_args)
+    args.push("-i")
+    args.push("fd:")
+    FdRun { program, args, input: source.clone() }
+}
+
+priv fn edit_file_name(path: str) -> str {
+    let after = try { path.rfind("/")? + 1 } catch { _ => 0 }
+    path[after..path.len()].clone()
+}
+
+/// A file's name without its folder and its ending.
+priv fn edit_stem(path: str) -> str {
+    let name = edit_file_name(path)
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { name } else { name[0..dot].clone() }
+}
+
+/// Milliseconds as FFmpeg seconds, without needless zeros: 1500 is "1.5".
+priv fn edit_seconds(ms: u64) -> str {
+    let text = "${ms / 1000}"
+    let rest = ms % 1000
+    if rest == 0 { return text }
+    text.push(".")
+    // One digit at a time, until nothing but zeros is left.
+    loop (left: u64 = rest, unit: u64 = 100) {
+        if left == 0 { return text }
+        text.push_u64(left / unit)
+        continue(left % unit, unit / 10)
+    }
+}
+
+test "seconds are written without needless zeros" {
+    assert edit_seconds(0) == "0"
+    assert edit_seconds(1500) == "1.5"
+    assert edit_seconds(12_050) == "12.05"
+    assert edit_seconds(7) == "0.007"
+}
+
+test "sources keep their audio family and video becomes MP4" {
+    assert ClipOutput.for_source(true, "webm") == ClipOutput.Video
+    assert ClipOutput.for_source(false, "MP3") == ClipOutput.Audio(AudioOutput.Mp3)
+    assert ClipOutput.for_source(false, "flac").extension() == "flac"
+    assert ClipOutput.for_source(false, "opus").extension() == "m4a"
+    assert edit_is_audio_extension("M4A") && !edit_is_audio_extension("mp4")
+}
+
+test "a file's name loses its folder and its ending" {
+    assert edit_stem("/a.b/my.clip.mp4") == "my.clip"
+    assert edit_stem("plain") == "plain"
+    assert edit_stem("/x/.hidden") == ".hidden"
+}
+

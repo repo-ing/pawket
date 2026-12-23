@@ -1,0 +1,146 @@
+/// Captions a site publishes, turned into a transcript an agent can read.
+///
+/// No speech recognition: the text is what the site's own subtitles or automatic captions say.
+/// Reading the files is in subtitle.blood.
+namespace pawket_blood
+
+/// Caption files are text; anything bigger is not captions.
+pub const MAX_CAPTION_BYTES: u64 = 8 * 1024 * 1024
+/// Longest track name Pawket accepts from a site.
+const CAPTIONS_LANGUAGE_BYTES: u64 = 32
+
+/// Whether a site's track name is safe to pass to yt-dlp and show.
+pub fn captions_is_plain_language(lang: str) -> bool {
+    if lang.len == 0 || lang.len > CAPTIONS_LANGUAGE_BYTES || lang == "live_chat" { return false }
+    let raw: [u8] = lang
+    for b in raw {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !plain { return false }
+    }
+    true
+}
+
+/// `pt-BR`, `en-eEY6OEpapPo` and `en_US` name the languages `pt` and `en`.
+pub fn captions_main_language(lang: str) -> str {
+    let raw: [u8] = lang
+    let end = std.bytes.find_byte2(raw, 0, raw.len, '-', '_')
+    std.text.ascii_lower_str(lang[0..end].clone())
+}
+
+/// The track to use: the one asked for (exactly, or by its main language, so `en` finds `en-US`),
+/// uploaded before automatic; or, with no request, the first uploaded track, then the first
+/// automatic one.
+pub fn captions_choose_caption(tracks: Vec<CaptionTrack>, wanted: Option<str>) -> Option<CaptionTrack> {
+    if wanted is .Some(lang) {
+        let main = captions_main_language(lang)
+        for automatic in [false, true] {
+            for t in tracks {
+                if t.automatic == automatic && t.lang.eq_ignore_ascii_case(lang) { return Option.Some(t.clone()) }
+            }
+        }
+        for automatic in [false, true] {
+            for t in tracks {
+                if t.automatic == automatic && captions_main_language(t.lang) == main { return Option.Some(t.clone()) }
+            }
+        }
+        return Option.None
+    }
+    for automatic in [false, true] {
+        for t in tracks {
+            if t.automatic == automatic { return Option.Some(t.clone()) }
+        }
+    }
+    Option.None
+}
+
+/// The same inspection with its caption tracks listed. A quicker route, such as YouTube's own
+/// catalog, may have answered without them, so yt-dlp is asked when it is configured. Call it only
+/// once the final page is known to be allowed: it fetches that page.
+pub fn Engine.with_captions(e: Engine, move info: MediaInfo, progress: Progress) -> MediaInfo
+    needs { Machine }
+    fails { PawketError } {
+    if info.captions.len() > 0 { return info }
+    let backend = e.ytdlp() ?? return info
+    defer YtdlpBackend.release(move backend)
+    let source = pages_link(info.source_url)?
+    let (full, _) = try { ytdlp_inspect(backend, source, e.abilities(), progress)? } catch {
+        // A refusal is worth reporting; yt-dlp not knowing the site isn't.
+        PawketError.RateLimited => fail PawketError.RateLimited,
+        _ => return info,
+    }
+    if full.captions.len() > 0 { full } else { info }
+}
+
+/// One page of the transcript of `track`, one of `info`'s captions, from the first segment starting
+/// at `from_ms`.
+pub fn Engine.transcript(e: Engine, info: MediaInfo, track: CaptionTrack, from_ms: u64, progress: Progress) -> Transcript
+    needs { Machine }
+    fails { PawketError } {
+    let text = captions_file(e, info, track, progress)?
+    let transcript = subtitle_transcript(track, text, from_ms)
+    if transcript.segments.len() == 0 {
+        fail PawketError.SourceUnavailable {
+            why: if from_ms > 0 { "Those captions have no text from that time on." } else { "Those captions have no text." },
+        }
+    }
+    transcript
+}
+
+/// Every segment of `track`, one of `info`'s captions, from one fetch, and how many bytes that took.
+pub fn Engine.caption_segments(e: Engine, info: MediaInfo, track: CaptionTrack, progress: Progress) -> (Vec<Segment>, u64)
+    needs { Machine }
+    fails { PawketError } {
+    let text = captions_file(e, info, track, progress)?
+    let segments = subtitle_every_segment(track, text)
+    if segments.len() == 0 { fail PawketError.SourceUnavailable { why: "Those captions have no text." } }
+    (segments, text.len)
+}
+
+/// The text of a caption file.
+priv fn captions_file(e: Engine, info: MediaInfo, track: CaptionTrack, progress: Progress) -> str
+    needs { Machine }
+    fails { PawketError } {
+    if track.url is .Some(link) {
+        let source = pages_link(link)?
+        let bytes = provide { http.tls.Live } {
+            pages_read(source, PagesRequest { allowed: pages_any, limit: MAX_CAPTION_BYTES }, progress)?
+        }
+        return std.text.from_utf8_lossy(bytes)
+    }
+    let backend = e.ytdlp() ?? fail PawketError.BackendUnavailable
+    defer YtdlpBackend.release(move backend)
+    let source = pages_link(info.source_url)?
+    ytdlp_caption_text(backend, source, track.lang, track.automatic, progress)?
+}
+
+priv fn captions_track(lang: str, automatic: bool) -> CaptionTrack { CaptionTrack { lang: lang.clone(), automatic } }
+
+priv fn captions_chosen(tracks: Vec<CaptionTrack>, wanted: Option<str>) -> str {
+    match captions_choose_caption(tracks, wanted) {
+        .Some(t) => t.lang.clone(),
+        .None => "none",
+    }
+}
+
+test "chooses by exact name, then main language, uploaded first" {
+    let tracks: Vec<CaptionTrack> = [
+        captions_track("de", false), captions_track("en-US", false), captions_track("en-orig", true), captions_track("fr", true),
+    ]
+    assert captions_chosen(tracks, Option.None) == "de"
+    assert captions_chosen(tracks, Option.Some("en")) == "en-US"
+    assert captions_chosen(tracks, Option.Some("EN-orig")) == "en-orig"
+    assert captions_chosen(tracks, Option.Some("fr-CA")) == "fr"
+    assert captions_choose_caption(tracks, Option.Some("ja")) is .None
+    let only: Vec<CaptionTrack> = [captions_track("en", true)]
+    assert captions_chosen(only, Option.None) == "en"
+    assert captions_choose_caption(Vec.new(), Option.None) is .None
+}
+
+test "only plain track names are accepted" {
+    for good in ["en", "pt-BR", "zh-Hans", "en_US", "en-orig"] {
+        std.test.assert_msg(captions_is_plain_language(good), good)
+    }
+    for bad in ["", "live_chat", "en.*", "--exec=x", "en us", "a/b", "x".repeat(33)] {
+        std.test.assert_msg(!captions_is_plain_language(bad), bad)
+    }
+}

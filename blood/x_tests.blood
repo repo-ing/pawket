@@ -1,0 +1,238 @@
+/// Tests for x.blood, on real answers kept in fixtures/. Links and media in them are public.
+namespace pawket_blood
+
+priv fn x_link(text: str) -> std.url.Url fails { PawketError } { validate_url(text)? }
+
+priv fn x_from_json(json: str) -> XPost fails { std.json.Bad } { std.json.decode<XPost>(json)? }
+
+/// What Pawket makes of the saved answer `name`.
+priv fn x_saved(name: str, post_id: str) -> MediaInfo
+    needs { std.sys.Fs }
+    fails { PawketError, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let json = std.sys.Fs.read_text("fixtures/$name.json")?
+    x_parse_post(x_link("https://x.com/i/status/$post_id")?, post_id, x_from_json(json)?)?
+}
+
+priv fn x_posted(json: str) -> MediaInfo fails { PawketError, std.json.Bad } {
+    x_parse_post(x_link("https://x.com/i/status/5")?, "5", x_from_json(json)?)?
+}
+
+/// The code and message a post fails with; empty when it doesn't fail.
+priv fn x_trouble(json: str) -> (str, str) {
+    let post = x_from_json(json) ?? return ("json", "")
+    let source = x_link("https://x.com/i/status/5") ?? return ("link", "")
+    try { let _ = x_parse_post(source, "5", post)?; ("", "") } catch { e => (e.code(), e.message()) }
+}
+
+priv fn x_ids(info: MediaInfo) -> str {
+    let all: Vec<str> = Vec.new()
+    for f in info.formats { all.push(f.id.clone()) }
+    std.text.join(all, " ")
+}
+
+test "recognises post links on both domains" {
+    for input in [
+        "https://x.com/elonmusk/status/1585341984679469056",
+        "https://twitter.com/elonmusk/status/1585341984679469056?s=20",
+        "https://mobile.twitter.com/elonmusk/status/1585341984679469056",
+        "https://www.x.com/elonmusk/status/1585341984679469056/video/1",
+        "https://x.com/i/status/1585341984679469056",
+        "https://x.com/i/web/status/1585341984679469056",
+    ] {
+        std.test.assert_msg(x_post_id(std.url.parse(input)?) == Option.Some("1585341984679469056"), input)
+    }
+}
+
+test "rejects links that aren't posts and lookalike sites" {
+    for input in [
+        "https://x.com/elonmusk", "https://x.com/elonmusk/status/", "https://x.com/elonmusk/status/12ab",
+        "https://x.com/a/status/123456789012345678901234", "https://notx.com/a/status/1",
+        "https://x.com.evil.example/a/status/1", "https://example.com/a/status/1", "https://x.com/i/web/status",
+        "https://x.com/a/status/99999999999999999999", "https://x.com/",
+    ] {
+        std.test.assert_msg(x_post_id(std.url.parse(input)?) is .None, input)
+    }
+}
+
+test "a video post lists MP4 variants best first and labels HLS" {
+    let info = provide { std.sys.Host } { x_saved("video", "1585341984679469056")? }
+    assert info.provider == "x"
+    assert info.source_url == "https://x.com/elonmusk/status/1585341984679469056"
+    assert info.title == "@elonmusk – Entering Twitter HQ – let that sink in!"
+    assert x_ids(info) == "x-1-1920x1080 x-1-1280x720 x-1-640x360 x-1-480x270"
+    assert info.formats[0].width == Option.Some(1920) && info.formats[0].height == Option.Some(1080)
+    assert info.formats[0].bitrate == Option.Some(10_368_000)
+    assert info.formats[0].duration_ms == Option.Some(9301)
+    assert info.formats[0].has_audio is .None
+    assert info.formats[0].label == Option.Some("1920×1080")
+    assert info.formats[0].url.starts_with("https://video.twimg.com/")
+    for f in info.formats { assert f.extension == "mp4" && f.kind == MediaKind.Video }
+    assert info.unsupported.len() == 1
+    assert info.unsupported[0].kind == "hls"
+}
+
+test "amplify video and codec paths are parsed" {
+    let nasa = provide { std.sys.Host } { x_saved("video-amplify", "1505976485538111504")? }
+    assert nasa.formats.len() == 3
+    assert nasa.formats[0].id == "x-1-1280x720"
+    let silent = provide { std.sys.Host } { x_saved("video-short", "1779732036124557398")? }
+    assert silent.formats.len() == 1
+    assert silent.formats[0].id == "x-1-264x258"
+}
+
+test "a GIF is labelled video only" {
+    let info = provide { std.sys.Host } { x_saved("gif", "2088592754830184499")? }
+    assert info.formats.len() == 1
+    assert info.formats[0].id == "x-1-gif"
+    assert info.formats[0].has_audio == Option.Some(false)
+    assert info.formats[0].bitrate is .None
+    assert info.formats[0].width == Option.Some(320) && info.formats[0].height == Option.Some(320)
+    assert (info.formats[0].label ?? "").contains("no sound")
+    assert info.unsupported.len() == 0
+}
+
+test "a photo is asked for in its original size" {
+    let info = provide { std.sys.Host } { x_saved("photo", "1546621080298835970")? }
+    assert info.formats[0].id == "x-1-photo"
+    assert info.formats[0].kind == MediaKind.Image
+    assert info.formats[0].url == "https://pbs.twimg.com/media/FXazrAmWAAEP0Xe.jpg?name=orig"
+    assert info.formats[0].extension == "jpg"
+}
+
+test "protected and text-only posts give clear errors" {
+    let (tombstone, text_only) = provide { std.sys.Host } {
+        (std.sys.Fs.read_text("fixtures/tombstone.json")?, std.sys.Fs.read_text("fixtures/text-only.json")?)
+    }
+    let (code, message) = x_trouble(tombstone)
+    assert code == "source_unavailable"
+    assert message.contains("limits who can view")
+    assert !message.contains("Learn more")
+    assert x_trouble(text_only).1 == "That X post has no video, GIF or photo to save."
+    assert x_trouble("{}").0 == "source_unavailable"
+}
+
+test "a refusal by X does not blame the link" {
+    let refused = x_explain(PawketError.Http { status: 403 })
+    assert refused.code() == "source_unavailable"
+    assert refused.message().contains("X is refusing")
+    assert x_explain(PawketError.Http { status: 404 }).message().contains("doesn’t exist")
+    assert x_explain(PawketError.Http { status: 500 }) is PawketError.Http { status: 500 }
+}
+
+test "a video that only streams is reported, not hidden" {
+    let (_, message) = x_trouble(r#"{"__typename":"Tweet","text":"clip","user":{"screen_name":"a"},
+        "mediaDetails":[{"type":"video","video_info":{"variants":[
+          {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/a.m3u8"}]}}]}"#)
+    assert message.contains("only available as a stream")
+}
+
+test "variant links still pass the network rules" {
+    let (code, _) = x_trouble(r#"{"__typename":"Tweet","text":"x","user":{"screen_name":"a"},
+        "mediaDetails":[{"type":"video","video_info":{"variants":[
+          {"bitrate":1,"content_type":"video/mp4","url":"https://127.0.0.1/vid/1x1/a.mp4"},
+          {"bitrate":2,"content_type":"video/mp4","url":"http://video.twimg.com/vid/2x2/a.mp4"}]}}]}"#)
+    assert code == "source_unavailable"
+}
+
+test "silent videos are labelled video only" {
+    let info = x_with_audio(provide { std.sys.Host } { x_saved("video-amplify", "1505976485538111504")? }, 1, false)
+    for f in info.formats { assert f.has_audio == Option.Some(false) }
+    assert info.formats[0].label == Option.Some("1280×720 · no sound")
+    let with_sound = x_with_audio(provide { std.sys.Host } { x_saved("video", "1585341984679469056")? }, 1, true)
+    assert with_sound.formats[0].has_audio == Option.Some(true)
+    assert with_sound.formats[0].label == Option.Some("1920×1080")
+    // What a post says about its GIF is not overwritten.
+    let gif = x_with_audio(provide { std.sys.Host } { x_saved("gif", "2088592754830184499")? }, 1, true)
+    assert gif.formats[0].has_audio == Option.Some(false)
+}
+
+test "titles decode X's HTML escapes" {
+    let info = provide { std.sys.Host } { x_saved("photo", "1546621080298835970")? }
+    std.test.assert_msg(info.title.contains("deepest & sharpest"), info.title)
+    assert x_decode_entities("a &amp;lt; b &lt; c") == "a &lt; b < c"
+}
+
+test "media must come from X's own CDN" {
+    let (_, message) = x_trouble(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+        {"type":"photo","media_url_https":"https://evil.example/media/a.jpg"},
+        {"type":"video","video_info":{"variants":[{"bitrate":1,"content_type":"video/mp4","url":"https://evil.example/vid/1x1/a.mp4"}]}}]}"#)
+    std.test.assert_msg(message.contains("couldn’t read file 1"), message)
+    std.test.assert_msg(message.contains("couldn’t read file 2"), message)
+}
+
+test "one malformed entry does not hide the rest" {
+    let info = x_posted(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+        {"type":"photo","original_info":{"width":"oops"}},
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/b.png"}]}"#)?
+    assert info.formats.len() == 1
+    assert info.formats[0].id == "x-2-photo"
+    assert info.unsupported[0].kind == "unreadable"
+    assert x_trouble(r#"{"__typename":"Tweet","mediaDetails":null}"#).1 == "That X post has no video, GIF or photo to save."
+}
+
+test "invalid screen names are not used in links or titles" {
+    let info = x_posted(r#"{"__typename":"Tweet","text":"hi","user":{"screen_name":"a/../b?x"},"mediaDetails":[
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/b.jpg"}]}"#)?
+    assert info.source_url == "https://x.com/i/status/5"
+    assert info.title == "hi"
+}
+
+test "renditions without sizes keep distinct ids" {
+    let info = x_posted(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[{"type":"video",
+        "original_info":{"width":1920,"height":1080},"video_info":{"variants":[
+        {"bitrate":2000,"content_type":"video/mp4","url":"https://video.twimg.com/v/hi.mp4"},
+        {"bitrate":1000,"content_type":"video/mp4","url":"https://video.twimg.com/v/lo.mp4"}]}}]}"#)?
+    assert x_ids(info) == "x-1-2000 x-1-1000"
+    for f in info.formats { assert f.width is .None }
+}
+
+test "formats carry their media item's number" {
+    let info = x_posted(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/a.jpg"},
+        {"type":"video","video_info":{"variants":[
+          {"bitrate":2,"content_type":"video/mp4","url":"https://video.twimg.com/vid/4x4/a.mp4"},
+          {"bitrate":1,"content_type":"video/mp4","url":"https://video.twimg.com/vid/2x2/a.mp4"}]}}]}"#)?
+    assert info.formats[0].item == Option.Some(1) && info.formats[1].item == Option.Some(2) && info.formats[2].item == Option.Some(2)
+    assert info.formats[0].label == Option.Some("Photo 1")
+    assert info.formats[1].label == Option.Some("Video 2 · 4×4")
+    assert info.formats[2].label == Option.Some("Video 2 · 2×2")
+}
+
+test "the first media image is the thumbnail and other hosts are ignored" {
+    let info = x_posted(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/b.png"},
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/c.png"}]}"#)?
+    assert info.thumbnail_url == Option.Some("https://pbs.twimg.com/media/b.png")
+    // An image from another host is never used, as a photo or a thumbnail.
+    let elsewhere = x_posted(r#"{"__typename":"Tweet","user":{"screen_name":"a"},"mediaDetails":[
+        {"type":"photo","media_url_https":"https://evil.example/media/b.png"},
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/c.png"}]}"#)?
+    assert elsewhere.thumbnail_url == Option.Some("https://pbs.twimg.com/media/c.png")
+}
+
+test "odd posts are read as the Rust version reads them" {
+    // Entries that aren't what they should be are skipped one by one; a post that isn't fails whole.
+    let mixed = x_posted(r#"{"__typename":"Tweet","text":"one  two https://t.co/a","mediaDetails":[7,null,"x",{},
+        {"type":"model3d"},{"type":"photo","ext_media_availability":{"status":"Unavailable"}},
+        {"type":"video","video_info":{"variants":null}},
+        {"type":"photo","media_url_https":"https://pbs.twimg.com/media/b.JPEG?x=1#f","extra":[1,{"a":2}]}]}"#)?
+    assert mixed.title == "one two"
+    assert mixed.formats.len() == 1 && mixed.formats[0].id == "x-8-photo"
+    assert mixed.formats[0].url == "https://pbs.twimg.com/media/b.JPEG?name=orig"
+    let kinds = ""
+    for stream in mixed.unsupported { kinds.push("${stream.kind} ") }
+    std.test.assert_msg(kinds == "unreadable unreadable unreadable unreadable model3d unavailable unreadable ", kinds)
+    for bad in ["", "[", "{\"text\":5}", "{\"mediaDetails\":{}}", "{} x", "{\"tombstone\":{\"text\":{}}}"] {
+        std.test.assert_msg(x_trouble(bad).0 == "json", bad)
+    }
+    assert x_truncate("é".repeat(121), 120) == "${"é".repeat(119)}…"
+    assert x_truncate("é".repeat(120), 120) == "é".repeat(120)
+}
+
+test "a look-up's query keeps its parts apart" {
+    assert x_query("20") == "id=20&lang=en&token=6dq1a2xwd93&ze8mfk=k88uky2gg23&j1ghe1=l489jzjbkh2l&pyx60j=68a70akmheav&cs3zr6=p84s16ahxl7f&fakayn=21k8d1xsh8oz&04bfdv=268jflo5t1gs&vntql1=2f8yq440qrk8"
+    let query = ""
+    x_add(mut query, "a", "1 & 2")
+    x_add(mut query, "b", "=")
+    assert query == "a=1+%26+2&b=%3D"
+}

@@ -1,0 +1,133 @@
+/// Recognising media: from a server's stated type, from a link's ending, and from a file's first bytes.
+namespace pawket_blood
+
+pub struct MediaType { pub kind: MediaKind, pub extension: str }
+
+pub fn type_by_mime(mime: str) -> Option<MediaType> {
+    let (kind, extension): (MediaKind, str) = match mime {
+        "video/mp4" => (MediaKind.Video, "mp4"),
+        "video/webm" => (MediaKind.Video, "webm"),
+        "video/quicktime" => (MediaKind.Video, "mov"),
+        "video/x-m4v" => (MediaKind.Video, "m4v"),
+        "video/ogg" => (MediaKind.Video, "ogv"),
+        "audio/mpeg" | "audio/mp3" => (MediaKind.Audio, "mp3"),
+        "audio/mp4" | "audio/x-m4a" => (MediaKind.Audio, "m4a"),
+        "audio/aac" => (MediaKind.Audio, "aac"),
+        "audio/ogg" => (MediaKind.Audio, "ogg"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => (MediaKind.Audio, "wav"),
+        "audio/flac" | "audio/x-flac" => (MediaKind.Audio, "flac"),
+        "audio/webm" => (MediaKind.Audio, "webm"),
+        "image/jpeg" => (MediaKind.Image, "jpg"),
+        "image/png" => (MediaKind.Image, "png"),
+        "image/webp" => (MediaKind.Image, "webp"),
+        "image/gif" => (MediaKind.Image, "gif"),
+        "image/avif" => (MediaKind.Image, "avif"),
+        _ => return Option.None,
+    }
+    Option.Some(MediaType { kind, extension })
+}
+
+pub fn mime_by_extension(extension: str) -> Option<str> {
+    let mime: str = match extension {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        _ => return Option.None,
+    }
+    Option.Some(mime)
+}
+
+/// What follows the last dot, in lower case; all of `path` when there is no dot.
+priv fn ending(path: str) -> str {
+    let last = ""
+    for part in path.split(".") { last = part.clone() }
+    std.text.lower(last)
+}
+
+/// The file at `url`, when the server's type or the link's ending says it is media.
+pub fn direct_format(url: std.url.Url, mime: str, size: Option<u64>) -> Option<MediaFormat> {
+    let extension = ending(url.path)
+    let effective: str = match mime {
+        "" | "application/octet-stream" | "binary/octet-stream" => mime_by_extension(extension)?,
+        "application/ogg" => if extension == "ogv" { "video/ogg" } else { "audio/ogg" },
+        _ => mime.clone(),
+    }
+    let found = type_by_mime(effective)?
+    Option.Some(MediaFormat {
+        id: "original",
+        url: url.text.clone(),
+        extension: found.extension.clone(),
+        mime_type: effective,
+        kind: found.kind,
+        size_bytes: size,
+    })
+}
+
+/// The last part of a link's path, without an ending that names a media type.
+pub fn title_from_url(url: std.url.Url) -> str {
+    let name = "media"
+    for part in url.path.split("/") {
+        if part.len > 0 { name = part.clone() }
+    }
+    let end = ending(name)
+    if end.len + 1 < name.len && mime_by_extension(end) is .Some(_) {
+        return name[0..name.len - end.len - 1].clone()
+    }
+    name
+}
+
+priv fn has_at(head: [u8], at: u64, magic: [u8]) -> bool {
+    if at + magic.len > head.len { return false }
+    for i in 0..magic.len {
+        if head[at + i] != magic[i] { return false }
+    }
+    true
+}
+
+pub const HEAD_BYTES: u64 = 189
+
+/// Whether the start of a file matches a media container Pawket saves.
+pub fn looks_like_media(head: [u8]) -> bool {
+    for kind in ["ftyp", "moov", "mdat", "free", "skip", "wide"] {
+        if has_at(head, 4, kind) { return true }
+    }
+    for start in ["ID3", "OggS", "fLaC", "caff", "FLV", "#!AMR", "GIF8"] {
+        if has_at(head, 0, start) { return true }
+    }
+    if has_at(head, 0, "RIFF") && (has_at(head, 8, "WAVE") || has_at(head, 8, "AVI ") || has_at(head, 8, "WEBP")) { return true }
+    if has_at(head, 0, "FORM") && (has_at(head, 8, "AIFF") || has_at(head, 8, "AIFC")) { return true }
+    if head.len >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 { return true }
+    if head.len > 188 && head[0] == 0x47 && head[188] == 0x47 { return true }
+    has_at(head, 0, b"\x1a\x45\xdf\xa3")
+        || has_at(head, 0, b"\x00\x00\x01\xba")
+        || has_at(head, 0, b"\x30\x26\xb2\x75")
+        || has_at(head, 0, b"\xff\xd8\xff")
+        || has_at(head, 0, b"\x89PNG")
+}
+
+test "an error page isn't media and the containers are" {
+    assert !looks_like_media("<!doctype html><html>")
+    assert !looks_like_media("")
+    assert looks_like_media("\0\0\0\u{20}ftypisom")
+    assert looks_like_media(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81")
+    assert looks_like_media("RIFF1234WAVEfmt ")
+}
+
+test "a link names its file" {
+    assert title_from_url(validate_url("https://a.com/x/my.clip.mp4?s=1")?) == "my.clip"
+    assert title_from_url(validate_url("https://a.com/x/notes.txt")?) == "notes.txt"
+    assert title_from_url(validate_url("https://a.com/")?) == "media"
+}

@@ -1,0 +1,416 @@
+/// Converting with a local FFmpeg: which conversions to offer, checking the program, and running it.
+///
+/// FFmpeg only ever receives opened files. No path or link from a page, a format or a media
+/// container is among its arguments, and its protocol whitelist lets it open nothing else.
+namespace pawket_blood
+
+/// Re-encoding long or high-resolution video to H.264 can take a while.
+pub const CONVERT_ENCODE_TIMEOUT_MS: u64 = 1_800_000
+/// MP3 bitrates offered, best first. The middle one is the default.
+pub const CONVERT_MP3_KBPS: [u32; 3] = [320, 192, 128]
+pub const CONVERT_DEFAULT_MP3_KBPS: u32 = 192
+const CONVERT_OPUS_KBPS: u32 = 160
+/// Listing what an FFmpeg can do is quick.
+const CONVERT_LIST_TIMEOUT_MS: u64 = 5000
+
+/// Optional encoders found in the configured FFmpeg.
+@derive(Copy, Eq, Show)
+pub struct Encoders { pub opus: bool = false }
+
+pub fn Conversion.extension(c: Conversion) -> str {
+    match c {
+        Conversion.Mp3 => "mp3",
+        Conversion.Mp4 | Conversion.Mute => "mp4",
+        Conversion.Wav => "wav",
+        Conversion.Flac => "flac",
+        Conversion.Opus => "opus",
+    }
+}
+
+pub fn Conversion.mime_type(c: Conversion) -> str {
+    match c {
+        Conversion.Mp3 => "audio/mpeg",
+        Conversion.Mp4 | Conversion.Mute => "video/mp4",
+        Conversion.Wav => "audio/wav",
+        Conversion.Flac => "audio/flac",
+        Conversion.Opus => "audio/ogg",
+    }
+}
+
+pub fn Conversion.is_audio(c: Conversion) -> bool { !(c is .Mp4 | .Mute) }
+
+pub fn Conversion.label(c: Conversion, kbps: Option<u32>) -> str {
+    match c {
+        Conversion.Mp3 => if kbps is .Some(rate) { "MP3 · $rate kbps" } else { "MP3" },
+        Conversion.Mp4 => "Convert to MP4",
+        Conversion.Mute => "No sound",
+        Conversion.Wav => "WAV",
+        Conversion.Flac => "FLAC",
+        Conversion.Opus => "Opus · $CONVERT_OPUS_KBPS kbps",
+    }
+}
+
+/// The conversion of `source` this choice produces. MP3 at the default bitrate keeps the short
+/// `-as-mp3` ID used by earlier releases.
+pub fn Conversion.format(c: Conversion, source: MediaFormat, kbps: Option<u32>) -> MediaFormat {
+    let suffix = "as-${c.extension()}"
+    if c is .Mute { suffix = "muted" }
+    if c is .Mp3 && kbps is .Some(rate) && rate != CONVERT_DEFAULT_MP3_KBPS { suffix = "as-mp3-$rate" }
+    let label = c.label(kbps)
+    if !c.is_audio() && source.label is .Some(from) { label = "$label · $from" }
+    let format = MediaFormat {
+        id: "${source.id}-$suffix",
+        extension: c.extension(),
+        mime_type: c.mime_type(),
+        size_bytes: Option.None,
+        bitrate: match kbps { .Some(rate) => Option.Some(rate.to_u64() * 1000), .None => Option.None },
+        conversion: Option.Some(c),
+        label: Option.Some(label),
+        ..source.clone()
+    }
+    if c.is_audio() {
+        format.kind = MediaKind.Audio
+        format.width = Option.None
+        format.height = Option.None
+        format.has_audio = Option.Some(true)
+    }
+    if c is .Mute { format.has_audio = Option.Some(false) }
+    format
+}
+
+/// Every audio conversion offered from one source, best first.
+pub fn convert_audio_conversions(source: MediaFormat, encoders: Encoders) -> Vec<MediaFormat> {
+    let all: Vec<MediaFormat> = []
+    for i in 0..CONVERT_MP3_KBPS.len() { all.push(Conversion.Mp3.format(source, Option.Some(CONVERT_MP3_KBPS[i]))) }
+    all.push(Conversion.Wav.format(source, Option.None))
+    all.push(Conversion.Flac.format(source, Option.None))
+    if encoders.opus { all.push(Conversion.Opus.format(source, Option.Some(CONVERT_OPUS_KBPS))) }
+    all
+}
+
+/// The best original with sound for each media item: an audio file when there is one, else the
+/// first (best) video with sound.
+pub fn convert_audio_sources(formats: Vec<MediaFormat>) -> Vec<MediaFormat> {
+    // Formats without an item number come first.
+    let items: Vec<u64> = []
+    for f in formats {
+        if f.conversion is .Some(_) { continue }
+        let item = convert_item(f)
+        if !items.contains(item) { items.push(item) }
+    }
+    items.sort()
+    let sources: Vec<MediaFormat> = []
+    for item in items {
+        let best: Option<u64> = Option.None
+        for i in 0..formats.len() {
+            if formats[i].conversion is .Some(_) || convert_item(formats[i]) != item { continue }
+            if formats[i].kind is .Audio { best = Option.Some(i); break }
+            if best is .None && formats[i].kind is .Video && formats[i].has_audio != Option.Some(false) { best = Option.Some(i) }
+        }
+        if best is .Some(i) { sources.push(formats[i].clone()) }
+    }
+    sources
+}
+
+priv fn convert_item(f: MediaFormat) -> u64 {
+    if f.item is .Some(n) { n.to_u64() + 1 } else { 0 }
+}
+
+pub fn convert_add_formats(mut info: MediaInfo, encoders: Encoders) {
+    let conversions: Vec<MediaFormat> = []
+    for source in info.formats {
+        if source.conversion is .Some(_) || !(source.kind is .Video) { continue }
+        if source.extension != "mp4" { conversions.push(Conversion.Mp4.format(source, Option.None)) }
+        if source.has_audio != Option.Some(false) { conversions.push(Conversion.Mute.format(source, Option.None)) }
+    }
+    for source in convert_audio_sources(info.formats) {
+        conversions.append_move(convert_audio_conversions(source, encoders))
+    }
+    info.formats.append_move(move conversions)
+}
+
+/// A program that gets files already opened: `input` as descriptor 0, `output` (when given) as
+/// descriptor 1, and `second` (when given) as descriptor 2, all of them seekable. FFmpeg reads
+/// them as `-fd 0 -i fd:`, so it is never told where they are.
+///
+/// Rust hands over descriptors it opened itself. Blood can't, so `/bin/sh` opens the files, then
+/// becomes the program. The paths are the shell's own arguments: it never reads them as commands.
+pub struct FdRun {
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub input: str,
+    pub output: Option<str> = Option.None,
+    pub second: Option<str> = Option.None,
+    pub cwd: str = "",
+    /// Drop what it prints. Only without `output`.
+    pub quiet: bool = false,
+}
+
+/// The shell's answers when a program can't be started.
+const CONVERT_SHELL_NOT_RUNNABLE: u8 = 126
+const CONVERT_SHELL_NOT_FOUND: u8 = 127
+
+pub fn FdRun.tool(run: FdRun, timeout_ms: u64) -> ToolRun {
+    let open = "exec <\"$$1\""
+    let files: Vec<str> = [run.input.clone()]
+    if run.output is .Some(path) {
+        files.push(path.clone())
+        open.push(" 1<>\"$$${files.len()}\"")
+    } else if run.quiet { open.push(" >/dev/null") }
+    if run.second is .Some(path) {
+        files.push(path.clone())
+        open.push(" 2<\"$$${files.len()}\"")
+    }
+    let args: Vec<str> = ["-c", "$open; shift ${files.len()}; exec \"$$@\"", "pawket"]
+    args.append_move(move files)
+    args.push(run.program.clone())
+    args.append_cloned(run.args)
+    ToolRun { program: "/bin/sh", args, cwd: run.cwd.clone(), timeout_ms }
+}
+
+/// Whether the program behind an `FdRun` never started.
+pub fn convert_never_started(done: ToolOutput) -> bool {
+    done.code == Option.Some(CONVERT_SHELL_NOT_RUNNABLE) || done.code == Option.Some(CONVERT_SHELL_NOT_FOUND)
+}
+
+/// Fails unless `path` can be opened, with the reason the system gives.
+pub fn convert_can_open(path: str) needs { std.sys.Fs } fails { PawketError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail storage_error(e) }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// A new empty temporary file in `directory`. Whoever gets the path removes the file.
+pub fn convert_empty_file(directory: str) -> str needs { std.sys.Fs } fails { PawketError } {
+    let Temporary { path, fd } = create_temporary(directory)?
+    std.sys.Fs.close_quiet(move fd)
+    path
+}
+
+/// Runs FFmpeg into `run.output` and returns how many bytes it wrote.
+pub fn convert_run_to_file(run: FdRun, timeout_ms: u64, progress: Progress) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let done = try { run_tool(run.tool(timeout_ms), progress)? } catch {
+        ToolError.DidNotStart => fail PawketError.ConverterUnavailable,
+        _ => fail PawketError.ConversionFailed,
+    }
+    if convert_never_started(done) { fail PawketError.ConverterUnavailable }
+    let path = run.output ?? fail PawketError.ConversionFailed
+    let bytes = try { std.sys.Fs.stat(path)?.len } catch { e => fail storage_error(e) }
+    if !done.ok || bytes == 0 { fail PawketError.ConversionFailed }
+    bytes
+}
+
+priv fn convert_list_feature(executable: str, option: str) -> str
+    needs { std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let run = ToolRun { program: executable.clone(), args: ["-hide_banner", option.clone()], timeout_ms: CONVERT_LIST_TIMEOUT_MS }
+    let done = try { run_tool(run, progress)? } catch { _ => fail PawketError.ConverterUnavailable }
+    if !done.ok { fail PawketError.ConverterUnavailable }
+    try { std.text.from_utf8(done.out)? } catch { _ => fail PawketError.ConverterUnavailable }
+}
+
+priv fn convert_has_encoder(encoders: str, name: str) -> bool {
+    for line in encoders.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() > 1 && words[1] == name { return true }
+    }
+    false
+}
+
+/// The full path of an FFmpeg that can do everything Pawket needs, and what else it can do.
+pub fn convert_check_executable(executable: str) -> (str, Encoders)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { PawketError } {
+    let path = try { ytdlp_real_path(executable)? } catch { _ => fail PawketError.ConverterUnavailable }
+    // Both lists at once: each is a separate FFmpeg start of about 20 ms.
+    let (protocols, encoders) = all { convert_list_feature(path, "-protocols")?, convert_list_feature(path, "-encoders")? }
+    let fds = 0u64
+    for line in protocols.lines() { if line.trim() == "fd" { fds += 1 } }
+    if fds < 2 { fail PawketError.ConverterUnavailable }
+    // FLAC and 16-bit PCM are built into every FFmpeg; these are not.
+    for name in ["libmp3lame", "libx264", "aac", "flac", "pcm_s16le"] {
+        if !convert_has_encoder(encoders, name) { fail PawketError.ConverterUnavailable }
+    }
+    (path, Encoders { opus: convert_has_encoder(encoders, "libopus") })
+}
+
+/// Encoder arguments for one conversion of a single input.
+pub fn convert_encode_args(conversion: Conversion, kbps: Option<u32>) -> Vec<str> {
+    let args: Vec<str> = match conversion {
+        Conversion.Mp3 => ["-map", "0:a:0", "-c:a", "libmp3lame"],
+        Conversion.Wav => ["-map", "0:a:0", "-c:a", "pcm_s16le"],
+        Conversion.Flac => ["-map", "0:a:0", "-c:a", "flac"],
+        Conversion.Opus => ["-map", "0:a:0", "-c:a", "libopus"],
+        Conversion.Mute => ["-map", "0:V:0", "-c:v", "copy", "-an"],
+        Conversion.Mp4 => [
+            "-map", "0:V:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-threads", "2", "-filter_threads", "2", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:a", "aac", "-b:a", "192k",
+        ],
+    }
+    if conversion is .Mp3 && kbps is .None {
+        args.push("-q:a")
+        args.push("2")
+    } else if conversion is .Mp3 | .Opus {
+        args.push("-b:a")
+        args.push("${kbps ?? CONVERT_OPUS_KBPS}k")
+    }
+    args
+}
+
+/// Converts `input` in `directory` and returns the new temporary file and its size. The caller
+/// removes the file. With `separate_audio`, joins that sound to the picture of `input` instead.
+pub fn convert_run_with_effort(
+    executable: str,
+    input: str,
+    separate_audio: Option<str>,
+    directory: str,
+    conversion: Conversion,
+    kbps: Option<u32>,
+    mp3_effort: Option<u8>,
+    progress: Progress,
+) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { PawketError } {
+    if separate_audio is .Some(_) && !(conversion is .Mp4) { fail PawketError.FormatUnavailable }
+    if conversion is .Mp3 && kbps == Option.Some(128u32) && mp3_effort == Option.Some(7u8) {
+        let end = std.sys.Clock.now() + CONVERT_ENCODE_TIMEOUT_MS * 1_000_000
+        let made: Option<(str, u64)> = try { Option.Some(parallel_mp3_run(executable, input, directory, progress)?) } catch { _ => Option.None }
+        if made is .Some(output) { return output.clone() }
+        // Anything but a stop or the time limit is worth another try with one FFmpeg.
+        if progress.stopped() || std.sys.Clock.now() > end { fail PawketError.ConversionFailed }
+    }
+    convert_can_open(input)?
+    if separate_audio is .Some(audio) { convert_can_open(audio)? }
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", "quiet", "-nostdin", "-xerror", "-abort_on", "empty_output+empty_output_stream",
+        "-protocol_whitelist", "fd", "-format_whitelist", "mov,matroska,webm,ogg,mp3,aac,wav,flac",
+        "-threads", "2", "-max_pixels", "67108864", "-fd", "0", "-i", "fd:",
+    ]
+    if separate_audio is .Some(_) {
+        // Descriptor 2 is a read-only media input for this quiet invocation. This keeps both
+        // inputs seekable without enabling the file protocol.
+        for a in ["-protocol_whitelist", "fd", "-format_whitelist", "mov", "-fd", "2", "-i", "fd:"] { args.push(a.clone()) }
+    }
+    for a in ["-map_metadata", "-1", "-map_chapters", "-1"] { args.push(a.clone()) }
+    if separate_audio is .Some(_) {
+        for a in ["-map", "0:V:0", "-map", "1:a:0", "-c", "copy"] { args.push(a.clone()) }
+    } else {
+        args.append_move(convert_encode_args(conversion, kbps))
+        if mp3_effort is .Some(effort) {
+            args.push("-compression_level")
+            args.push("$effort")
+        }
+    }
+    for a in ["-f", conversion.extension(), "-fd", "1", "fd:"] { args.push(a.clone()) }
+    let path = convert_empty_file(directory)?
+    let run = FdRun { program: executable.clone(), args, input: input.clone(), output: Option.Some(path.clone()), second: separate_audio.clone() }
+    let bytes = try {
+        let bytes = convert_run_to_file(run, CONVERT_ENCODE_TIMEOUT_MS, progress)?
+        convert_flush(path)?
+        bytes
+    } catch { e => { std.sys.Fs.remove(path) ?? (); fail e } }
+    (path, bytes)
+}
+
+/// Waits until `path` is safely on the disk.
+priv fn convert_flush(path: str) needs { std.sys.Fs } fails { PawketError } {
+    let fd = try { std.sys.Fs.open(path, .WriteOnly)? } catch { e => fail storage_error(e) }
+    let flushed: Option<PawketError> = try { std.sys.Fs.sync(fd, .Stable)?; Option.None } catch { e => Option.Some(storage_error(e)) }
+    std.sys.Fs.close_quiet(move fd)
+    if flushed is .Some(e) { fail e }
+}
+
+priv fn convert_test_format(id: str, extension: str, kind: MediaKind) -> MediaFormat {
+    MediaFormat { id: id.clone(), url: "", extension: extension.clone(), mime_type: "", kind }
+}
+
+priv fn convert_test_ids(formats: Vec<MediaFormat>) -> str {
+    let ids: Vec<str> = []
+    for f in formats { ids.push(f.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+test "offers mute, MP4 and every audio format from the best source" {
+    let clip = MediaFormat { size_bytes: Option.Some(100), width: Option.Some(640), ..convert_test_format("clip", "webm", MediaKind.Video) }
+    let silent = MediaFormat { has_audio: Option.Some(false), ..convert_test_format("silent", "mp4", MediaKind.Video) }
+    let media = MediaInfo { source_url: "", title: "", formats: [clip, convert_test_format("small", "mp4", MediaKind.Video), silent] }
+    convert_add_formats(mut media, Encoders { opus: true })
+    assert convert_test_ids(media.formats) == "clip small silent clip-as-mp4 clip-muted small-muted clip-as-mp3-320 clip-as-mp3 clip-as-mp3-128 clip-as-wav clip-as-flac clip-as-opus"
+    assert media.formats[6].kind == MediaKind.Audio
+    assert media.formats[6].width is .None
+    assert media.formats[6].bitrate == Option.Some(320_000u64)
+    assert media.formats[6].label == Option.Some("MP3 · 320 kbps")
+    assert media.formats[4].has_audio == Option.Some(false)
+    assert media.formats[0].size_bytes == Option.Some(100u64)
+    // Not in the Rust test: the rest of what a picker shows.
+    assert media.formats[11].label == Option.Some("Opus · 160 kbps")
+    assert media.formats[11].mime_type == "audio/ogg"
+    assert media.formats[3].size_bytes is .None
+}
+
+test "a video conversion's label keeps the source's" {
+    let source = MediaFormat { label: Option.Some("720p"), ..convert_test_format("v", "webm", MediaKind.Video) }
+    assert Conversion.Mp4.format(source, Option.None).label == Option.Some("Convert to MP4 · 720p")
+    assert Conversion.Wav.format(source, Option.None).label == Option.Some("WAV")
+}
+
+test "audio comes from each item's audio file or first video with sound" {
+    let formats: Vec<MediaFormat> = []
+    formats.push(MediaFormat { item: Option.Some(1), ..convert_test_format("v1-hd", "mp4", MediaKind.Video) })
+    formats.push(MediaFormat { item: Option.Some(1), ..convert_test_format("v1-sd", "mp4", MediaKind.Video) })
+    formats.push(MediaFormat { item: Option.Some(2), has_audio: Option.Some(false), ..convert_test_format("gif", "mp4", MediaKind.Video) })
+    formats.push(MediaFormat { item: Option.Some(3), ..convert_test_format("photo", "mp4", MediaKind.Image) })
+    formats.push(MediaFormat { item: Option.Some(4), ..convert_test_format("v4", "mp4", MediaKind.Video) })
+    formats.push(MediaFormat { item: Option.Some(4), ..convert_test_format("a4", "mp4", MediaKind.Audio) })
+    assert convert_test_ids(convert_audio_sources(formats)) == "v1-hd a4"
+}
+
+test "Opus is offered only when FFmpeg has it" {
+    let source = convert_test_format("a", "m4a", MediaKind.Audio)
+    for f in convert_audio_conversions(source, Encoders {}) { assert f.conversion != Option.Some(Conversion.Opus) }
+    assert convert_audio_conversions(source, Encoders { opus: true }).len() == 6
+}
+
+priv fn convert_test_args(conversion: Conversion, kbps: Option<u32>) -> str {
+    std.text.join(convert_encode_args(conversion, kbps), " ")
+}
+
+test "encoder arguments match each choice" {
+    assert convert_test_args(Conversion.Mp3, Option.Some(320)) == "-map 0:a:0 -c:a libmp3lame -b:a 320k"
+    assert convert_test_args(Conversion.Mp3, Option.None) == "-map 0:a:0 -c:a libmp3lame -q:a 2"
+    assert convert_test_args(Conversion.Wav, Option.None) == "-map 0:a:0 -c:a pcm_s16le"
+    assert convert_test_args(Conversion.Flac, Option.None) == "-map 0:a:0 -c:a flac"
+    assert convert_test_args(Conversion.Mute, Option.None) == "-map 0:V:0 -c:v copy -an"
+    assert convert_test_args(Conversion.Opus, Option.None) == "-map 0:a:0 -c:a libopus -b:a 160k"
+    assert convert_test_args(Conversion.Mp4, Option.None) == "-map 0:V:0 -map 0:a:0? -c:v libx264 -preset fast -pix_fmt yuv420p -threads 2 -filter_threads 2 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:a aac -b:a 192k"
+}
+
+test "the program gets opened files, and paths stay out of its arguments" {
+    let run = FdRun { program: "ff", args: ["-i", "fd:"], input: "in", output: Option.Some("out"), second: Option.Some("sound") }
+    let made = run.tool(5)
+    assert made.program == "/bin/sh"
+    assert std.text.join(made.args, "|") == "-c|exec <\"$$1\" 1<>\"$$2\" 2<\"$$3\"; shift 3; exec \"$$@\"|pawket|in|out|sound|ff|-i|fd:"
+    let reads = FdRun { program: "ff", input: "in", quiet: true }
+    assert std.text.join(reads.tool(5).args, "|") == "-c|exec <\"$$1\" >/dev/null; shift 1; exec \"$$@\"|pawket|in|ff"
+}
+
+test "strange paths are opened, not run" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let input = "${folder.path()}/a \"b\" $$(date); ` '*"
+        let output = "${folder.path()}/-out $$HOME"
+        std.sys.write_text(input, "hello")?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let run = FdRun { program: "/bin/cat", input: input.clone(), output: Option.Some(output.clone()) }
+        assert run_tool(run.tool(5000), progress)?.ok
+        assert std.sys.Fs.read_text(output)? == "hello"
+        assert std.sys.Fs.list(folder.path())?.len() == 2
+        let missing = FdRun { program: "/nowhere/cat", input: input.clone() }
+        assert convert_never_started(run_tool(missing.tool(5000), progress)?)
+    }
+}

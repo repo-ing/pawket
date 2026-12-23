@@ -1,0 +1,315 @@
+/// The typed record an agent gets for each saved file.
+///
+/// Inspection says what a site offers; an artifact says what was saved: where it is, its checksum,
+/// and its length, picture and tracks, measured from the file when ffprobe is available.
+namespace pawket_blood
+
+priv const ARTIFACT_HASH_CHUNK: u64 = 1024 * 1024
+
+@derive(std.Json, Eq, Show)
+pub struct Artifact {
+    pub path: str,
+    pub filename: str,
+    pub bytes: u64,
+    pub sha256: str,
+    /// video, audio or image: what the saved file is, after any conversion.
+    pub kind: MediaKind,
+    pub mime_type: str,
+    pub extension: str,
+    @std.Json(omit_empty) pub duration_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub width: Option<u32> = Option.None,
+    @std.Json(omit_empty) pub height: Option<u32> = Option.None,
+    /// None when neither the file nor the site says.
+    @std.Json(omit_empty) pub has_audio: Option<bool> = Option.None,
+    @std.Json(omit_empty) pub video_codec: Option<str> = Option.None,
+    @std.Json(omit_empty) pub audio_codec: Option<str> = Option.None,
+    /// True when the facts above were read from the saved file; false when they are what the
+    /// site stated.
+    pub measured: bool,
+    /// The link a download or thumbnail came from.
+    @std.Json(omit_empty) pub source: Option<ArtifactSource> = Option.None,
+    /// The saved file a clip or frame was cut from.
+    @std.Json(omit_empty) pub derived_from: Option<Derivation> = Option.None,
+    /// Kept for clients written before artifacts: the same as `source.url`.
+    @std.Json(omit_empty) pub source_url: Option<str> = Option.None,
+    /// Something about how it was saved that is worth passing on, e.g. that yt-dlp saved a stream
+    /// Pawket's own engine couldn't.
+    @std.Json(omit_empty) pub note: Option<str> = Option.None,
+}
+
+/// How a clip or frame was made from a saved file.
+@derive(std.Json, Eq, Show)
+pub struct Derivation {
+    /// The filename in the output folder.
+    pub file: str,
+    @std.Json(omit_empty) pub start_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub end_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub at_ms: Option<u64> = Option.None,
+}
+
+/// Where a file came from. The title is the site's text: untrusted data.
+@derive(std.Json, Eq, Show)
+pub struct ArtifactSource {
+    pub url: str,
+    pub title: str,
+    pub provider: str,
+    pub format_id: str,
+    @std.Json(omit_empty) pub format_label: Option<str> = Option.None,
+}
+
+/// What kind of file a format saves, after any conversion.
+pub fn artifact_saved_kind(format: MediaFormat) -> MediaKind {
+    match format.choice {
+        .Some(choice) => choice.mode,
+        .None => format.kind,
+    }
+}
+
+/// Build the record for a finished save. `measured` comes from the file.
+pub fn artifact_build(info: MediaInfo, format: MediaFormat, move saved: DownloadResult, sha256: str, measured: Option<FileFacts>) -> Artifact {
+    let is_measured = measured is .Some(_)
+    let facts: FileFacts = match measured {
+        .Some(f) => f.clone(),
+        .None => artifact_stated_facts(format),
+    }
+    // A file stated as video that turns out to hold no picture is audio.
+    let stated = artifact_saved_kind(format)
+    let kind = if stated is .Video && is_measured && facts.width is .None { MediaKind.Audio } else { stated }
+    let has_audio = if is_measured { Option.Some(facts.has_audio) } else { format.has_audio }
+    let source_url = saved.source_url.clone()
+    let artifact = artifact_describe(move saved, sha256, move facts, is_measured, kind, format.mime_type)
+    artifact.source = Option.Some(artifact_source_of(info, format.id, format.label.clone()))
+    artifact.source_url = Option.Some(source_url)
+    artifact.has_audio = has_audio
+    artifact
+}
+
+/// The record for a site's thumbnail.
+pub fn artifact_build_thumbnail(info: MediaInfo, move saved: DownloadResult, sha256: str, measured: Option<FileFacts>) -> Artifact {
+    let source_url = saved.source_url.clone()
+    let artifact = artifact_describe(move saved, sha256, artifact_facts_or_none(measured), measured is .Some(_), MediaKind.Image, "")
+    artifact.source = Option.Some(artifact_source_of(info, "thumbnail", Option.None))
+    artifact.source_url = Option.Some(source_url)
+    artifact
+}
+
+/// The record for a clip or frame made from a saved file.
+pub fn artifact_build_derived(move saved: DownloadResult, sha256: str, measured: Option<FileFacts>, kind: MediaKind, move derived_from: Derivation) -> Artifact {
+    let artifact = artifact_describe(move saved, sha256, artifact_facts_or_none(measured), measured is .Some(_), kind, "")
+    artifact.derived_from = Option.Some(move derived_from)
+    artifact
+}
+
+priv fn artifact_facts_or_none(measured: Option<FileFacts>) -> FileFacts {
+    match measured {
+        .Some(f) => f.clone(),
+        .None => FileFacts {},
+    }
+}
+
+priv fn artifact_source_of(info: MediaInfo, format_id: str, move format_label: Option<str>) -> ArtifactSource {
+    ArtifactSource {
+        url: info.source_url.clone(),
+        title: info.title.clone(),
+        provider: info.provider.clone(),
+        format_id: format_id.clone(),
+        format_label: move format_label,
+    }
+}
+
+/// The fields every artifact has, from the saved file and its facts.
+priv fn artifact_describe(move saved: DownloadResult, sha256: str, move facts: FileFacts, is_measured: bool, kind: MediaKind, stated_mime: str) -> Artifact {
+    let extension = std.text.lower(artifact_extension(saved.filename))
+    Artifact {
+        mime_type: artifact_mime_for(extension, kind) ?? stated_mime.clone(),
+        extension,
+        path: saved.path.clone(),
+        filename: saved.filename.clone(),
+        bytes: saved.bytes,
+        sha256: sha256.clone(),
+        kind,
+        // A still has no length, whatever ffprobe says about one frame.
+        duration_ms: if kind is .Image { Option.None } else { facts.duration_ms },
+        width: facts.width,
+        height: facts.height,
+        has_audio: if is_measured { Option.Some(facts.has_audio) } else { Option.None },
+        video_codec: facts.video_codec.clone(),
+        audio_codec: facts.audio_codec.clone(),
+        measured: is_measured,
+        note: saved.note.clone(),
+    }
+}
+
+/// What follows the last dot of a file's name, or nothing: `.hidden` has no extension.
+pub fn artifact_extension(name: str) -> str {
+    let at = name.len()
+    while at > 1 {
+        at -= 1
+        if name.byte(at) == '.' { return name[at + 1..].clone() }
+    }
+    ""
+}
+
+/// What the site said, for when the file can't be measured. A conversion to sound keeps the length
+/// but not the picture.
+priv fn artifact_stated_facts(format: MediaFormat) -> FileFacts {
+    let picture = !(artifact_saved_kind(format) is .Audio)
+    FileFacts {
+        duration_ms: format.duration_ms,
+        width: if picture { format.width } else { Option.None },
+        height: if picture { format.height } else { Option.None },
+        has_audio: format.has_audio ?? false,
+    }
+}
+
+priv fn artifact_mime_for(extension: str, kind: MediaKind) -> Option<str> {
+    let audio = kind is .Audio
+    let mime = match extension {
+        "mp4" | "m4v" => if audio { "audio/mp4" } else { "video/mp4" },
+        "webm" => if audio { "audio/webm" } else { "video/webm" },
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/ogg; codecs=opus",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "weba" => "audio/webm",
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => return Option.None,
+    }
+    Option.Some(mime)
+}
+
+/// Bytes as lowercase hex.
+pub fn server_hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_hex_u64(b.to_u64(), 2) }
+    out
+}
+
+/// SHA-256 of a file, as lowercase hex.
+pub fn artifact_sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let read = std.sys.Fs.read_some_max(fd, mut chunk, ARTIFACT_HASH_CHUNK)?
+        if read == 0 { break }
+        hasher.update(chunk.view_of())
+    }
+    server_hex(hasher.finish())
+}
+
+priv fn artifact_test_info() -> MediaInfo {
+    MediaInfo { source_url: "https://example.com/clip", title: "Clip", provider: "direct_https" }
+}
+
+priv fn artifact_test_saved(name: str) -> DownloadResult {
+    DownloadResult { filename: name.clone(), path: "/downloads/$name", bytes: 1234, source_url: "https://example.com/clip" }
+}
+
+priv fn artifact_test_video() -> MediaFormat {
+    MediaFormat {
+        id: "original", url: "", extension: "mp4", mime_type: "video/mp4", kind: MediaKind.Video,
+        width: Option.Some(1920), height: Option.Some(1080), duration_ms: Option.Some(5000), has_audio: Option.Some(true),
+    }
+}
+
+test "measured facts win over what the site said" {
+    let measured = FileFacts {
+        duration_ms: Option.Some(4980), width: Option.Some(1280), height: Option.Some(720),
+        has_audio: false, video_codec: Option.Some("h264"),
+    }
+    let artifact = artifact_build(artifact_test_info(), artifact_test_video(), artifact_test_saved("Clip.mp4"), "ab", Option.Some(measured))
+    assert artifact.measured
+    assert artifact.width == Option.Some(1280)
+    assert artifact.has_audio == Option.Some(false)
+    assert artifact.duration_ms == Option.Some(4980)
+    assert artifact.kind is .Video
+    assert artifact.mime_type == "video/mp4"
+    let .Some(source) = artifact.source else { fail std.Malformed { at: 0 } }
+    assert source.format_id == "original"
+    assert artifact.source_url == Option.Some(source.url.clone())
+}
+
+test "a conversion to sound is typed as audio without a picture" {
+    let mp3 = artifact_test_video()
+    mp3.id = "original-as-mp3"
+    mp3.choice = Option.Some(Choice { mode: MediaKind.Audio })
+    let artifact = artifact_build(artifact_test_info(), mp3, artifact_test_saved("Clip.mp3"), "ab", Option.None)
+    assert !artifact.measured
+    assert artifact.kind is .Audio
+    assert artifact.mime_type == "audio/mpeg"
+    assert artifact.extension == "mp3"
+    assert artifact.width is .None && artifact.height is .None
+    assert artifact.duration_ms == Option.Some(5000)
+}
+
+test "an unknown extension keeps the site type and unstated sound stays unknown" {
+    let format = artifact_test_video()
+    format.has_audio = Option.None
+    let artifact = artifact_build(artifact_test_info(), format, artifact_test_saved("Clip.bin"), "ab", Option.None)
+    assert artifact.mime_type == "video/mp4"
+    assert artifact.has_audio is .None
+}
+
+test "a measured video with no picture is typed as audio" {
+    let measured = FileFacts { has_audio: true, audio_codec: Option.Some("aac") }
+    let artifact = artifact_build(artifact_test_info(), artifact_test_video(), artifact_test_saved("Clip.mp4"), "ab", Option.Some(measured))
+    assert artifact.kind is .Audio
+    assert artifact.mime_type == "audio/mp4"
+}
+
+test "clips name their source file and stills have no length" {
+    let frame = FileFacts { width: Option.Some(320), height: Option.Some(240), duration_ms: Option.Some(40) }
+    let derived = Derivation { file: "Clip.mp4", at_ms: Option.Some(2000) }
+    let artifact = artifact_build_derived(artifact_test_saved("Clip-frame-2000ms.jpg"), "ab", Option.Some(frame), MediaKind.Image, derived)
+    assert artifact.kind is .Image
+    assert artifact.mime_type == "image/jpeg"
+    assert artifact.duration_ms is .None
+    assert artifact.width == Option.Some(320)
+    let .Some(from) = artifact.derived_from else { fail std.Malformed { at: 0 } }
+    assert from.at_ms == Option.Some(2000)
+    assert artifact.source is .None && artifact.source_url is .None
+    let json = std.json.encode(artifact)
+    assert !json.contains("\"source\"") && !json.contains("\"source_url\"")
+    assert std.json.decode<Artifact>(json)? == artifact
+}
+
+test "a thumbnail names the link it came from" {
+    let artifact = artifact_build_thumbnail(artifact_test_info(), artifact_test_saved("Clip-thumbnail.jpg"), "ab", Option.None)
+    let .Some(source) = artifact.source else { fail std.Malformed { at: 0 } }
+    assert source.format_id == "thumbnail"
+    assert artifact.kind is .Image && !artifact.measured && artifact.has_audio is .None
+}
+
+test "an extension is what follows the last dot, as in Rust" {
+    assert artifact_extension("a.tar.gz") == "gz"
+    assert artifact_extension("Clip") == ""
+    assert artifact_extension(".hidden") == ""
+    assert artifact_extension("a.") == ""
+    assert artifact_extension("") == ""
+}
+
+test "hashes files in chunks" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("pawket-artifact")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let file = directory.join("a")?
+        std.sys.Fs.write(file, b"abc")?
+        assert artifact_sha256_file(file)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let big: Vec<u8> = []
+        for _ in 0u64..ARTIFACT_HASH_CHUNK * 2 + 7 { big.push('a') }
+        std.sys.Fs.write(file, big)?
+        assert artifact_sha256_file(file)?.len() == 64
+    }
+}

@@ -1,0 +1,589 @@
+/// Tests of whole yt-dlp runs, with small shell scripts in place of yt-dlp and names that need no
+/// internet (`YtdlpTestLookup`).
+namespace pawket_blood
+
+/// A stand-in that says it is `version` and then does what `script` says.
+priv fn ytdlp_fake(dir: str, version: str, script: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/yt-dlp-$version"
+    ytdlp_write_new(path, "#!/bin/sh\nfor last; do :; done\n[ \"$$last\" = --version ] && echo $version && exit\ndir='$dir'\n$script\n", 0o755)?
+    path
+}
+
+priv fn ytdlp_code_of(e: PawketError) -> str { "${e.code()}: ${ytdlp_said(e)}" }
+
+priv fn ytdlp_said(e: PawketError) -> str {
+    match e {
+        PawketError.Network { why } | PawketError.SourceUnavailable { why } | PawketError.Storage { why } | PawketError.CookiesUnavailable { why } => why.clone(),
+        _ => "",
+    }
+}
+
+priv fn ytdlp_format_named(id: str, url: str) -> MediaFormat {
+    MediaFormat { id: id.clone(), url: url.clone(), extension: "mp4", mime_type: "video/mp4", kind: MediaKind.Video }
+}
+
+priv fn ytdlp_info_titled(title: str) -> MediaInfo { MediaInfo { source_url: "https://example.org/v", title: title.clone() } }
+
+priv fn ytdlp_names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names.sort()
+    ytdlp_joined_words(names)
+}
+
+// ---- Ported from mod.rs ----
+
+test "ids that spell out a selection skip the look up" {
+    for id in ["ytdlp-1080p", "ytdlp-720p-mute", "ytdlp-mp3-128", "ytdlp-audio-m4a", "ytdlp-best", "ytdlp-quick-mp3"] {
+        std.test.assert_msg(ytdlp_names_selection(id, true), id)
+    }
+    // Conversions need FFmpeg; other providers' IDs and items need a listing.
+    assert !ytdlp_names_selection("ytdlp-mp3-128", false)
+    assert ytdlp_names_selection("ytdlp-audio-m4a", false)
+    for id in ["original", "original-as-mp3-128", "x-1-1280x720", "mp3", "ytdlp-", "ytdlp-99999p"] {
+        std.test.assert_msg(!ytdlp_names_selection(id, true), id)
+    }
+    assert !ytdlp_names_selection("${YTDLP_ITEM_PREFIX}2-best", true)
+}
+
+test "saves that skipped the look up are told apart" {
+    let listed = ytdlp_info_titled("Listed title")
+    let skipped = ytdlp_info_titled("")
+    let named = ytdlp_format_named("ytdlp-1080p", "")
+    assert !ytdlp_skips_look_up(named, listed)
+    assert ytdlp_skips_look_up(named, skipped)
+    for id in [YTDLP_QUICK_VIDEO, "ytdlp-quick-mp3", "ytdlp-quick-original"] {
+        std.test.assert_msg(ytdlp_skips_look_up(ytdlp_format_named(id, ""), listed), id)
+    }
+}
+
+test "a tally adds up separate tracks" {
+    let tally = YtdlpTally {}
+    assert tally.update(100) == 100
+    assert tally.update(300) == 300
+    // The audio track starts from zero after the video finished.
+    assert tally.update(50) == 350
+    assert tally.update(80) == 380
+}
+
+test "the finished file is picked and partials ignored" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        ytdlp_write_new("$dir/clip.mp4", "video", 0o600)?
+        ytdlp_write_new("$dir/clip.f137.mp4.part", "partial-bigger", 0o600)?
+        // A link is not a file yt-dlp saved.
+        std.sys.Fs.symlink("/bin/ls", "$dir/link.mp4")?
+        let file = ytdlp_finished_file(dir)?
+        assert file.name == "clip.mp4"
+        assert file.bytes == 5
+        assert ytdlp_stem("clip.f137.mp4") == "clip.f137"
+        assert ytdlp_extension("clip.f137.mp4") == "mp4"
+        assert ytdlp_extension("clip") == ""
+        assert ytdlp_extension(".mp4") == ""
+        assert ytdlp_extension("a.m/p-4567890123") == "mp456789"
+    }
+}
+
+test "an empty work directory is an error" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let why = try { let _ = ytdlp_finished_file(t.path())?; "none" } catch { e => ytdlp_code_of(e) }
+        assert why == "source_unavailable: yt-dlp finished without saving a file."
+    }
+}
+
+/// What the engine's `ytdlp_version` and `cookies_kind` will say.
+priv fn ytdlp_slot_says(slot: YtdlpSlot) -> str needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    match slot.get() {
+        .Some(b) => {
+            let kind = match b.cookies { .Some(c) => c.kind(), .None => "none" }
+            let said = "${b.version} $kind"
+            YtdlpBackend.release(move b)
+            said
+        },
+        .None => "nothing",
+    }
+}
+
+test "a switched yt-dlp reaches every copy and keeps logins" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let empty = YtdlpSlot.new()
+        defer YtdlpSlot.release(move empty)
+        assert ytdlp_slot_says(empty) == "nothing"
+        let first = ytdlp_check_executable(ytdlp_fake(t.path(), "2026.11.23", "")?)?
+        let slot = empty.detached(Option.Some(YtdlpBackend.with_cookies(move first, CookieSource.browser("firefox")?)))
+        defer YtdlpSlot.release(move slot)
+        let serving = slot.share()
+        defer YtdlpSlot.release(move serving)
+        let newer = ytdlp_check_executable(ytdlp_fake(t.path(), "2026.12.12", "")?)?
+        // A run that started before the switch keeps the old one.
+        let running = slot.get()
+        slot.replace(move newer)
+        assert ytdlp_slot_says(serving) == "2026.12.12 firefox"
+        let old = match move running { .Some(b) => { let v = b.version.clone(); YtdlpBackend.release(move b); v }, .None => "gone" }
+        assert old == "2026.11.23"
+        assert ytdlp_slot_says(empty) == "nothing"
+        // A copy that doesn't run is refused before anything changes.
+        ytdlp_write_new("${t.path()}/broken", "#!/bin/sh\nexit 1\n", 0o755)?
+        ytdlp_write_new("${t.path()}/odd", "#!/bin/sh\necho 'v1; rm'\n", 0o755)?
+        ytdlp_write_new("${t.path()}/plain", "#!/bin/sh\necho 2026.12.12\n", 0o644)?
+        for name in ["broken", "odd", "plain", "missing"] {
+            let why = try { YtdlpBackend.release(ytdlp_check_executable("${t.path()}/$name")?); "none" } catch { e => e.code() }
+            std.test.assert_msg(why == "backend_unavailable", name)
+        }
+        assert ytdlp_slot_says(serving) == "2026.12.12 firefox"
+    }
+}
+
+test "a known version is used without running yt-dlp" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        ytdlp_write_new("$dir/yt-dlp", "#!/bin/sh\ntouch '$dir/ran'\necho 2026.11.23\n", 0o755)?
+        let known = ytdlp_known_executable("$dir/yt-dlp", "2026.12.12")?
+        assert known.version == "2026.12.12"
+        YtdlpBackend.release(move known)
+        std.test.assert_msg(!std.sys.Fs.exists("$dir/ran")?, "yt-dlp ran")
+        // Still refused: a missing file, or a version yt-dlp would never print.
+        let missing = try { YtdlpBackend.release(ytdlp_known_executable("$dir/missing", "2026.12.12")?); false } catch { _ => true }
+        assert missing
+        let odd = try { YtdlpBackend.release(ytdlp_known_executable("$dir/yt-dlp", "v1; rm")?); false } catch { _ => true }
+        assert odd
+    }
+}
+
+test "a detached slot leaves the original alone" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let empty = YtdlpSlot.new()
+        defer YtdlpSlot.release(move empty)
+        let original = empty.detached(Option.Some(ytdlp_check_executable(ytdlp_fake(t.path(), "2026.11.23", "")?)?))
+        defer YtdlpSlot.release(move original)
+        let other = original.detached(Option.Some(ytdlp_check_executable(ytdlp_fake(t.path(), "2026.12.12", "")?)?))
+        defer YtdlpSlot.release(move other)
+        assert ytdlp_slot_says(original) == "2026.11.23 none"
+        assert ytdlp_slot_says(other) == "2026.12.12 none"
+    }
+}
+
+/// Looks a Vimeo video up with a stand-in that writes down each link it's given, and answers only
+/// for links holding `serves`; others get Vimeo's refusal. Says what came back and which links
+/// yt-dlp was given.
+priv fn ytdlp_vimeo_look_up(serves: str, login: bool) -> (str, str)
+    needs { std.sys.Fs, std.sys.Env, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { PawketError, std.sys.IoError } {
+    let t = std.test.TempDir.with_prefix("ytdlp")?
+    defer std.test.TempDir.close_quiet(move t)
+    let script = r#"echo "$last" >> "$dir/asked"
+case "$last" in
+*SERVES*) echo '{"title":"Clip","extractor_key":"Vimeo","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360}' ;;
+*) echo 'ERROR: [vimeo] 1: Unable to download webpage: HTTP Error 401: Unauthorized' >&2; exit 1 ;;
+esac"#
+    let backend = ytdlp_check_executable(ytdlp_fake(t.path(), "2026.12.12", script.replace("SERVES", serves))?)?
+    if login { backend = YtdlpBackend.with_cookies(move backend, CookieSource.browser("firefox")?) }
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let source = validate_url("https://vimeo.com/76979871")?
+    let answer = try { let (info, _) = ytdlp_inspect(backend, source, YtdlpAbilities {}, progress)?; info.formats[0].url.clone() } catch { e => ytdlp_code_of(e) }
+    (answer, std.sys.Fs.read_text("${t.path()}/asked") ?? "")
+}
+
+test "a login uses vimeo's own page and then its player" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let page = "https://vimeo.com/76979871"
+        let player = "https://player.vimeo.com/video/76979871"
+        let (_, asked) = ytdlp_vimeo_look_up("player.", false)?
+        assert asked == "$player\n"
+        // Saving a choice goes back to the page that listed it.
+        let (url, asked_page) = ytdlp_vimeo_look_up("//vimeo.com/", true)?
+        assert url == page
+        assert asked_page == "$page\n"
+        // The login is for another site: the player still gets its turn.
+        let (from_player, asked_both) = ytdlp_vimeo_look_up("player.", true)?
+        assert from_player == player
+        assert asked_both == "$page\n$player\n"
+        for login in [false, true] {
+            let (why, _) = ytdlp_vimeo_look_up("nothing", login)?
+            std.test.assert_msg(why.contains("signed-in account"), why)
+        }
+    }
+}
+
+test "a failed run wakes the failure signal" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let empty = YtdlpSlot.new()
+        defer YtdlpSlot.release(move empty)
+        let slot = empty.detached(Option.Some(ytdlp_check_executable(ytdlp_fake(t.path(), "2026.11.23", "")?)?))
+        defer YtdlpSlot.release(move slot)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        assert !slot.wait_failure(30, progress)
+        match slot.get() {
+            .Some(b) => {
+                let first = b.error_from("ERROR: [youtube] abc: Unable to extract nsig")
+                let _ = b.error_from("ERROR: again")
+                YtdlpBackend.release(move b)
+                assert first.code() == "source_unavailable"
+            },
+            .None => { assert false },
+        }
+        assert slot.failure_count() == 2
+        // Several failures wake one wait, once.
+        assert empty.wait_failure(1000, progress)
+        assert !slot.wait_failure(30, progress)
+    }
+}
+
+/// Saves with a stand-in for yt-dlp. Says the file's name, or what went wrong, then how many
+/// failures were counted.
+priv fn ytdlp_try_save(dir: str, script: str, id: str, title: str, into: str, direct: bool) -> str
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { PawketError, std.sys.IoError } {
+    let backend = ytdlp_check_executable(ytdlp_fake(dir, "2026.12.12", script)?)?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let format = ytdlp_format_named(id, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    // A converter that copies its input: Pawket opens the files as its standard input and output.
+    let ffmpeg = "$dir/copy-ffmpeg"
+    if !std.sys.Fs.exists(ffmpeg)? { ytdlp_write_new(ffmpeg, "#!/bin/sh\nexec cat\n", 0o700)? }
+    let said = try {
+        let saved = ytdlp_download_with_options(backend, Option.Some(if id == "ytdlp-mp3" { ffmpeg.clone() } else { "/opt/ffmpeg" }), ytdlp_info_titled(title), format, into, direct, progress)?
+        let right = saved.path == "$into/${saved.filename}" && saved.source_url == "https://example.org/v"
+            && progress.written() == saved.bytes && progress.total() == Option.Some(saved.bytes)
+        if right { "${saved.filename} ${saved.bytes}" } else { "an odd result" }
+    } catch { e => ytdlp_code_of(e) }
+    let failures = backend.failures.count.with { a => a.load(.Acquire) }
+    std.sys.Fs.remove("$dir/yt-dlp-2026.12.12")?
+    "$said, $failures failed"
+}
+
+/// Finds the folder after -P, and saves `text` there as `name`.
+const YTDLP_SAVES: str = r#"echo "$*" > "$dir/args"
+while [ $# -gt 0 ]; do [ "$1" = -P ] && work=$2; shift; done
+"#
+
+test "a save into a percent directory leaves one file and never replaces one" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        // A literal %(...)s in the folder name must not be expanded.
+        let into = "${t.path()}/100%(id)s"
+        let script = "${YTDLP_SAVES}echo 'PAWKET 5 10 NA'; printf '....ftypisom-the-video' > \"$$work/Me at the zoo.mp4\"; printf x > \"$$work/a.part\""
+        assert ytdlp_try_save(t.path(), script, "ytdlp-360p", "Listed: title", into, false)? == "Listed-title.mp4 22, 0 failed"
+        assert ytdlp_names_in(into)? == "Listed-title.mp4"
+        std.sys.Fs.remove("$into/Listed-title.mp4")?
+        ytdlp_write_new("$into/Listed-title.mp4", "mine", 0o600)?
+        assert ytdlp_try_save(t.path(), script, "ytdlp-360p", "Listed: title", into, false)? == "Listed-title-1.mp4 22, 0 failed"
+        assert std.sys.Fs.read_text("$into/Listed-title.mp4")? == "mine"
+        // Without a look-up the name comes from yt-dlp's file.
+        assert ytdlp_try_save(t.path(), script, "ytdlp-360p", "", into, false)? == "Me-at-the-zoo.mp4 22, 0 failed"
+        assert ytdlp_try_save(t.path(), script, "ytdlp-mp3", "Song", into, false)? == "Song.mp3 22, 0 failed"
+        assert ytdlp_names_in(into)? == "Listed-title-1.mp4 Listed-title.mp4 Me-at-the-zoo.mp4 Song.mp3"
+    }
+}
+
+// ---- Ported from process.rs ----
+
+priv fn ytdlp_ask_system(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    std.text.from_utf8_lossy(run_tool(ToolRun { program: program.clone(), args: args.clone(), timeout_ms: 5000 }, progress)?.out).trim().clone()
+}
+
+/// Stops the run once its program has written `ready`.
+priv fn ytdlp_stop_when_there(ready: str, progress: Progress) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..400 {
+        if std.sys.Fs.exists(ready) ?? false { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    progress.cancel()
+}
+
+/// Runs `script` until it has written its process ID, stops it, and says that ID and the answer.
+priv fn ytdlp_run_and_stop(dir: str, script: str) -> (str, str)
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { PawketError, std.sys.IoError } {
+    ytdlp_write_new("$dir/run", "#!/bin/sh\necho $$$$ > '$dir/pid.new'; mv '$dir/pid.new' '$dir/pid'\n$script\n", 0o755)?
+    let backend = ytdlp_known_executable("$dir/run", "1")?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let answer = scope {
+        let stopper = fork { ytdlp_stop_when_there("$dir/pid", progress) }
+        let answer = try { let _ = ytdlp_run(backend, [], 20_000, "late", progress) { _ => () }?; "ended" } catch { e => ytdlp_code_of(e) }
+        std.tasks.Task.join_ok(move stopper)
+        answer
+    }
+    let pid = std.sys.Fs.read_text("$dir/pid") ?? ""
+    std.sys.Fs.remove("$dir/pid")?
+    std.sys.Fs.remove("$dir/run")?
+    (pid.trim().clone(), answer)
+}
+
+test "stopping a run stops its child processes" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        // The shell starts a grandchild that would outlive a plain kill.
+        let (_, answer) = ytdlp_run_and_stop(t.path(), "(sleep 30; echo late > '${t.path()}/marker') & wait")?
+        assert answer == "network_error: stopped"
+        std.sys.Clock.sleep(std.time.millis(200))
+        std.test.assert_msg(ytdlp_ask_system("/usr/bin/pgrep", ["-f", "echo late > '${t.path()}/marker'"])? == "", "grandchild survived")
+    }
+}
+
+test "a stopped run is gone at once" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        for _ in 0..20 {
+            let (pid, _) = ytdlp_run_and_stop(t.path(), "sleep 30 & wait")?
+            assert pid.len > 0
+            std.test.assert_msg(ytdlp_ask_system("/bin/ps", ["-o", "stat=", "-p", pid.clone()])? == "", "still listed after the stop")
+        }
+    }
+}
+
+// ---- Beyond the Rust tests ----
+
+test "yt-dlp gets no Python variables, and the rest of the environment" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        // An = in the path must not be taken for a variable.
+        let path = "${t.path()}/a=b $$HOME"
+        ytdlp_write_new(path, "#!/bin/sh\necho \"$$KEEP|$$PYTHONPATH$$PYTHONHOME$$PYTHONSTARTUP$$PYTHONUSERBASE$$PYTHONINSPECT|$$PYTHONDONTWRITEBYTECODE|$$*\"\n", 0o755)?
+        let env: Vec<str> = ["PATH=/bin:/usr/bin", "KEEP=yes", "PYTHONPATH=1", "PYTHONHOME=2", "PYTHONSTARTUP=3", "PYTHONUSERBASE=4", "PYTHONINSPECT=5"]
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let plain = run_tool(ToolRun { program: "/bin/sh", args: ytdlp_base_args(YTDLP_START, path), env: Option.Some(env.clone()) }, progress)?
+        assert std.text.from_utf8_lossy(plain.out) == "yes|||--ignore-config --no-plugin-dirs\n"
+        let helper = run_tool(ToolRun { program: "/bin/sh", args: ytdlp_base_args(YTDLP_START_HELPER, path), env: Option.Some(env.clone()) }, progress)?
+        assert std.text.from_utf8_lossy(helper.out) == "yes||1|--ignore-config --no-plugin-dirs\n"
+    }
+}
+
+/// The arguments the stand-in was given, without the proxy's changing port and the work folder.
+priv fn ytdlp_seen_args(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words: Vec<str> = []
+    let hide = false
+    for w in (std.sys.Fs.read_text("$dir/args") ?? "").trim().split(" ") {
+        words.push(if hide { "X" } else { w.clone() })
+        hide = w == "--proxy" || w == "-P"
+    }
+    ytdlp_joined_words(words)
+}
+
+const YTDLP_TEST_START: str = "--ignore-config --no-plugin-dirs --no-warnings --color never --no-playlist --socket-timeout 30 --downloader native --proxy X"
+
+test "every kind of run gets exactly its arguments" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let source = validate_url("https://www.youtube.com/watch?v=jNQXAC9IVRw")?
+        let made = ytdlp_check_executable(ytdlp_fake(dir, "1", "echo \"$$*\" > \"$$dir/args\"; echo '{\"title\":\"T\",\"url\":\"https://cdn.example.com/a.mp4\",\"ext\":\"mp4\"}'")?)?
+        let backend = YtdlpBackend.with_cookies(move made, CookieSource.browser("safari")?)
+        defer YtdlpBackend.release(move backend)
+        let (info, generic) = ytdlp_inspect(backend, source, YtdlpAbilities {}, progress)?
+        assert info.title == "T"
+        assert !generic
+        assert ytdlp_seen_args(dir)? == "$YTDLP_TEST_START --cookies-from-browser safari -J --flat-playlist --playlist-end 50 -- ${source.text}"
+
+        let subs = ytdlp_check_executable(ytdlp_fake(dir, "2", "${YTDLP_SAVES}echo \"$$work\" > \"$$dir/work\"; echo WEBVTT > \"$$work/captions.en-GB.vtt\"")?)?
+        defer YtdlpBackend.release(move subs)
+        assert ytdlp_caption_text(subs, source, "en-GB", true, progress)? == "WEBVTT\n"
+        assert ytdlp_seen_args(dir)? == "$YTDLP_TEST_START --skip-download --ignore-no-formats-error --playlist-end 1 --write-auto-subs --sub-langs ^en-GB$$ --sub-format vtt/srt -P X -o captions.%(ext)s -- ${source.text}"
+        let pattern = try { ytdlp_caption_text(subs, source, "en.*", false, progress)? } catch { e => ytdlp_code_of(e) }
+        assert pattern == "format_unavailable: "
+        let none = try { ytdlp_caption_text(subs, source, "de", false, progress)? } catch { e => ytdlp_code_of(e) }
+        assert none == "source_unavailable: The site listed captions, but yt-dlp couldn't fetch them."
+        let work = std.sys.Fs.read_text("$dir/work")?
+        assert work.starts_with("/tmp/pawket-captions-")
+        std.test.assert_msg(!std.sys.Fs.exists(work.trim())?, "the captions folder is still there")
+
+        let into = "$dir/out"
+        let save = "${YTDLP_SAVES}printf '....ftypisom' > \"$$work/a.m4a\""
+        let start = "$YTDLP_TEST_START --newline --progress --progress-template $YTDLP_PROGRESS_TEMPLATE --no-mtime --concurrent-fragments 4 --playlist-items 1 -P X -o $YTDLP_OUTPUT_TEMPLATE --ffmpeg-location /opt/ffmpeg"
+        let _ = ytdlp_try_save(dir, save, "ytdlp-audio-m4a", "T", into, false)?
+        assert ytdlp_seen_args(dir)? == "$start -f ba[ext=m4a]/ba/b[ext=m4a] -- ${source.text}"
+        let _ = ytdlp_try_save(dir, save, "ytdlp-quick-original", "T", into, false)?
+        assert ytdlp_seen_args(dir)? == "$start --match-filter $YTDLP_NOT_LIVE -f ba -- ${source.text}"
+    }
+}
+
+test "a save that goes wrong says why and leaves nothing" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let into = "$dir/out"
+        assert ytdlp_try_save(dir, "${YTDLP_SAVES}echo '<html>no' > \"$$work/a.mp4\"", "ytdlp-best", "T", into, false)? == "not_media: , 0 failed"
+        assert ytdlp_try_save(dir, "${YTDLP_SAVES}: > \"$$work/a.mp4\"", "ytdlp-best", "T", into, false)? == "not_media: , 0 failed"
+        assert ytdlp_try_save(dir, "${YTDLP_SAVES}printf '....ftypisom' > \"$$work/noname\"", "ytdlp-best", "T", into, false)? == "not_media: , 0 failed"
+        assert ytdlp_try_save(dir, "exit 0", "ytdlp-best", "T", into, false)? == "source_unavailable: yt-dlp finished without saving a file., 0 failed"
+        assert ytdlp_try_save(dir, "exit 0", "ytdlp-best", "", into, false)? == "source_unavailable: $YTDLP_LIVE, 0 failed"
+        assert ytdlp_try_save(dir, "exit 0", "original", "T", into, false)? == "format_unavailable: , 0 failed"
+        assert ytdlp_try_save(dir, "exit 127", "ytdlp-best", "T", into, false)? == "backend_unavailable: , 0 failed"
+        assert ytdlp_try_save(dir, "echo 'ERROR: HTTP Error 403: Forbidden' >&2; exit 1", "ytdlp-quick-original", "T", into, true)? == "format_unavailable: , 0 failed"
+        let refused = ytdlp_try_save(dir, "echo 'ERROR: HTTP Error 403: Forbidden' >&2; exit 1", "ytdlp-quick-original", "T", into, false)?
+        std.test.assert_msg(refused.ends_with(", 1 failed"), refused)
+        assert ytdlp_names_in(into)? == ""
+    }
+}
+
+test "a stopped save leaves nothing and is no failure" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", "${YTDLP_SAVES}echo 'PAWKET 5 10 NA'; printf half > \"$$work/a.mp4.part\"; touch \"$$dir/ready\"; sleep 30")?)?
+        defer YtdlpBackend.release(move backend)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let format = ytdlp_format_named("ytdlp-best", "https://example.org/v")
+        let answer = scope {
+            let stopper = fork { ytdlp_stop_when_there("$dir/ready", progress) }
+            let answer = try { ytdlp_download_with_options(backend, Option.None, ytdlp_info_titled("T"), format, "$dir/out", false, progress)?.path } catch { e => ytdlp_code_of(e) }
+            std.tasks.Task.join_ok(move stopper)
+            answer
+        }
+        assert answer == "network_error: stopped"
+        assert progress.written() == 5
+        assert backend.failures.count.with({ a => a.load(.Acquire) }) == 0
+        assert ytdlp_names_in("$dir/out")? == ""
+    }
+}
+
+/// A stand-in for the helper: answers each request, and says which process did.
+const YTDLP_TEST_HELPER: str = r#"case "$last" in pawket-audio:worker) ;; *) exit 9 ;; esac
+echo "$*" >> "$dir/started"
+while read -r line; do
+  echo "$line" >> "$dir/asked"
+  folder=${line#*\"directory\":\"}; folder=${folder%%\"*}
+  case "$line" in
+  *aaaaaaaaaaa*) echo '{"written": 4, "total": 12}'; printf '....ftypisom' > "$folder/Song.m4a"; echo '{"done": true}' ;;
+  *bbbbbbbbbbb*) echo '{"done": false, "unavailable": true}' ;;
+  *ccccccccccc*) echo 'not json' ;;
+  *eeeeeeeeeee*) echo $$ > "$dir/pid.new"; mv "$dir/pid.new" "$dir/pid"; sleep 30 ;;
+  *) echo '{"done": false}' ;;
+  esac
+done"#
+
+/// Says the helper's plugin folder, which must be gone once the backend is.
+priv fn ytdlp_use_helper(dir: str) -> str
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.test.Asserts }
+    fails { PawketError, std.sys.IoError, std.Malformed } {
+    let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", YTDLP_TEST_HELPER)?)?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    backend.warm_audio()
+    backend.warm_audio()
+    let answers: Vec<str> = []
+    for id in ["aaaaaaaaaaa", "ddddddddddd", "bbbbbbbbbbb", "aaaaaaaaaaa", "ccccccccccc", "aaaaaaaaaaa"] {
+        answers.push(try { "${backend.worker.download(backend, id, dir, progress)?}" } catch { e => e.code() })
+    }
+    std.test.assert_msg(ytdlp_joined_words(answers) == "true false format_unavailable true false true", ytdlp_joined_words(answers))
+    assert progress.written() == 4
+    assert progress.total() == Option.Some(12u64)
+    // One for the first five requests, and one after the unreadable answer.
+    let started = std.sys.Fs.read_text("$dir/started")?.trim().clone().split("\n")
+    assert started.len() == 2
+    assert started[0].contains("--no-plugin-dirs")
+    assert started[0].ends_with("youtube:player_client=tv_samsung;skip=hls,dash;webpage_skip=initial_data;player_skip=initial_data,configs -o $YTDLP_OUTPUT_TEMPLATE -- pawket-audio:worker")
+
+    // The whole save, with the file the helper made.
+    let format = ytdlp_format_named("ytdlp-quick-original", "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+    let saved = ytdlp_download_with_options(backend, Option.None, ytdlp_info_titled("Listed"), format, "$dir/out", true, progress)?
+    assert saved.filename == "Song.m4a"
+    assert ytdlp_names_in("$dir/out")? == "Song.m4a"
+    let words = started[1].split(" ")
+    let plugin = ""
+    for i in 1..words.len() { if words[i - 1] == "--plugin-dirs" { plugin = words[i].clone() } }
+    assert std.sys.Fs.read_text("$plugin/$YTDLP_PLUGIN_DIR/audio.py")? == YTDLP_WORKER_PLUGIN
+    plugin
+}
+
+test "the warm helper is used again until something goes wrong" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let plugin = ytdlp_use_helper(t.path())?
+        assert plugin.starts_with("/tmp/pawket-worker-")
+        std.test.assert_msg(!std.sys.Fs.exists(plugin)?, "the plugin folder is still there")
+        std.test.assert_msg(ytdlp_ask_system("/usr/bin/pgrep", ["-f", plugin.clone()])? == "", "the helper is still there")
+    }
+}
+
+test "stopping a save ends the helper too" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", YTDLP_TEST_HELPER)?)?
+        defer YtdlpBackend.release(move backend)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let answer = scope {
+            let stopper = fork { ytdlp_stop_when_there("$dir/pid", progress) }
+            let answer = try { "${backend.worker.download(backend, "eeeeeeeeeee", dir, progress)?}" } catch { e => ytdlp_code_of(e) }
+            std.tasks.Task.join_ok(move stopper)
+            answer
+        }
+        assert answer == "network_error: stopped"
+        let pid = std.sys.Fs.read_text("$dir/pid")?.trim().clone()
+        assert pid.len > 0
+        assert ytdlp_ask_system("/bin/ps", ["-o", "stat=", "-p", pid.clone()])? == ""
+        assert ytdlp_ask_system("/usr/bin/pgrep", ["-g", pid.clone()])? == ""
+    }
+}
+
+/// Takes the slot's yt-dlp again and again, and counts how often it was one of the two real ones.
+priv fn ytdlp_use_slot(slot: YtdlpSlot) -> u64 needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let right = 0u64
+    for _ in 0..500 {
+        let said = ytdlp_slot_says(slot)
+        if said == "1 safari" || said == "2 safari" { right += 1 }
+    }
+    right
+}
+
+test "a slot can be switched while other tasks use it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = ytdlp_fake(t.path(), "1", "")?
+        let empty = YtdlpSlot.new()
+        defer YtdlpSlot.release(move empty)
+        let first = ytdlp_known_executable(path, "1")?
+        let slot = empty.detached(Option.Some(YtdlpBackend.with_cookies(move first, CookieSource.browser("safari")?)))
+        defer YtdlpSlot.release(move slot)
+        let right = scope {
+            let a = fork { ytdlp_use_slot(slot) }
+            let b = fork { ytdlp_use_slot(slot) }
+            for n in 0u64..200 {
+                match try { Option.Some(ytdlp_known_executable(path, "${n % 2 + 1}")?) } catch { _ => Option<YtdlpBackend>.None } {
+                    .Some(next) => slot.replace(move next),
+                    .None => {},
+                }
+            }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+        }
+        assert right == 1000
+        assert ytdlp_slot_says(slot) == "2 safari"
+    }
+}

@@ -1,0 +1,126 @@
+/// Transcripts for the agent, from the captions a site publishes.
+namespace pawket_blood
+
+/// Longest requested language echoed back in an error.
+pub const MAX_ECHO_CHARS: u64 = 32
+
+/// What the agent asked for.
+pub struct TranscriptRequest {
+    pub lang: Option<str> = Option.None,
+    /// Start the page at the first segment starting at or after this time.
+    pub from_ms: u64 = 0,
+    /// Include timed segments, not only the text.
+    pub timed: bool = false,
+}
+
+/// A transcript, with where it came from and what else is available.
+@derive(std.Json)
+pub struct TranscriptResult {
+    @std.Json(flatten: true) pub transcript: Transcript,
+    @std.Json(omit_empty) pub label: Option<str> = Option.None,
+    /// Every caption track the link offers, without their addresses.
+    pub available: Vec<CaptionTrack>,
+    pub source: TranscriptSource,
+}
+
+/// The title is the site's text: untrusted data.
+@derive(std.Json, Eq, Show)
+pub struct TranscriptSource { pub url: str, pub title: str, pub provider: str }
+
+/// One page of the transcript of a link, from the captions its site publishes. Saves no file, so
+/// read-only servers allow it and it uses no saves.
+pub fn Agent.transcript(a: Agent, url: str, request: TranscriptRequest, progress: Progress) -> TranscriptResult
+    needs { Machine }
+    fails { AgentError } {
+    // The page it ended up on must be allowed before Pawket fetches anything more from it, captions
+    // or yt-dlp's look at the page.
+    let first = a.inspect(url, progress)?
+    let info = try { a.engine.with_captions(move first, progress)? } catch { e => fail acquire_stopped_or(e, progress) }
+    agent_allow(a, info.source_url)?
+    let track = transcript_chosen_track(a.policy, info, request.lang)?
+    let page = try { a.engine.transcript(info, track, request.from_ms, progress)? } catch { e => fail acquire_stopped_or(e, progress) }
+    if !request.timed { page.segments = [] }
+    let available: Vec<CaptionTrack> = []
+    for t in info.captions { available.push(CaptionTrack { lang: t.lang.clone(), label: t.label.clone(), automatic: t.automatic }) }
+    TranscriptResult {
+        transcript: page,
+        label: track.label.clone(),
+        available,
+        source: TranscriptSource { url: info.source_url.clone(), title: info.title.clone(), provider: info.provider.clone() },
+    }
+}
+
+/// The track asked for. A caption file a page links must be on an allowed site too.
+priv fn transcript_chosen_track(policy: Policy, info: MediaInfo, lang: Option<str>) -> CaptionTrack fails { AgentError } {
+    let track = captions_choose_caption(info.captions, lang) ?? fail transcript_no_captions(info, lang)
+    if track.url is .Some(link) {
+        try { policy.check_site(link)? } catch { e => fail AgentError.from_refusal(e) }
+    }
+    track
+}
+
+/// Why there is no transcript: no captions at all, or none in that language.
+priv fn transcript_no_captions(info: MediaInfo, lang: Option<str>) -> AgentError {
+    let names: Vec<str> = []
+    for t in info.captions { names.push(if t.automatic { "${t.lang} (automatic)" } else { t.lang.clone() }) }
+    let available = std.text.join(names, ", ")
+    let message = if names.len() == 0 {
+        "This link has no captions to read. pawket_ingest can write down the speech instead, when Whisper is set up."
+    } else if lang is .Some(asked) {
+        "No ${agent_quoted(agent_echo(asked))} captions here. Available: $available."
+    } else {
+        "Available captions: $available."
+    }
+    AgentError.new("no_captions", message)
+}
+
+/// What an agent sent, short enough to repeat in a message.
+pub fn agent_echo(text: str) -> str { agent_first_chars(text, MAX_ECHO_CHARS) }
+
+/// The first `count` characters of `text`.
+pub fn agent_first_chars(text: str, count: u64) -> str {
+    let raw: [u8] = text
+    let taken = 0u64
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if (b & 0xC0) == 0x80 { continue }
+        if taken == count { return text[0..i].clone() }
+        taken += 1
+    }
+    text.clone()
+}
+
+priv fn transcript_with_tracks(langs: Vec<str>) -> MediaInfo {
+    let info = MediaInfo { source_url: "", title: "" }
+    for lang in langs { info.captions.push(CaptionTrack { lang: lang.clone() }) }
+    info
+}
+
+test "a missing transcript says what is available" {
+    let none = transcript_no_captions(transcript_with_tracks([]), Option.Some("en"))
+    assert none.code == "no_captions"
+    assert none.message == "This link has no captions to read. pawket_ingest can write down the speech instead, when Whisper is set up."
+    let tracks = transcript_with_tracks(["en", "de"])
+    tracks.captions[1].automatic = true
+    let other = transcript_no_captions(tracks, Option.Some(std.text.repeat("ja", 40)))
+    let echoed = std.text.repeat("ja", 16)
+    assert other.message == "No \"$echoed\" captions here. Available: en, de (automatic)."
+}
+
+test "a page's caption file must be on an allowed site" {
+    let info = transcript_with_tracks(["en"])
+    info.captions[0].url = Option.Some("https://other.org/en.vtt")
+    assert transcript_chosen_track(Policy {}, info, Option.None)?.lang == "en"
+    let sites = acquire_sites(["example.com"], false)?
+    assert agent_code(try transcript_chosen_track(sites, info, Option.None)) == "site_not_allowed"
+    info.captions[0].url = Option.Some("https://cdn.example.com/en.vtt")
+    assert transcript_chosen_track(sites, info, Option.Some("en"))?.lang == "en"
+}
+
+test "transcripts check the site before any work" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(acquire_sites(["example.com"], true)?) { agent, _, progress =>
+            assert agent_code(try agent.transcript("https://other.org/video", TranscriptRequest {}, progress)) == "site_not_allowed"
+        }?
+    }
+}

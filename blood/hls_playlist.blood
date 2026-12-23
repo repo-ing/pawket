@@ -1,0 +1,546 @@
+/// HLS playlists (RFC 8216): a master playlist's variants and audio renditions, and a media
+/// playlist's segments with their byte ranges, init sections, AES-128 keys and discontinuities.
+///
+/// What Pawket refuses is decided here, before any media is fetched: DRM always, and features the
+/// engine doesn't have with `Unsupported`, which hands the link to yt-dlp.
+namespace pawket_blood
+
+/// Bytes to fetch: a whole file or a range of one, and the key to it.
+@derive(Eq, Show)
+priv struct HlsPart {
+    url: std.url.Url,
+    /// The first and last byte.
+    range: Option<(u64, u64)>,
+    key: Option<HlsKey>,
+}
+
+/// An AES-128 key's address, and the IV it is used with.
+@derive(Eq, Show)
+priv struct HlsKey { url: std.url.Url, iv: [u8; 16] }
+
+/// A variant stream of a master playlist.
+@derive(Eq, Show)
+priv struct HlsVariant {
+    uri: str,
+    bandwidth: u64,
+    height: Option<u32>,
+    frame_rate: f64,
+    codecs: str,
+    /// The GROUP-ID of its audio renditions.
+    audio: Option<str>,
+}
+
+/// An `EXT-X-MEDIA` audio rendition. Without a URI its sound is inside the variants that name its
+/// group.
+@derive(Eq, Show)
+priv struct HlsRendition { group: str, uri: Option<str>, default: bool }
+
+@derive(Eq, Show)
+priv struct HlsMaster { variants: Vec<HlsVariant>, audio: Vec<HlsRendition> }
+
+@derive(Eq, Show)
+priv struct HlsSegment {
+    part: HlsPart,
+    seconds: f64,
+    /// Its init section, an index into `HlsMedia.inits`.
+    init: Option<u64>,
+    /// How many discontinuities come before it in the playlist.
+    run: u64,
+}
+
+/// A media playlist.
+@derive(Eq, Show)
+priv struct HlsMedia {
+    inits: Vec<HlsPart>,
+    segments: Vec<HlsSegment>,
+    /// It says it is complete. Otherwise the stream is live.
+    ended: bool,
+    sequence: u64,
+}
+
+priv struct HlsAttribute { name: str, value: str }
+
+/// A key as the playlist states it, before the segment it is for is known.
+priv struct HlsStatedKey { url: std.url.Url, iv: Option<[u8; 16]> }
+
+priv fn hls_drm() -> PawketError {
+    PawketError.SourceUnavailable("This video is DRM-protected, so it can’t be saved.")
+}
+
+/// Where a playlist's text starts: after the mark some editors put first.
+priv fn hls_text_start(text: str) -> u64 { if text.starts_with("\u{feff}") { 3 } else { 0 } }
+
+priv fn hls_is_playlist(text: str) -> bool { text[hls_text_start(text)..].trim_start().starts_with("#EXTM3U") }
+
+/// The lines that hold something.
+priv fn hls_lines(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at = hls_text_start(text)
+    while at < text.len() {
+        let end = std.text.find_from(text, "\n", at) ?? text.len()
+        let line = text[at..end].trim()
+        if line.len() > 0 { found.push(line) }
+        at = end + 1
+    }
+    found
+}
+
+priv fn hls_is_master(text: str) -> bool { hls_lines(text).any({ line => line.starts_with("#EXT-X-STREAM-INF:") }) }
+
+/// What follows `tag` in a line that starts with it.
+priv fn hls_after(line: str, tag: str) -> Option<str> {
+    if line.starts_with(tag) { .Some(line[tag.len()..].clone()) } else { .None }
+}
+
+priv fn hls_u32(text: str) -> Option<u32> {
+    let n = std.text.parse_u64(text) ?? return .None
+    if n <= 0xffff_ffff { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn hls_float(found: Vec<HlsAttribute>, name: str) -> f64 {
+    let text = hls_value(found, name) ?? return 0.0
+    std.num.parse_f64(text) ?? 0.0
+}
+
+priv fn hls_master(text: str) -> HlsMaster fails { PawketError } {
+    let master = HlsMaster { variants: [], audio: [] }
+    let pending: Option<Vec<HlsAttribute>> = .None
+    for line in hls_lines(text) {
+        if hls_after(line, "#EXT-X-STREAM-INF:") is .Some(rest) {
+            pending = .Some(hls_attributes(rest))
+        } else if hls_after(line, "#EXT-X-SESSION-KEY:") is .Some(rest) {
+            hls_refuse_drm(hls_attributes(rest))?
+        } else if line.starts_with("#EXT-X-FAXS-CM:") {
+            fail hls_drm()
+        } else if line.starts_with("#EXT-X-DEFINE:") {
+            fail PawketError.Unsupported
+        } else if hls_after(line, "#EXT-X-MEDIA:") is .Some(rest) {
+            let found = hls_attributes(rest)
+            if hls_value(found, "TYPE") != .Some("AUDIO") { continue }
+            master.audio.push(HlsRendition {
+                group: hls_value(found, "GROUP-ID") ?? "",
+                uri: hls_value(found, "URI"),
+                default: hls_value(found, "DEFAULT") == .Some("YES"),
+            })
+        } else if !line.starts_with("#") {
+            if pending is .Some(found) { master.variants.push(hls_variant(line, found)) }
+            pending = .None
+        }
+    }
+    if master.variants.len() == 0 { fail PawketError.Unsupported }
+    master
+}
+
+priv fn hls_variant(uri: str, found: Vec<HlsAttribute>) -> HlsVariant {
+    let height: Option<u32> = .None
+    if hls_value(found, "RESOLUTION") is .Some(size) {
+        if (try size.split_once("x")).ok() is .Some(sides) { height = hls_u32(sides.after) }
+    }
+    HlsVariant {
+        uri: uri.clone(),
+        bandwidth: hls_float(found, "BANDWIDTH").to_u64(),
+        height,
+        frame_rate: hls_float(found, "FRAME-RATE"),
+        codecs: hls_value(found, "CODECS") ?? "",
+        audio: hls_value(found, "AUDIO"),
+    }
+}
+
+/// Sound only: its codecs are stated and none of them is video.
+priv fn hls_audio_only(v: HlsVariant) -> bool {
+    v.codecs.len() > 0 && v.height is .None && !hls_names_codec(v.codecs, [
+        "avc", "hvc", "hev", "dvh", "dva", "vp0", "vp8", "vp9", "av01", "mp4v",
+    ])
+}
+
+priv fn hls_has_audio_codec(codecs: str) -> bool {
+    hls_names_codec(std.text.ascii_lower_str(codecs), ["mp4a", "ac-3", "ec-3", "ac-4", "opus", "flac", "alac", "mp3"])
+}
+
+priv fn hls_names_codec(codecs: str, names: Vec<str>) -> bool {
+    for codec in codecs.split(",") {
+        for name in names {
+            if codec.trim().starts_with(name) { return true }
+        }
+    }
+    false
+}
+
+/// The variant to save: the tallest no taller than `cap`, preferring H.264 with AAC sound, then
+/// frame rate, then bandwidth, as Pawket's yt-dlp choices sort them.
+priv fn hls_choose(master: HlsMaster, cap: Option<u32>) -> Option<HlsVariant> {
+    let any_height = master.variants.any({ v => v.height is .Some(_) })
+    let best: Option<u64> = .None
+    for at in 0..master.variants.len() {
+        let v = master.variants[at].clone()
+        if hls_audio_only(v) { continue }
+        if cap is .Some(limit) {
+            // A master that states no heights at all has one choice.
+            let fits = if v.height is .Some(height) { height <= limit } else { !any_height }
+            if !fits { continue }
+        }
+        if best is .Some(known) && hls_ranks_below(v, master.variants[known]) { continue }
+        best = .Some(at)
+    }
+    if best is .Some(at) { .Some(master.variants[at].clone()) } else { .None }
+}
+
+priv fn hls_ranks_below(a: HlsVariant, b: HlsVariant) -> bool {
+    let (tall_a, tall_b) = (a.height ?? 0, b.height ?? 0)
+    if tall_a != tall_b { return tall_a < tall_b }
+    let (avc_a, avc_b) = (hls_is_avc(a), hls_is_avc(b))
+    if avc_a != avc_b { return avc_b }
+    let (aac_a, aac_b) = (a.codecs.contains("mp4a"), b.codecs.contains("mp4a"))
+    if aac_a != aac_b { return aac_b }
+    if a.frame_rate != b.frame_rate { return a.frame_rate < b.frame_rate }
+    a.bandwidth < b.bandwidth
+}
+
+priv fn hls_is_avc(v: HlsVariant) -> bool { v.codecs.contains("avc1") || v.codecs.contains("avc3") }
+
+/// The variant with only sound, for a stream that has nothing else.
+priv fn hls_best_audio(master: HlsMaster) -> Option<HlsVariant> {
+    let best: Option<u64> = .None
+    for at in 0..master.variants.len() {
+        if !hls_audio_only(master.variants[at]) { continue }
+        if best is .Some(known) && master.variants[at].bandwidth < master.variants[known].bandwidth { continue }
+        best = .Some(at)
+    }
+    if best is .Some(at) { .Some(master.variants[at].clone()) } else { .None }
+}
+
+/// The separate audio playlist for `variant`. None when its sound is inside it, which a default
+/// rendition without a URI also says.
+priv fn hls_audio_for(master: HlsMaster, variant: HlsVariant) -> Option<str> {
+    let group = variant.audio?
+    let first: Option<Option<str>> = .None
+    for rendition in master.audio {
+        if rendition.group != group { continue }
+        if rendition.default { return rendition.uri.clone() }
+        if first is .None { first = .Some(rendition.uri.clone()) }
+    }
+    first ?? .None
+}
+
+priv fn hls_media(text: str, base: std.url.Url) -> HlsMedia fails { PawketError } {
+    let inits: Vec<HlsPart> = []
+    let init: Option<u64> = .None
+    let segments: Vec<HlsSegment> = []
+    let key: Option<HlsStatedKey> = .None
+    let first_sequence: u64 = 0
+    let sequence: u64 = 0
+    let seconds: f64 = 0.0
+    let range: Option<(u64, Option<u64>)> = .None
+    // Where the next byte range of the same file starts when it gives no offset: right after the
+    // previous one.
+    let next_file = ""
+    let next_offset: Option<u64> = .None
+    let ended = false
+    let run: u64 = 0
+    for line in hls_lines(text) {
+        if hls_after(line, "#EXTINF:") is .Some(rest) {
+            seconds = hls_seconds(rest)
+        } else if hls_after(line, "#EXT-X-BYTERANGE:") is .Some(rest) {
+            range = .Some(hls_byte_range(rest)?)
+        } else if hls_after(line, "#EXT-X-MEDIA-SEQUENCE:") is .Some(rest) {
+            sequence = std.text.parse_u64(rest.trim()) ?? fail PawketError.Unsupported
+            first_sequence = sequence
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            // One before the first segment separates nothing.
+            if segments.len() > 0 && segments[segments.len() - 1].run == run { run += 1 }
+        } else if line.starts_with("#EXT-X-ENDLIST") || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
+            ended = true
+        } else if line.starts_with("#EXT-X-FAXS-CM:") {
+            fail hls_drm()
+        } else if line.starts_with("#EXT-X-I-FRAMES-ONLY") || line.starts_with("#EXT-X-GAP") || line.starts_with("#EXT-X-DEFINE:") {
+            fail PawketError.Unsupported
+        } else if hls_after(line, "#EXT-X-KEY:") is .Some(rest) {
+            key = hls_parse_key(hls_attributes(rest), base)?
+        } else if hls_after(line, "#EXT-X-MAP:") is .Some(rest) {
+            let found = hls_attributes(rest)
+            let bytes: Option<(u64, u64)> = .None
+            if hls_value(found, "BYTERANGE") is .Some(stated) {
+                let (length, offset) = hls_byte_range(stated)?
+                bytes = .Some(hls_range(offset ?? 0, length) ?? fail PawketError.Unsupported)
+            }
+            let part = HlsPart {
+                url: hls_join(base, hls_value(found, "URI") ?? fail PawketError.Unsupported)?,
+                range: bytes,
+                key: hls_key_for(key, sequence),
+            }
+            init = inits.find_index { p => p.url == part.url && p.range == part.range }
+            if init is .None {
+                inits.push(part)
+                init = .Some(inits.len() - 1)
+            }
+        } else if !line.starts_with("#") {
+            let url = hls_join(base, line)?
+            let bytes: Option<(u64, u64)> = .None
+            if range is .Some(stated) {
+                let (length, offset) = stated
+                if next_file != url.text { next_offset = .None }
+                let start = offset ?? next_offset ?? fail PawketError.Unsupported
+                let found = hls_range(start, length) ?? fail PawketError.Unsupported
+                next_file = url.text.clone()
+                next_offset = if found.1 == std.u64.MAX { fail PawketError.Unsupported } else { .Some(found.1 + 1) }
+                bytes = .Some(found)
+            }
+            range = .None
+            segments.push(HlsSegment { part: HlsPart { url, range: bytes, key: hls_key_for(key, sequence) }, seconds, init, run })
+            seconds = 0.0
+            if sequence == std.u64.MAX { fail PawketError.Unsupported }
+            sequence += 1
+        }
+    }
+    if segments.len() == 0 && ended { fail PawketError.Unsupported }
+    HlsMedia { inits, segments, ended, sequence: first_sequence }
+}
+
+priv fn hls_seconds(rest: str) -> f64 {
+    let comma = std.text.find(rest, ",") ?? rest.len()
+    let seconds = std.num.parse_f64(rest[0..comma].trim()) ?? return 0.0
+    if seconds.is_finite() && seconds >= 0.0 { seconds } else { 0.0 }
+}
+
+/// The first and last byte of a range.
+priv fn hls_range(offset: u64, length: u64) -> Option<(u64, u64)> {
+    if length == 0 || length - 1 > std.u64.MAX - offset { return .None }
+    .Some((offset, offset + (length - 1)))
+}
+
+/// A segment's key. Without a stated IV it is the media sequence number.
+priv fn hls_key_for(key: Option<HlsStatedKey>, sequence: u64) -> Option<HlsKey> {
+    let .Some(stated) = key else { return .None }
+    .Some(HlsKey { url: stated.url.clone(), iv: stated.iv ?? hls_iv(0, sequence) })
+}
+
+/// An IV from the two halves of its number, big-endian.
+priv fn hls_iv(high: u64, low: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0u8; 16]
+    for at in 0..8 {
+        let by = 56 - 8 * at
+        iv[at] = (high >> by).to_u8()
+        iv[8 + at] = (low >> by).to_u8()
+    }
+    iv
+}
+
+priv fn hls_parse_key(found: Vec<HlsAttribute>, base: std.url.Url) -> Option<HlsStatedKey> fails { PawketError } {
+    hls_refuse_drm(found)?
+    let method = hls_value(found, "METHOD") ?? ""
+    if method == "NONE" { return .None }
+    // SAMPLE-AES with a plain key: not DRM, but beyond this engine.
+    if method != "AES-128" { fail PawketError.Unsupported }
+    let url = hls_join(base, hls_value(found, "URI") ?? fail PawketError.Unsupported)?
+    let iv: Option<[u8; 16]> = .None
+    if hls_value(found, "IV") is .Some(text) { iv = .Some(hls_parse_iv(text) ?? fail PawketError.Unsupported) }
+    .Some(HlsStatedKey { url, iv })
+}
+
+/// Fails for a key only a DRM system can use: any key format but the plain one (FairPlay,
+/// Widevine, PlayReady and the rest name their own), and FairPlay's `skd:` addresses.
+priv fn hls_refuse_drm(found: Vec<HlsAttribute>) fails { PawketError } {
+    if hls_value(found, "METHOD") == .Some("NONE") { return }
+    if hls_value(found, "KEYFORMAT") is .Some(format) && format != "identity" { fail hls_drm() }
+    if hls_value(found, "URI") is .Some(uri) && uri.starts_with("skd:") { fail hls_drm() }
+}
+
+priv fn hls_parse_iv(text: str) -> Option<[u8; 16]> {
+    if !text.starts_with("0x") && !text.starts_with("0X") { return .None }
+    let digits = text[2..].clone()
+    if digits.len() == 0 || digits.len() > 32 { return .None }
+    let whole = std.text.repeat("0", 32 - digits.len())
+    whole.push(digits)
+    let bytes = std.text.from_hex(whole) ?? return .None
+    let iv: [u8; 16] = [0u8; 16]
+    for at in 0..16 { iv[at] = bytes[at] }
+    .Some(iv)
+}
+
+/// `n[@o]`: a length and maybe an offset.
+priv fn hls_byte_range(text: str) -> (u64, Option<u64>) fails { PawketError } {
+    let at = std.text.find(text, "@") ?? text.len()
+    let length = std.text.parse_u64(text[0..at].trim()) ?? fail PawketError.Unsupported
+    if at == text.len() { return (length, .None) }
+    let offset = std.text.parse_u64(text[at + 1..].trim()) ?? fail PawketError.Unsupported
+    (length, .Some(offset))
+}
+
+priv fn hls_join(base: std.url.Url, reference: str) -> std.url.Url fails { PawketError } {
+    try { base.resolve(reference.trim())? } catch { std.Malformed { .. } => fail PawketError.InvalidUrl }
+}
+
+/// `KEY=VALUE,KEY="quoted, value"`.
+priv fn hls_attributes(text: str) -> Vec<HlsAttribute> {
+    let found: Vec<HlsAttribute> = []
+    let at: u64 = 0
+    loop {
+        let equals = std.text.find_from(text, "=", at) ?? break
+        let name = text[at..equals].trim()
+        let from = equals + 1
+        let to = from
+        if from < text.len() && text.byte(from) == '"' {
+            from += 1
+            to = std.text.find_from(text, "\"", from) ?? text.len()
+            at = if to < text.len() { to + 1 } else { to }
+        } else {
+            to = std.text.find_from(text, ",", from) ?? text.len()
+            at = to
+        }
+        found.push(HlsAttribute { name, value: text[from..to].trim() })
+        while at < text.len() && (text.byte(at) == ',' || text.byte(at) == ' ') { at += 1 }
+    }
+    found
+}
+
+priv fn hls_value(found: Vec<HlsAttribute>, name: str) -> Option<str> {
+    for attribute in found {
+        if attribute.name == name { return .Some(attribute.value.clone()) }
+    }
+    .None
+}
+
+priv fn hls_test_url(text: str) -> std.url.Url fails { std.Malformed } { std.url.parse(text)? }
+
+priv fn hls_test_base() -> std.url.Url fails { std.Malformed } { hls_test_url("https://cdn.example.com/show/master.m3u8")? }
+
+priv const HLS_TEST_MASTER: str = "#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"French\",DEFAULT=NO,URI=\"audio/fr.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio/en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",URI=\"subs/en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\",AUDIO=\"aud\"
+v720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=1920x1080,CODECS=\"hvc1.1.6.L120,mp4a.40.2\",AUDIO=\"aud\"
+v1080-hevc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"aud\"
+v1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8500000,RESOLUTION=1920x1080,FRAME-RATE=59.940,CODECS=\"avc1.64002a,mp4a.40.2\",AUDIO=\"aud\"
+v1080-60.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160,CODECS=\"avc1.640033,mp4a.40.2\",AUDIO=\"aud\"
+v2160.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"
+audio-only.m3u8
+"
+
+priv fn hls_test_uri(master: HlsMaster, cap: Option<u32>) -> str {
+    if hls_choose(master, cap) is .Some(v) { v.uri.clone() } else { "nothing" }
+}
+
+test "hls playlist: the tallest within the cap wins then codec then frame rate" {
+    let master = hls_master(HLS_TEST_MASTER)?
+    assert master.variants.len() == 6 && master.audio.len() == 2
+    assert hls_test_uri(master, .Some(1080)) == "v1080-60.m3u8"
+    assert hls_test_uri(master, .None) == "v2160.m3u8"
+    assert hls_test_uri(master, .Some(1079)) == "v720.m3u8"
+    // Nothing that small: never a taller one instead.
+    assert hls_test_uri(master, .Some(480)) == "nothing"
+    let chosen = hls_choose(master, .Some(1080)) ?? master.variants[0].clone()
+    assert hls_audio_for(master, chosen) == .Some("audio/en.m3u8")
+    let sound = hls_best_audio(master)
+    assert sound is .Some(v) && v.uri == "audio-only.m3u8"
+}
+
+test "hls playlist: sound inside the variant needs no audio playlist" {
+    // The default sound is in the variant; the French one is separate.
+    let master = hls_master("#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"main\",DEFAULT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"fr\",DEFAULT=NO,URI=\"fr.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"
+v.m3u8
+")?
+    assert hls_audio_for(master, master.variants[0]) is .None
+    // No height is stated, so any cap takes the one there is.
+    assert hls_test_uri(master, .Some(360)) == "v.m3u8"
+}
+
+test "hls playlist: segments carry ranges keys init sections and runs" {
+    let media = hls_media("#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:7
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"../key.bin\"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1000@800
+media.mp4
+#EXTINF:3.5,
+#EXT-X-BYTERANGE:500
+media.mp4
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"ad.mp4\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"k2\",IV=0x0000000000000000000000000000000a
+#EXTINF:4,
+seg.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4,
+plain.ts
+#EXT-X-ENDLIST
+", hls_test_base()?)?
+    assert media.ended
+    assert media.sequence == 7 && media.inits.len() == 2
+    assert media.inits[0].range == .Some((0, 799))
+    let s = media.segments.clone()
+    assert s.len() == 4
+    assert s[0].part.range == .Some((800, 1799)) && s[0].seconds == 4.0
+    assert s[1].part.range == .Some((1800, 2299))
+    // No IV: the media sequence number, big-endian.
+    assert s[0].part.key is .Some(key) && key.url.text == "https://cdn.example.com/key.bin" && key.iv == hls_iv(0, 7)
+    assert s[2].part.key is .Some(key) && key.iv == hls_iv(0, 10)
+    assert s[3].part.key is .None
+    // The tag before the first segment starts nothing new, and the init section that returns
+    // after the ad is the one already known.
+    assert s[0].run == 0 && s[0].init == .Some(0)
+    assert s[1].run == 0 && s[1].init == .Some(0)
+    assert s[2].run == 1 && s[2].init == .Some(1)
+    assert s[3].run == 2 && s[3].init == .Some(0)
+}
+
+test "hls playlist: a playlist without an end is live" {
+    assert !hls_media("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n", hls_test_base()?)?.ended
+    assert !hls_media("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:2,\na.ts\n", hls_test_base()?)?.ended
+    assert hls_media("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:2,\na.ts\n", hls_test_base()?)?.ended
+}
+
+test "hls playlist: drm is refused and named" {
+    let base = hls_test_base()?
+    for text in [
+        "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://asset\"\n#EXTINF:4,\na.ts\n",
+        "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"k\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n#EXTINF:4,\na.ts\n",
+        "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:4,\na.ts\n",
+    ] {
+        let said = try { let _ = hls_media(text, base)?; "" } catch { e => e.message() }
+        assert said.contains("DRM")
+    }
+    let session = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://a\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n"
+    let said = try { let _ = hls_master(session)?; "" } catch { e => e.message() }
+    assert said.contains("DRM")
+}
+
+test "hls playlist: what the engine lacks is refused not guessed" {
+    let base = hls_test_base()?
+    for text in [
+        "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:4,\na.ts\n",
+        "#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n",
+        "#EXTM3U\n#EXTINF:4,\n#EXT-X-GAP\na.ts\n",
+        "#EXTM3U\n#EXT-X-DEFINE:NAME=\"t\",VALUE=\"1\"\n",
+        "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:0@5\na.ts\n",
+        "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:100\na.ts\n",
+        "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:9@18446744073709551615\na.ts\n",
+        "#EXTM3U\n#EXT-X-ENDLIST\n",
+    ] {
+        let refused = try { let _ = hls_media(text, base)?; false } catch { e => e is PawketError.Unsupported }
+        assert refused
+    }
+    let empty = try { let _ = hls_master("#EXTM3U\n")?; false } catch { _ => true }
+    assert empty
+}
+
+test "hls playlist: quoted attributes may hold commas" {
+    let found = hls_attributes("CODECS=\"avc1.64001f,mp4a.40.2\",BANDWIDTH=5, NAME=\"a=b\"")
+    assert hls_value(found, "CODECS") == .Some("avc1.64001f,mp4a.40.2")
+    assert hls_value(found, "BANDWIDTH") == .Some("5")
+    assert hls_value(found, "NAME") == .Some("a=b")
+    assert hls_attributes("").len() == 0 && hls_attributes("x").len() == 0
+}

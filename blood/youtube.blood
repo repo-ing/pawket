@@ -1,0 +1,368 @@
+/// Direct, clear media links in YouTube's public watch page, a preview; and the same page's list of
+/// formats, which shows the choices sooner than yt-dlp can.
+namespace pawket_blood
+
+const YT_WATCH_BYTES: u64 = 4 * 1024 * 1024
+/// Formats read from each of the player's two lists.
+const YT_ENTRIES: u64 = 128
+const YT_TITLE_CHARS: u64 = 200
+const YT_QUALITY_CHARS: u64 = 40
+const YT_ID_CHARS: u64 = 11
+const YT_MOST_VIDEOS: u64 = 8
+const YT_MOST_AUDIO: u64 = 4
+const YT_NO_SOUND: str = " · no sound"
+
+priv fn yt_watch_host(url: std.url.Url) -> bool { providers_host_matches(url.host, "youtube.com") }
+
+/// The video's ID when `url` is a YouTube video link.
+pub fn youtube_video_id(url: std.url.Url) -> Option<str> {
+    let parts: Vec<str> = Vec.new()
+    for part in url.path.split("/") {
+        parts.push(part.clone())
+        if parts.len() == 3 { break }
+    }
+    // The path starts with a slash, so what is before it is empty.
+    if parts.len() < 2 { return Option.None }
+    let id = parts[1].clone()
+    if url.host != "youtu.be" {
+        if !yt_watch_host(url) && !providers_host_matches(url.host, "youtube-nocookie.com") { return Option.None }
+        match parts[1] {
+            "watch" => { id = yt_parameter(url.query ?? "", "v")? },
+            "shorts" | "live" | "embed" => {
+                if parts.len() < 3 { return Option.None }
+                id = parts[2].clone()
+            },
+            _ => return Option.None,
+        }
+    }
+    let raw: [u8] = id
+    if raw.len != YT_ID_CHARS { return Option.None }
+    for b in raw {
+        if !html_alnum(b) && b != '-' && b != '_' { return Option.None }
+    }
+    Option.Some(id)
+}
+
+/// The first value of `key` in a link's query. Parts that can't be decoded are nobody's key.
+priv fn yt_parameter(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let end = pair.find("=") ?? pair.len
+        let name = ""
+        try { std.url.decode_component(pair[0..end], mut name)? } catch { _ => continue }
+        if name != key { continue }
+        let value = ""
+        try { std.url.decode_component(pair[std.num.min(end + 1, pair.len)..pair.len], mut value)? } catch { _ => return Option.None }
+        return Option.Some(value)
+    }
+    Option.None
+}
+
+/// Whether `url` is one of YouTube's own media files.
+pub fn youtube_media_url_allowed(url: std.url.Url) -> bool {
+    providers_host_matches(url.host, "googlevideo.com") && (url.path == "/videoplayback" || url.path.starts_with("/videoplayback/"))
+}
+
+/// The direct files of video `id`. With `can_mux`, silent videos are offered with sound too.
+pub fn youtube_inspect(source: std.url.Url, id: str, can_mux: bool, progress: Progress) -> MediaInfo
+    needs { Machine }
+    fails { PawketError } {
+    yt_parse_player(source, id, yt_fetch_player(id, progress)?, can_mux)?
+}
+
+/// Read format metadata from the public player. yt-dlp still resolves the selected stream at save
+/// time, using its ordinary format selector. `None` also when `progress` was stopped.
+pub fn youtube_inspect_catalog(source: std.url.Url, id: str, abilities: YtdlpAbilities, progress: Progress) -> Option<MediaInfo>
+    needs { Machine } {
+    let player = try { yt_fetch_player(id, progress)? } catch { _ => return Option.None }
+    yt_catalog(source, id, abilities, player)
+}
+
+priv fn yt_fetch_player(id: str, progress: Progress) -> YtPlayer needs { Machine } fails { PawketError } {
+    let query = ""
+    std.url.push_query(mut query, "v", id)
+    let watch = pages_link("https://www.youtube.com/watch?$query")?
+    let bytes = provide { http.tls.Live } {
+        pages_read(watch, PagesRequest { allowed: yt_watch_host, limit: YT_WATCH_BYTES }, progress)?
+    }
+    yt_player_response(std.text.from_utf8_lossy(bytes))
+        ?? fail yt_unavailable("The YouTube watch page did not expose its public player response.")
+}
+
+priv fn yt_catalog(source: std.url.Url, id: str, abilities: YtdlpAbilities, player: YtPlayer) -> Option<MediaInfo> {
+    let .Some(details) = player.details else { return Option.None }
+    let .Some(streams) = player.streams else { return Option.None }
+    if player.playability.status != "OK" || details.video_id != id || details.is_live || streams.licenses.len() > 0 { return Option.None }
+    let tracks: Vec<YtdlpTrack> = Vec.new()
+    if !yt_tracks(mut tracks, streams.formats, true) || !yt_tracks(mut tracks, streams.adaptive, false) { return Option.None }
+    let playable = false
+    let heard = false
+    for t in tracks {
+        let sound = t.has_audio == Option.Some(true)
+        if sound { heard = true }
+        if t.has_video && (abilities.merge || sound) { playable = true }
+    }
+    if !playable || !heard { return Option.None }
+    let title = details.title.clone()?
+    let length = details.length_seconds.clone()?
+    let seconds = std.num.parse_u64(length) ?? return Option.None
+    let base = MediaFormat {
+        id: "",
+        url: source.text.clone(),
+        extension: "",
+        mime_type: "",
+        kind: MediaKind.Video,
+        duration_ms: if seconds <= 18_446_744_073_709_551 { Option.Some(seconds * 1000) } else { Option.None },
+    }
+    Option.Some(MediaInfo {
+        source_url: source.text.clone(),
+        title,
+        formats: ytdlp_single(base, tracks, abilities),
+        provider: YTDLP_PROVIDER,
+        thumbnail_url: if youtube_video_id(source) is .Some(found) { Option.Some(yt_thumbnail(found)) } else { Option.None },
+    })
+}
+
+/// Adds what the player says of each stream. False when one's type isn't a type at all, which makes
+/// the whole list doubtful.
+priv fn yt_tracks(mut tracks: Vec<YtdlpTrack>, entries: Vec<PagesRaw>, combined: bool) -> bool {
+    for n in 0..std.num.min(entries.len(), YT_ENTRIES) {
+        let entry = yt_entry(entries[n]) ?? continue
+        if entry.drm.len() > 0 { continue }
+        let mime = entry.mime_type[0..entry.mime_type.find(";") ?? entry.mime_type.len].clone()
+        let slash = mime.find("/") ?? return false
+        let audio = mime[0..slash] == "audio"
+        if !audio && mime[0..slash] != "video" { continue }
+        let extension = mime[slash + 1..mime.len].clone()
+        if audio && extension == "mp4" { extension = "m4a" }
+        tracks.push(YtdlpTrack {
+            height: entry.height,
+            has_video: !audio,
+            audio_only: audio,
+            has_audio: Option.Some(audio || combined),
+            h264: entry.mime_type.contains("avc1"),
+            extension: Option.Some(extension),
+            size: yt_size(entry),
+            audio_rate: (entry.bitrate ?? 0).to_f64() / 1000.0,
+        })
+    }
+    true
+}
+
+priv fn yt_unavailable(why: str) -> PawketError { PawketError.SourceUnavailable { why: why.clone() } }
+
+/// The player's own description of the video, from the page's scripts.
+priv fn yt_player_response(page: str) -> Option<YtPlayer> {
+    for script in html_scan(page, true).scripts {
+        for name in [
+            "var ytInitialPlayerResponse", "window[\"ytInitialPlayerResponse\"]", "window['ytInitialPlayerResponse']",
+            "window.ytInitialPlayerResponse",
+        ] {
+            let at = script.find(name) ?? continue
+            let value = pages_trim(script[at + name.len..script.len]).to_owned()
+            if !value.starts_with("=") { continue }
+            let json: [u8] = value
+            // The value ends where its braces do; the script goes on after it.
+            let found: Option<YtPlayer> = try {
+                let start = std.json.Cursor.new(json[1..json.len])
+                std.json.Cursor.skip_value(mut start)?
+                Option.Some(std.json.decode_bytes(json[1..1 + start.offset()])?)
+            } catch { _ => Option.None }
+            if found is .Some(_) { return found }
+        }
+    }
+    Option.None
+}
+
+@derive(std.Json)
+priv struct YtPlayer {
+    @std.Json(rename: "playabilityStatus") playability: YtPlayability,
+    @std.Json(rename: "videoDetails") details: Option<YtDetails> = Option.None,
+    @std.Json(rename: "streamingData") streams: Option<YtStreams> = Option.None,
+}
+
+@derive(std.Json)
+priv struct YtPlayability { status: str }
+
+@derive(std.Json)
+priv struct YtDetails {
+    @std.Json(rename: "videoId") video_id: str,
+    @std.Json(rename: "lengthSeconds") length_seconds: Option<str> = Option.None,
+    title: Option<str> = Option.None,
+    @std.Json(rename: "isLive") is_live: bool = false,
+}
+
+/// The formats are kept as text, so one malformed entry can be skipped individually.
+@derive(std.Json)
+priv struct YtStreams {
+    formats: Vec<PagesRaw> = [],
+    @std.Json(rename: "adaptiveFormats") adaptive: Vec<PagesRaw> = [],
+    @std.Json(rename: "dashManifestUrl") dash: Option<str> = Option.None,
+    @std.Json(rename: "hlsManifestUrl") hls: Option<str> = Option.None,
+    @std.Json(rename: "licenseInfos") licenses: Vec<PagesRaw> = [],
+}
+
+@derive(std.Json)
+priv struct YtEntry {
+    itag: u32,
+    url: Option<str> = Option.None,
+    @std.Json(rename: "mimeType") mime_type: str,
+    @std.Json(rename: "qualityLabel") quality: Option<str> = Option.None,
+    width: Option<u32> = Option.None,
+    height: Option<u32> = Option.None,
+    bitrate: Option<u64> = Option.None,
+    @std.Json(rename: "contentLength") content_length: Option<str> = Option.None,
+    @std.Json(rename: "drmFamilies") drm: Vec<PagesRaw> = [],
+}
+
+priv fn yt_entry(raw: PagesRaw) -> Option<YtEntry> {
+    let entry: Option<YtEntry> = try { Option.Some(std.json.decode(raw.json)?) } catch { _ => Option.None }
+    entry
+}
+
+priv fn yt_size(entry: YtEntry) -> Option<u64> {
+    let text = entry.content_length.clone()?
+    let size = std.num.parse_u64(text) ?? return Option.None
+    Option.Some(size)
+}
+
+priv fn yt_parse_player(source: std.url.Url, id: str, player: YtPlayer, can_mux: bool) -> MediaInfo fails { PawketError } {
+    if player.playability.status != "OK" { fail yt_unavailable("This video isn't available through YouTube's public player.") }
+    let unknown = "The public YouTube player didn't identify an on-demand video at this link."
+    let .Some(details) = player.details else { fail yt_unavailable(unknown) }
+    if details.video_id != id || details.is_live { fail yt_unavailable(unknown) }
+    let unclear = "The public YouTube player didn't expose clear video formats."
+    let .Some(streams) = player.streams else { fail yt_unavailable(unclear) }
+    if streams.licenses.len() > 0 { fail yt_unavailable(unclear) }
+
+    let unsupported: Vec<UnsupportedStream> = Vec.new()
+    for pair in [("hls", streams.hls is .Some(_)), ("dash", streams.dash is .Some(_))] {
+        if pair.1 { unsupported.push(UnsupportedStream { kind: pair.0.clone(), reason: "This preview saves direct media files only." }) }
+    }
+    let found = YtFound { muxed: Vec.new(), video: Vec.new(), audio: Vec.new(), seen: std.BTreeSet.new<str>(), skipped: false }
+    found.add(streams.formats, true)
+    found.add(streams.adaptive, false)
+    if found.skipped {
+        unsupported.push(UnsupportedStream {
+            kind: "youtube_formats",
+            reason: "Some formats lack a usable direct URL, require a player challenge, or exceed Pawket's limits.",
+        })
+    }
+    found.muxed.sort_by { a, b => yt_better(a, b) }
+    found.video.sort_by { a, b => yt_better(a, b) }
+    found.audio.sort_by { a, b => yt_larger(a.bitrate, b.bitrate) }
+    let with_sound = if can_mux { yt_joinable(found.video, found.audio) } else { Vec.new() }
+    let formats: Vec<MediaFormat> = Vec.new()
+    for n in 0..std.num.min(found.muxed.len(), YT_MOST_VIDEOS) { formats.push(found.muxed[n].clone()) }
+    for n in 0..std.num.min(found.video.len(), YT_MOST_VIDEOS) { formats.push(found.video[n].clone()) }
+    for n in 0..std.num.min(found.audio.len(), YT_MOST_AUDIO) { formats.push(found.audio[n].clone()) }
+    formats.append_move(with_sound)
+    if formats.len() == 0 {
+        fail yt_unavailable("YouTube didn't expose a usable direct media file. This video may require a player challenge or a stream format outside the preview.")
+    }
+    let title = pages_take(pages_trim(details.title ?? "").to_owned(), YT_TITLE_CHARS)
+    MediaInfo {
+        source_url: source.text.clone(),
+        title: if title.len == 0 { "YouTube $id" } else { title },
+        formats,
+        provider: "youtube",
+        unsupported,
+        thumbnail_url: Option.Some(yt_thumbnail(id)),
+    }
+}
+
+/// The larger first; what isn't stated comes last.
+priv fn yt_larger(a: Option<u64>, b: Option<u64>) -> Ordering {
+    if a is .Some(x) {
+        if b is .Some(y) { return y.cmp(x) }
+        return Ordering.Less
+    }
+    if b is .Some(_) { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Tallest first, then MP4, then the highest bitrate.
+priv fn yt_better(a: MediaFormat, b: MediaFormat) -> Ordering {
+    let tall = yt_larger(yt_wide(a.height), yt_wide(b.height))
+    if tall != Ordering.Equal { return tall }
+    let (mp4_a, mp4_b) = (a.extension == "mp4", b.extension == "mp4")
+    if mp4_a != mp4_b { return if mp4_a { Ordering.Less } else { Ordering.Greater } }
+    yt_larger(a.bitrate, b.bitrate)
+}
+
+priv fn yt_wide(n: Option<u32>) -> Option<u64> { if n is .Some(v) { Option.Some(v.to_u64()) } else { Option.None } }
+
+priv struct YtFound {
+    muxed: Vec<MediaFormat>,
+    video: Vec<MediaFormat>,
+    audio: Vec<MediaFormat>,
+    seen: std.BTreeSet<str>,
+    /// Some entry can't be saved directly.
+    skipped: bool,
+}
+
+priv fn YtFound.add(mut found: YtFound, entries: Vec<PagesRaw>, combined: bool) {
+    for n in 0..std.num.min(entries.len(), YT_ENTRIES) {
+        let made: Option<MediaFormat> = if yt_entry(entries[n]) is .Some(entry) { yt_format(entry, combined) } else { Option.None }
+        if made is .Some(format) {
+            if !found.seen.insert(format.id.clone()) { continue }
+            match format.kind {
+                .Video => { if combined { found.muxed.push(format.clone()) } else { found.video.push(format.clone()) } },
+                .Audio => found.audio.push(format.clone()),
+                .Image => {},
+            }
+        } else { found.skipped = true }
+    }
+}
+
+/// The MP4 videos without sound, each to be joined with the best M4A track.
+priv fn yt_joinable(video: Vec<MediaFormat>, audio: Vec<MediaFormat>) -> Vec<MediaFormat> {
+    let joined: Vec<MediaFormat> = Vec.new()
+    for track in audio {
+        if track.extension != "m4a" { continue }
+        for v in video {
+            if joined.len() == YT_MOST_VIDEOS { break }
+            if v.extension != "mp4" { continue }
+            let label = v.label.clone() ?? "Video"
+            if label.ends_with(YT_NO_SOUND) { label = label[0..label.len - YT_NO_SOUND.len].clone() }
+            let made = v.clone()
+            made.id = "${v.id}-with-${track.id}"
+            made.label = Option.Some("$label · with sound")
+            made.has_audio = Option.Some(true)
+            made.size_bytes = Option.None
+            made.bitrate = Option.None
+            made.conversion = Option.Some(Conversion.Mp4)
+            made.audio_source_url = Option.Some(track.url.clone())
+            joined.push(made)
+        }
+        break
+    }
+    joined
+}
+
+/// What one of the player's entries saves; `None` unless it is a clear file on YouTube's media hosts.
+priv fn yt_format(entry: YtEntry, combined: bool) -> Option<MediaFormat> {
+    if entry.drm.len() > 0 { return Option.None }
+    let link = entry.url.clone()?
+    let url = pages_link(link) ?? return Option.None
+    if !youtube_media_url_allowed(url) { return Option.None }
+    let mime = pages_trim(entry.mime_type[0..entry.mime_type.find(";") ?? entry.mime_type.len]).to_owned()
+    let format = direct_format(url, mime, yt_size(entry))?
+    if format.kind == MediaKind.Image { return Option.None }
+    format.id = "youtube-${entry.itag}"
+    format.width = entry.width
+    format.height = entry.height
+    format.bitrate = entry.bitrate
+    format.has_audio = Option.Some(combined || format.kind == MediaKind.Audio)
+    if format.kind == MediaKind.Audio {
+        format.label = if entry.bitrate is .Some(rate) { Option.Some("Audio · ${rate / 1000} kbps") } else { Option.None }
+        return Option.Some(format)
+    }
+    let quality = pages_take(entry.quality ?? "", YT_QUALITY_CHARS)
+    if pages_trim(entry.quality ?? "").len == 0 {
+        quality = if entry.height is .Some(height) { "${height}p" } else { "Video" }
+    }
+    format.label = Option.Some(if combined { quality } else { "$quality$YT_NO_SOUND" })
+    Option.Some(format)
+}
+
+/// YouTube's standard still for a video, which every public video has.
+priv fn yt_thumbnail(id: str) -> str { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }

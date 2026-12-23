@@ -1,0 +1,94 @@
+/// Small reads for the providers in this part: a page, some JSON, a playlist or captions, read whole
+/// with a size limit, over the same checked connections as `fetch`.
+namespace pawket_blood
+
+/// Pages, JSON, playlists and captions are small and capped in size, so reading one also has this
+/// overall limit.
+const PAGES_READ_NS: u64 = 180_000_000_000
+
+/// A link found on a page or in an answer, if Pawket could open it.
+priv fn pages_link(input: str) -> std.url.Url fails { PawketError } { validate_url(input)? }
+
+/// What a small read may do. `allowed` sees every link before it is opened, redirects too, so a
+/// provider's answer can only come from that provider.
+priv struct PagesRequest {
+    allowed: fn(std.url.Url) -> bool,
+    /// The page that asks, named in the `Origin` header. Every host in `allowed` gets to see it.
+    origin: Option<str> = Option.None,
+    limit: u64,
+    /// The whole request's time limit; zero for the usual limits on each step.
+    total_ms: u64 = 0,
+}
+
+priv fn pages_any(_url: std.url.Url) -> bool { true }
+
+priv fn pages_stopped(progress: Progress) fails { PawketError } {
+    if progress.stopped() { fail PawketError.Network { why: "stopped" } }
+}
+
+/// The body at `start`, following at most five redirects and checking each one like the first link.
+priv fn pages_read(start: std.url.Url, ask: PagesRequest, progress: Progress) -> Vec<u8>
+    needs { Online }
+    fails { PawketError } {
+    let current = pages_link(start.text)?
+    let hops = 0u64
+    loop {
+        pages_stopped(progress)?
+        let allowed = ask.allowed
+        if !allowed(current) { fail PawketError.BlockedAddress }
+        let stream = pages_open(current, ask)?
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status >= 300 && status <= 399 {
+            if hops == MAX_REDIRECTS { fail PawketError.RedirectLimit }
+            hops += 1
+            let next = stream.header("location") ?? fail PawketError.InvalidUrl
+            let resolved = try { current.resolve(next)? } catch { std.Malformed { .. } => fail PawketError.InvalidUrl }
+            current = LinkPolicy.check(resolved.text)?
+            continue
+        }
+        if status == 429 { fail PawketError.RateLimited }
+        if status < 200 || status > 299 { fail PawketError.Http { status } }
+        return pages_body(mut stream, ask.limit, progress)?
+    }
+}
+
+priv fn pages_open(url: std.url.Url, ask: PagesRequest) -> http.HttpStream needs { Online } fails { PawketError } {
+    let plain = request(LinkPolicy.check(url.text)?.text, Option.None)?
+    let req = try {
+        let timed = (move plain).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: ask.total_ms, idle_ms: 30_000 })
+        match ask.origin {
+            .Some(origin) => (move timed).with_header("Origin", origin)?,
+            .None => move timed,
+        }
+    } catch { _ => fail PawketError.InvalidUrl }
+    try { http.HttpStream.open(req, LinkPolicy.stream_config())? } catch { e => fail network_error(e) }
+}
+
+priv fn pages_body(mut stream: http.HttpStream, limit: u64, progress: Progress) -> Vec<u8>
+    needs { Online }
+    fails { PawketError } {
+    if stated_length(stream) is .Some(size) && size > limit { fail PawketError.TooLarge { limit } }
+    let end = std.sys.Clock.now() + PAGES_READ_NS
+    let body: Vec<u8> = Vec.new()
+    loop {
+        pages_stopped(progress)?
+        let next = try { stream.next_chunk()? } catch { e => fail network_error(e) }
+        let chunk = next ?? return body
+        if chunk.len() > limit - body.len() { fail PawketError.TooLarge { limit } }
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "the site took too long to answer" } }
+        body.append_copy(chunk)
+    }
+}
+
+/// A JSON value kept as text, so one malformed entry can be skipped individually.
+@derive(std.Json)
+@std.Json(transparent)
+priv struct PagesRaw { @std.Json(raw) json: str }
+
+test "a checked link loses its fragment" {
+    assert pages_link("https://a.com/x?y=1#t=5")?.text == "https://a.com/x?y=1"
+    assert pages_link("https://a.com/x#")?.text == "https://a.com/x"
+    assert pages_link("https://a.com/x")?.fragment is .None
+    assert !(try { let _ = pages_link("https://127.0.0.1/#a.com")?; true } catch { _ => false })
+}

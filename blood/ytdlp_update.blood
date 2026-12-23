@@ -1,0 +1,1345 @@
+/// Keeps the yt-dlp that Pawket runs current.
+///
+/// The installers ship a fixed yt-dlp, and sites like YouTube change often
+/// enough that an old copy stops working. Pawket looks for a newer release
+/// when it starts (at most once a day while it runs) and again soon after a
+/// yt-dlp run fails; a one-off command looks only after such a failure, then
+/// runs again on what it found. A newer copy is downloaded from yt-dlp's GitHub
+/// releases, checked against the SHA2-256SUMS file published with that
+/// release, test-run, and only then switched in. Each version lives in its
+/// own folder under the tools directory and `state.json` names the current
+/// one, so an interrupted update never leaves a half-written executable in
+/// use, and the copy that shipped with Pawket stays untouched as the
+/// fallback.
+namespace pawket_blood
+
+/// yt-dlp's official release downloads.
+pub const YTDLP_RELEASES: str = "https://github.com/yt-dlp/yt-dlp/releases/"
+/// The checksum list yt-dlp publishes with every release.
+const UPDATE_SUMS: str = "SHA2-256SUMS"
+/// Look at most this often while everything works.
+pub const YTDLP_UPDATE_DAILY_MS: u64 = 24 * 60 * 60 * 1000
+/// Look this soon after a yt-dlp run fails.
+pub const YTDLP_UPDATE_AFTER_FAILURE_MS: u64 = 30 * 60 * 1000
+/// Wait at least this long after a check that couldn't finish.
+const UPDATE_RETRY_MS: u64 = 15 * 60 * 1000
+/// How often the background task wakes to see whether a check is due.
+const UPDATE_TICK_MS: u64 = 60 * 60 * 1000
+/// How often it looks for a failed run or a stop meanwhile.
+const UPDATE_LOOK_MS: u64 = 250
+const UPDATE_MAX_SUMS_BYTES: u64 = 64 * 1024
+const UPDATE_MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024
+const UPDATE_MAX_REDIRECTS: u64 = 5
+/// First runs of a fresh copy can be slow while the OS scans it.
+const UPDATE_TRY_RUN_MS: u64 = 90_000
+const UPDATE_UNPACK_MS: u64 = 600_000
+/// Staging folders older than this belong to an update that died.
+const UPDATE_STALE_STAGING_NS: i64 = 60 * 60 * 1_000_000_000
+
+/// Which yt-dlp release file runs on this computer.
+@derive(Eq, Show)
+pub struct YtdlpAsset {
+    /// The file name in the release, as listed in SHA2-256SUMS.
+    pub name: str,
+    /// For archives, the executable inside; `None` for a single executable.
+    pub entry: Option<str>,
+}
+
+/// The release file for an OS and CPU (the names Rust gives them).
+pub fn ytdlp_update_asset_for(os: str, arch: str, musl: bool) -> Option<YtdlpAsset> {
+    let x86 = arch == "x86_64"
+    if !x86 && arch != "aarch64" { return Option.None }
+    let name: str = match os {
+        "linux" => match (musl, x86) {
+            (true, true) => "yt-dlp_musllinux",
+            (true, false) => "yt-dlp_musllinux_aarch64",
+            (false, true) => "yt-dlp_linux",
+            (false, false) => "yt-dlp_linux_aarch64",
+        },
+        // The folder build starts much faster than the one-file build, and
+        // it is what the macOS app ships.
+        "macos" => return Option.Some(YtdlpAsset { name: "yt-dlp_macos.zip", entry: Option.Some("yt-dlp_macos") }),
+        "windows" => if x86 { "yt-dlp.exe" } else { "yt-dlp_arm64.exe" },
+        _ => return Option.None,
+    }
+    Option.Some(YtdlpAsset { name, entry: Option.None })
+}
+
+/// The per-user folder Pawket keeps updated tools in. `os` is as in `ytdlp_update_asset_for`;
+/// the rest are the values of the variables named HOME, LOCALAPPDATA, USERPROFILE and
+/// XDG_DATA_HOME, which only `main` reads.
+pub fn ytdlp_update_default_dir(
+    os: str,
+    home: Option<str>,
+    local_app_data: Option<str>,
+    user_profile: Option<str>,
+    xdg_data_home: Option<str>,
+) -> Option<str> {
+    let base = match os {
+        "windows" => match local_app_data {
+            .Some(dir) => "$dir\\Pawket",
+            .None => { let profile = user_profile?; "$profile\\AppData\\Local\\Pawket" },
+        },
+        "macos" => { let dir = home?; std.path.join(dir, "Library/Application Support/Pawket") },
+        _ => {
+            let data = match xdg_data_home {
+                .Some(dir) if dir.starts_with("/") => dir.clone(),
+                _ => { let dir = home?; std.path.join(dir, ".local/share") },
+            }
+            std.path.join(data, "pawket")
+        },
+    }
+    Option.Some(if os == "windows" { "$base\\yt-dlp" } else { std.path.join(base, "yt-dlp") })
+}
+
+/// A yt-dlp the updater installed.
+@derive(std.Json, Eq, Show)
+pub struct YtdlpInstalled {
+    pub version: str,
+    /// The executable, relative to the tools directory.
+    priv path: str,
+    priv sha256: str,
+}
+
+@derive(std.Json)
+priv struct YtdlpState {
+    /// Unix seconds of the last check that finished.
+    checked_at: u64 = 0,
+    /// Unix seconds of the last check that went wrong. One that was cut off,
+    /// because Pawket closed, isn't noted and doesn't delay the next.
+    failed_at: u64 = 0,
+    current: Option<YtdlpInstalled> = Option.None,
+    previous: Option<YtdlpInstalled> = Option.None,
+    /// A release that failed to run here; skipped until a newer one.
+    rejected: Option<str> = Option.None,
+}
+
+/// What a check did.
+@derive(Eq, Show)
+pub enum YtdlpOutcome {
+    /// Checked too recently, or another Pawket is checking; nothing was
+    /// fetched.
+    NotDue,
+    /// The newest release is no newer than the copy in use.
+    UpToDate { latest: str },
+    /// A newer copy is installed at this path, with this version.
+    Installed { path: str, version: str },
+}
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    Network { why: str },
+    Http { status: u16 },
+    NoVersion,
+    NotListed { name: str },
+    ChecksumMismatch,
+    TooLarge,
+    DidNotRun,
+    Storage { why: str },
+    /// Told to stop part-way. Not a failure: the next check is due as before.
+    Stopped,
+}
+
+pub fn UpdateError.message(e: UpdateError) -> str {
+    match e {
+        UpdateError.Network { why } => "couldn't reach yt-dlp's releases ($why)",
+        UpdateError.Http { status } => "yt-dlp's releases answered $status",
+        UpdateError.NoVersion => "yt-dlp's latest release link didn't name a version",
+        UpdateError.NotListed { name } => "yt-dlp's checksum list doesn't include $name",
+        UpdateError.ChecksumMismatch => "the download didn't match yt-dlp's published checksum",
+        UpdateError.TooLarge => "the download is larger than expected",
+        UpdateError.DidNotRun => "the new yt-dlp didn't run here",
+        UpdateError.Storage { why } => "couldn't install the new yt-dlp: $why",
+        UpdateError.Stopped => "stopped",
+    }
+}
+
+priv fn update_storage(e: std.sys.IoError) -> UpdateError { UpdateError.Storage { why: e.kind.message() } }
+
+/// What the releases answered to a link that should lead elsewhere.
+pub struct YtdlpRedirect { pub status: u16, pub location: Option<str> }
+
+/// The only way the updater reaches the network, so tests can supply the answers. What is done
+/// with an answer, its size and its checksum included, is decided outside.
+pub shareable service YtdlpReleases {
+    /// Asks for `link` without following where it leads.
+    fn redirect(link: str) -> YtdlpRedirect fails { UpdateError };
+    /// Hands what `link` holds, following redirects, to `on_piece` until that answers false.
+    /// Fails before the first piece when the answer says it is larger than `limit`.
+    fn read(link: str, limit: u64, on_piece: |[u8]| -> bool) fails { UpdateError };
+}
+
+/// The real releases, through the same address checks as every link Pawket opens.
+pub layer GithubReleases: YtdlpReleases
+    needs { http.HostLookup, LinkPolicy, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    fn redirect(link: str) -> YtdlpRedirect fails { UpdateError } {
+        provide { http.tls.Live } { release_redirect(link)? }
+    }
+    fn read(link: str, limit: u64, on_piece: |[u8]| -> bool) fails { UpdateError } {
+        provide { http.tls.Live } { release_read(link, limit, on_piece)? }
+    }
+}
+
+priv fn release_error(e: PawketError) -> UpdateError {
+    match e {
+        PawketError.Network { why } => UpdateError.Network { why: why.clone() },
+        PawketError.Http { status } => UpdateError.Http { status },
+        PawketError.BlockedAddress => UpdateError.Network { why: "not a public address" },
+        PawketError.RedirectLimit => UpdateError.Network { why: "too many redirects" },
+        _ => UpdateError.Network { why: "not a usable link" },
+    }
+}
+
+/// Opens `link`, which must be a public https address, and doesn't follow redirects.
+priv fn release_open(link: str) -> http.HttpStream needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { UpdateError } {
+    let url = try { validate_url(link)? } catch { e => fail release_error(e) }
+    let req = try {
+        http.ClientRequest.get(url.text)
+            .with_header("User-Agent", "pawket/0.5.0")?
+            .with_header("Accept-Encoding", "identity")?
+            .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 600_000, idle_ms: 60_000 })
+    } catch { _ => fail UpdateError.Network { why: "not a usable link" } }
+    try { http.HttpStream.open(req, http.StreamConfig { read_chunk_bytes: 262_144 })? } catch { e => fail release_error(network_error(e)) }
+}
+
+priv fn release_redirect(link: str) -> YtdlpRedirect needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { UpdateError } {
+    let stream = release_open(link)?
+    let answer = YtdlpRedirect { status: stream.status(), location: stream.header("location") }
+    http.HttpStream.close(move stream)
+    answer
+}
+
+priv fn release_read(link: str, limit: u64, on_piece: |[u8]| -> bool) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { UpdateError } {
+    let current = link.clone()
+    let hops = 0u64
+    loop {
+        let stream = release_open(current)?
+        defer http.HttpStream.close(move stream)
+        if stream.is_redirect() {
+            hops += 1
+            if hops > UPDATE_MAX_REDIRECTS { fail release_error(PawketError.RedirectLimit) }
+            let next = stream.header("location") ?? fail UpdateError.Http { status: stream.status() }
+            current = update_join(current, next) ?? fail UpdateError.Network { why: "not a usable link" }
+            continue
+        }
+        if !stream.is_ok() { fail UpdateError.Http { status: stream.status() } }
+        let stated = stated_length(stream)
+        if stated is .Some(n) && n > limit { fail UpdateError.TooLarge }
+        let read = 0u64
+        loop {
+            let chunk = try { stream.next_chunk()? } catch { e => fail release_error(network_error(e)) }
+            let piece = chunk ?? break
+            read += piece.len()
+            if !on_piece(piece) { return }
+        }
+        if stated is .Some(n) && n != read { fail UpdateError.Network { why: "the download stopped early" } }
+        return
+    }
+}
+
+/// Where `next`, as found in an answer to `link`, leads.
+priv fn update_join(link: str, next: str) -> Option<str> {
+    try { Option.Some(std.url.parse(link)?.resolve(next)?.text.clone()) } catch { _ => Option.None }
+}
+
+/// The lock on the tools folder, or no lock where the folder can't have one.
+priv struct YtdlpClaim { fd: std.os.Fd }
+
+/// Closing the file isn't enough: a program started at that moment has a copy
+/// of it for an instant, and the lock would last as long.
+priv fn YtdlpClaim.release(move c: YtdlpClaim) needs { std.sys.Fs } {
+    let YtdlpClaim { fd } = move c
+    std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub struct Updater {
+    priv dir: str,
+    priv asset: YtdlpAsset,
+    priv releases: str,
+    /// One check at a time per process.
+    priv gate: Shared<Atomic<bool>>,
+    /// Held from before a check until the engine runs what it installed.
+    priv switching: Shared<Atomic<bool>>,
+}
+
+pub fn Updater.new(dir: str, asset: YtdlpAsset) -> Updater {
+    Updater { dir: dir.clone(), asset: asset.clone(), releases: YTDLP_RELEASES, gate: Shared.new_atomic(false), switching: Shared.new_atomic(false) }
+}
+
+/// The same updater for another owner, such as the background check and the agent's calls.
+pub fn Updater.share(u: Updater) -> Updater {
+    Updater { dir: u.dir.clone(), asset: u.asset.clone(), releases: u.releases.clone(), gate: u.gate.share(), switching: u.switching.share() }
+}
+
+/// Every `new` and `share` ends in one `release`: `defer Updater.release(move u)`.
+pub fn Updater.release(move u: Updater) {
+    let Updater { dir: _, asset: _, releases: _, gate, switching } = move u
+    Shared.release_atomic(move gate)
+    Shared.release_atomic(move switching)
+}
+
+/// Use another releases address with the same layout as GitHub's, a mirror. It
+/// must be a public https address, like every link Pawket opens.
+pub fn Updater.with_releases(move u: Updater, releases: str) -> Updater {
+    u.releases = releases.clone()
+    u
+}
+
+/// Waits for `door` and closes it behind us. False when told to stop first.
+priv fn update_enter(door: Shared<Atomic<bool>>, progress: Progress) -> bool needs { std.sys.Clock } {
+    loop {
+        let shut = door.with { d => d.swap(true, .AcqRel) }
+        if !shut { return true }
+        if progress.stopped() { return false }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+priv fn update_leave(door: Shared<Atomic<bool>>) { door.with { d => d.store(false, .Release) } }
+
+/// The installed copy and its version, if there is one and its executable is present.
+pub fn Updater.installed(u: Updater) -> Option<(str, str)> needs { std.sys.Fs } {
+    let current = u.load().current?
+    let path = std.path.join(u.dir, current.path)
+    let seen = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return Option.None }
+    if seen.kind is .File { Option.Some((path, current.version.clone())) } else { Option.None }
+}
+
+/// Whether a check with this gap would fetch anything now.
+pub fn Updater.due(u: Updater, gap_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let state = u.load()
+    let now = unix_now()
+    let retry = if UPDATE_RETRY_MS < gap_ms { UPDATE_RETRY_MS } else { gap_ms }
+    update_waited(state.checked_at, now, gap_ms) && update_waited(state.failed_at, now, retry)
+}
+
+/// Whether `gap_ms` passed since `then`, both in seconds.
+priv fn update_waited(then: u64, now: u64, gap_ms: u64) -> bool {
+    // A clock set back makes `then` lie in the future: check anyway.
+    then > now || (now - then) * 1000 >= gap_ms
+}
+
+/// Look for a release newer than `in_use` (the version running now)
+/// and the installed copy, and install it. Does nothing if the last
+/// check finished less than `gap_ms` ago.
+pub fn Updater.check(u: Updater, in_use: Option<str>, gap_ms: u64, progress: Progress) -> YtdlpOutcome
+    needs { Machine }
+    fails { UpdateError } {
+    provide { GithubReleases } { update_check(u, in_use, gap_ms, progress)? }
+}
+
+priv fn update_check(u: Updater, in_use: Option<str>, gap_ms: u64, progress: Progress) -> YtdlpOutcome
+    needs { Machine, YtdlpReleases }
+    fails { UpdateError } {
+    if !update_enter(u.gate, progress) { fail UpdateError.Stopped }
+    defer update_leave(u.gate)
+    if !u.due(gap_ms) { return YtdlpOutcome.NotDue }
+    try { std.sys.Fs.make_dir_all(u.dir)? } catch { e => fail update_storage(e) }
+    let claim = u.claim()? ?? return YtdlpOutcome.NotDue
+    defer YtdlpClaim.release(move claim)
+    // Another Pawket may have finished a check just before the claim.
+    if !u.due(gap_ms) { return YtdlpOutcome.NotDue }
+    u.clean_staging()
+    try { u.look(in_use, progress)? } catch {
+        UpdateError.Stopped => fail UpdateError.Stopped,
+        e => {
+            // What a stop broke off isn't a failure.
+            if progress.stopped() { fail UpdateError.Stopped }
+            let state = u.load()
+            state.failed_at = unix_now()
+            u.save(state)?
+            fail e
+        },
+    }
+}
+
+/// Hold the tools folder for one check. Nothing when another Pawket has
+/// it. The system lets go if this one is closed part-way.
+priv fn Updater.claim(u: Updater) -> Option<YtdlpClaim> needs { std.sys.Fs } fails { UpdateError } {
+    let fd = try { std.sys.Fs.open("${u.dir}/check.lock", .ReadWriteCreate)? } catch { e => fail update_storage(e) }
+    let taken = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?; false } catch {
+        // Some network folders can't lock: check without it.
+        e => e.kind is .WouldBlock,
+    }
+    if taken {
+        std.sys.Fs.close_quiet(move fd)
+        return Option.None
+    }
+    Option.Some(YtdlpClaim { fd: move fd })
+}
+
+priv fn Updater.look(u: Updater, in_use: Option<str>, progress: Progress) -> YtdlpOutcome
+    needs { Machine, YtdlpReleases }
+    fails { UpdateError } {
+    let state = u.load()
+    let latest = u.latest_version()?
+    if progress.stopped() { fail UpdateError.Stopped }
+    let wanted = state.rejected != Option.Some(latest.clone())
+    if in_use is .Some(here) && !ytdlp_update_is_newer(latest, here) { wanted = false }
+    if state.current is .Some(here) && !ytdlp_update_is_newer(latest, here.version) { wanted = false }
+    if !wanted {
+        state.checked_at = unix_now()
+        u.save(state)?
+        return YtdlpOutcome.UpToDate { latest }
+    }
+
+    let expected = u.published_checksum(latest, progress)?
+    let installed = u.install(latest, expected, progress)?
+    let path = std.path.join(u.dir, installed.path)
+    let after = u.load()
+    after.previous = after.current.clone()
+    after.current = Option.Some(installed)
+    after.checked_at = unix_now()
+    u.save(after)?
+    u.prune(after)
+    YtdlpOutcome.Installed { path, version: latest }
+}
+
+/// The installed `version` didn't work here: go back to the copy
+/// before it and skip this release until a newer one comes out.
+pub fn Updater.reject(u: Updater, version: str) needs { std.sys.Fs } fails { UpdateError } {
+    let state = u.load()
+    state.step_back(version)
+    state.rejected = Option.Some(version.clone())
+    u.save(state)?
+    u.prune(state)
+}
+
+/// The installed `version` no longer runs (for example the file was
+/// damaged): drop it and check again soon, so a fresh copy replaces it.
+pub fn Updater.discard(u: Updater, version: str) needs { std.sys.Fs } fails { UpdateError } {
+    let state = u.load()
+    state.step_back(version)
+    state.checked_at = 0
+    state.failed_at = 0
+    u.save(state)?
+    u.prune(state)
+}
+
+/// When `version` is the current one, the previous one takes its place.
+priv fn YtdlpState.step_back(mut s: YtdlpState, version: str) {
+    if s.current is .Some(c) && c.version == version {
+        s.current = s.previous.clone()
+        s.previous = Option.None
+    }
+}
+
+/// The newest release's version, read from where GitHub's "latest"
+/// download link redirects, so no API rate limit applies.
+priv fn Updater.latest_version(u: Updater) -> str needs { YtdlpReleases } fails { UpdateError } {
+    let link = u.release_url("latest/download/$UPDATE_SUMS")
+    let answer = YtdlpReleases.redirect(link)?
+    if answer.status < 300 || answer.status > 399 { fail UpdateError.Http { status: answer.status } }
+    let location = answer.location ?? fail UpdateError.NoVersion
+    let to = update_join(link, location) ?? fail UpdateError.NoVersion
+    update_version_in(to) ?? fail UpdateError.NoVersion
+}
+
+priv fn Updater.published_checksum(u: Updater, version: str, progress: Progress) -> str needs { YtdlpReleases } fails { UpdateError } {
+    let body = std.bytes.Bytes.new()
+    update_read(u.release_url("download/$version/$UPDATE_SUMS"), UPDATE_MAX_SUMS_BYTES, progress) { piece =>
+        body.push_bytes(piece)
+        Option.None
+    }?
+    update_checksum_for(std.text.from_utf8_lossy(body.view_of()), u.asset.name) ?? fail UpdateError.NotListed { name: u.asset.name.clone() }
+}
+
+/// Reads `link` piece by piece, never past `limit` bytes. `on_piece` answers what went wrong.
+priv fn update_read(link: str, limit: u64, progress: Progress, on_piece: |[u8]| -> Option<UpdateError>)
+    needs { YtdlpReleases }
+    fails { UpdateError } {
+    let read = 0u64
+    let trouble: Option<UpdateError> = Option.None
+    YtdlpReleases.read(link, limit) { piece =>
+        read += piece.len
+        trouble = if progress.stopped() { Option.Some(UpdateError.Stopped) }
+            else if read > limit { Option.Some(UpdateError.TooLarge) }
+            else { on_piece(piece) }
+        trouble is .None
+    }?
+    if trouble is .Some(why) { fail why.clone() }
+}
+
+/// Download, verify, unpack and test-run `version` in a staging
+/// folder, then move the folder into place in one rename.
+priv fn Updater.install(u: Updater, version: str, expected: str, progress: Progress) -> YtdlpInstalled
+    needs { Machine, YtdlpReleases }
+    fails { UpdateError } {
+    let id = try { std.Uuid.v4()?.text().replace("-", "") } catch { e => fail UpdateError.Storage { why: e.message() } }
+    let staging = std.path.join(u.dir, "staging-$id")
+    try { std.sys.Fs.make_dir_all(staging)? } catch { e => fail update_storage(e) }
+    try {
+        let entry = u.stage(version, expected, staging, progress)?
+        u.place(version, staging)?
+        YtdlpInstalled { version: version.clone(), path: "versions/$version/$entry", sha256: expected.clone() }
+    } catch {
+        e => {
+            std.sys.Fs.remove_tree(staging) ?? ()
+            fail e
+        },
+    }
+}
+
+/// Moves a finished staging folder to where `version` lives.
+priv fn Updater.place(u: Updater, version: str, staging: str) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        let versions = std.path.join(u.dir, "versions")
+        std.sys.Fs.make_dir_all(versions)?
+        let target = std.path.join(versions, version)
+        // Left by an update that stopped before recording it.
+        if std.sys.Fs.exists(target)? { std.sys.Fs.remove_tree(target) ?? () }
+        std.sys.Fs.rename(staging, target)?
+    } catch { e => fail update_storage(e) }
+}
+
+/// Returns the executable's path inside `staging`.
+priv fn Updater.stage(u: Updater, version: str, expected: str, staging: str, progress: Progress) -> str
+    needs { Machine, YtdlpReleases }
+    fails { UpdateError } {
+    let link = u.release_url("download/$version/${u.asset.name}")
+    let download = std.path.join(staging, u.asset.name)
+    let actual = update_fetch_to(link, download, progress)?
+    if std.text.lower(actual) != std.text.lower(expected) { fail UpdateError.ChecksumMismatch }
+    let entry = match u.asset.entry {
+        .None => {
+            let name: str = if std.os.target() is .Windows { "yt-dlp.exe" } else { "yt-dlp" }
+            try { std.sys.Fs.rename(download, std.path.join(staging, name))? } catch { e => fail update_storage(e) }
+            name
+        },
+        .Some(entry) => {
+            update_unpack(download, staging, progress)?
+            try { std.sys.Fs.remove(download)? } catch { e => fail update_storage(e) }
+            entry.clone()
+        },
+    }
+    let executable = std.path.join(staging, entry)
+    if !(std.os.target() is .Windows) {
+        try { helper_set_mode(executable, 0o755)? } catch { e => fail update_storage(e) }
+    }
+    let _ = update_try_run(executable, progress)?
+    entry
+}
+
+priv fn Updater.release_url(u: Updater, path: str) -> str {
+    let base = u.releases.strip_suffix("/") ?? u.releases.clone()
+    "$base/$path"
+}
+
+priv fn Updater.state_path(u: Updater) -> str { std.path.join(u.dir, "state.json") }
+
+priv fn Updater.load(u: Updater) -> YtdlpState needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(u.state_path())?
+        let state: YtdlpState = std.json.decode_bytes(bytes)?
+        state
+    } catch { _ => YtdlpState {} }
+}
+
+/// Write the state through a temporary file and a rename, so a reader
+/// sees the old state or the new one, never part of it.
+priv fn Updater.save(u: Updater, state: YtdlpState) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        std.sys.Fs.make_dir_all(u.dir)?
+        private_write(u.state_path(), std.json.encode_pretty(state), Option.Some(std.os.SyncMode.Stable))?
+    } catch { e => fail update_storage(e) }
+}
+
+/// Keep the current and previous versions; remove older ones. A copy
+/// still running (Windows keeps it locked) is left for next time.
+priv fn Updater.prune(u: Updater, state: YtdlpState) needs { std.sys.Fs } {
+    let versions = std.path.join(u.dir, "versions")
+    let entries = try { std.sys.Fs.list(versions)? } catch { _ => return }
+    for entry in entries {
+        let kept = (state.current is .Some(c) && c.version == entry.name) || (state.previous is .Some(p) && p.version == entry.name)
+        if !kept { std.sys.Fs.remove_tree(std.path.join(versions, entry.name)) ?? () }
+    }
+}
+
+priv fn Updater.clean_staging(u: Updater) needs { std.sys.Fs, std.sys.Clock } {
+    let entries = try { std.sys.Fs.list(u.dir)? } catch { _ => return }
+    let now: i64 = std.sys.Clock.wall().ns
+    for entry in entries {
+        if !entry.name.starts_with("staging-") { continue }
+        let path = std.path.join(u.dir, entry.name)
+        let modified: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => continue }
+        if modified <= now && now - modified >= UPDATE_STALE_STAGING_NS { std.sys.Fs.remove_tree(path) ?? () }
+    }
+}
+
+/// Check now and then until told to stop, and right after yt-dlp fails,
+/// switching the engine to each newer copy as it is installed. Run it in a
+/// task of its own.
+pub fn ytdlp_update_spawn(engine: Engine, updater: Updater, progress: Progress) needs { Machine, std.sys.Stdio } {
+    provide { GithubReleases } { update_watch(engine, updater, progress) }
+}
+
+priv fn update_watch(engine: Engine, updater: Updater, progress: Progress) needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    let failures = engine.ytdlp_failure_count()
+    let _ = update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress)
+    while !progress.stopped() {
+        let waited_ms = 0u64
+        let gap_ms = YTDLP_UPDATE_DAILY_MS
+        while waited_ms < UPDATE_TICK_MS && !progress.stopped() {
+            let seen = engine.ytdlp_failure_count()
+            if seen != failures {
+                failures = seen
+                gap_ms = YTDLP_UPDATE_AFTER_FAILURE_MS
+                break
+            }
+            std.time.sleep(std.time.millis(UPDATE_LOOK_MS.to_i64()))
+            waited_ms += UPDATE_LOOK_MS
+        }
+        if progress.stopped() { return }
+        let _ = update_refresh(engine, updater, gap_ms, progress)
+    }
+}
+
+/// A run of the `used` yt-dlp failed: look for a newer copy, unless that was
+/// done a moment ago. True when the engine runs another one now, so the run
+/// is worth repeating. A stop ends the look, but never between installing a
+/// copy and switching to it, which would leave this process on the old one.
+pub fn ytdlp_update_replaced(engine: Engine, updater: Updater, used: Option<str>, progress: Progress) -> bool
+    needs { Machine, std.sys.Stdio } {
+    provide { GithubReleases } { update_replaced(engine, updater, used, progress) }
+}
+
+priv fn update_replaced(engine: Engine, updater: Updater, used: Option<str>, progress: Progress) -> bool
+    needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    let _ = update_refresh(engine, updater, YTDLP_UPDATE_AFTER_FAILURE_MS, progress)
+    engine.ytdlp_version() != used
+}
+
+/// One check; switches the engine over when a newer copy was installed.
+pub fn ytdlp_update_refresh(engine: Engine, updater: Updater, gap_ms: u64, progress: Progress) -> Option<str>
+    needs { Machine, std.sys.Stdio } {
+    provide { GithubReleases } { update_refresh(engine, updater, gap_ms, progress) }
+}
+
+priv fn update_refresh(engine: Engine, updater: Updater, gap_ms: u64, progress: Progress) -> Option<str>
+    needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    if !update_enter(updater.switching, progress) { return Option.None }
+    defer update_leave(updater.switching)
+    let in_use = engine.ytdlp_version()
+    let outcome = try { update_check(updater, in_use, gap_ms, progress)? } catch {
+        UpdateError.Stopped => return Option.None,
+        e => {
+            std.sys.Stdio.eprintln("Couldn't update yt-dlp: ${e.message()}")
+            return Option.None
+        },
+    }
+    match outcome {
+        YtdlpOutcome.Installed { path, version } => {
+            let running = try { engine.replace_ytdlp(path)? } catch {
+                _ => {
+                    updater.reject(version) ?? ()
+                    std.sys.Stdio.eprintln("yt-dlp $version didn't run here; staying on the current one")
+                    return Option.None
+                },
+            }
+            std.sys.Stdio.eprintln("yt-dlp updated to $running")
+            Option.Some(running)
+        },
+        _ => Option.None,
+    }
+}
+
+/// Do a one-off command. If yt-dlp fails it, look for a newer yt-dlp and,
+/// when there is one, do the command once more. The command is written
+/// `{ try engine.something(..) }`.
+pub fn ytdlp_update_with_newer_if_needed<T>(
+    engine: Engine,
+    updater: Option<Updater>,
+    progress: Progress,
+    command: || -> Result<T, PawketError>,
+) -> T needs { Machine, std.sys.Stdio } fails { PawketError } {
+    provide { GithubReleases } { update_with_newer(engine, updater, progress, command)? }
+}
+
+priv fn update_with_newer<T>(
+    engine: Engine,
+    updater: Option<Updater>,
+    progress: Progress,
+    command: || -> Result<T, PawketError>,
+) -> T needs { Machine, YtdlpReleases, std.sys.Stdio } fails { PawketError } {
+    let failures = engine.ytdlp_failure_count()
+    let why = match command() { .Ok(done) => return done, .Err(e) => e }
+    // The count changes only when a yt-dlp run was what failed.
+    if engine.ytdlp_failure_count() == failures || !update_found_newer(engine, updater, progress) { fail why }
+    command()?
+}
+
+/// Whether a look after a failed yt-dlp run put a newer copy in use.
+priv fn update_found_newer(engine: Engine, updater: Option<Updater>, progress: Progress) -> bool
+    needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    if updater is .Some(u) {
+        if !u.due(YTDLP_UPDATE_AFTER_FAILURE_MS) { return false }
+        std.sys.Stdio.eprintln("yt-dlp couldn't do that. Looking for a newer yt-dlp...")
+        return update_refresh(engine, u, YTDLP_UPDATE_AFTER_FAILURE_MS, progress) is .Some(_)
+    }
+    false
+}
+
+/// Stream `link` into the new file `path`, returning the SHA-256 of what was written.
+priv fn update_fetch_to(link: str, path: str, progress: Progress) -> str needs { std.sys.Fs, YtdlpReleases } fails { UpdateError } {
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { e => fail update_storage(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    update_read(link, UPDATE_MAX_ASSET_BYTES, progress) { piece =>
+        hasher.update(piece)
+        try { std.sys.Fs.write_all(fd, piece)?; Option.None } catch { e => Option.Some(update_storage(e)) }
+    }?
+    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? } catch { e => fail update_storage(e) }
+    update_hex(hasher.finish())
+}
+
+/// Unpack a release archive. Only the macOS folder build is an archive;
+/// `ditto` keeps the symlinks and modes its signed Python framework needs.
+priv fn update_unpack(archive: str, into: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    if !(std.os.target() is .MacOs) { fail UpdateError.Storage { why: "archives are only unpacked on macOS" } }
+    let run = ToolRun { program: "/usr/bin/ditto", args: ["-x", "-k", archive.clone(), into.clone()], timeout_ms: UPDATE_UNPACK_MS }
+    let done = try { run_tool(run, progress)? } catch {
+        ToolError.Stopped => fail UpdateError.Stopped,
+        _ => fail UpdateError.Storage { why: "couldn't unpack the download" },
+    }
+    if !done.ok { fail UpdateError.Storage { why: "couldn't unpack the download" } }
+}
+
+/// Run `--version` the way Pawket's engine will, and expect a version. `env` starts it without the
+/// variables that would change how its Python runs.
+priv fn update_try_run(executable: str, progress: Progress) -> str needs { std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    let args: Vec<str> = Vec.new()
+    let windows = std.os.target() is .Windows
+    if !windows {
+        for name in ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONINSPECT"] {
+            args.push("-u")
+            args.push(name.clone())
+        }
+        args.push(executable.clone())
+    }
+    for arg in ["--ignore-config", "--no-plugin-dirs", "--version"] { args.push(arg.clone()) }
+    let run = ToolRun { program: if windows { executable.clone() } else { "/usr/bin/env" }, args, timeout_ms: UPDATE_TRY_RUN_MS }
+    let done = try { run_tool(run, progress)? } catch {
+        ToolError.Stopped => fail UpdateError.Stopped,
+        _ => fail UpdateError.DidNotRun,
+    }
+    let version = std.text.from_utf8_lossy(done.out).trim().clone()
+    if !done.ok || update_parse_version(version) is .None { fail UpdateError.DidNotRun }
+    version
+}
+
+/// The version in a release download link: `.../releases/download/<v>/...`.
+priv fn update_version_in(link: str) -> Option<str> {
+    let url = try { std.url.parse(link)? } catch { _ => return Option.None }
+    let next = false
+    for segment in url.path.split("/") {
+        if next { return if update_parse_version(segment) is .Some(_) { Option.Some(segment.clone()) } else { Option.None } }
+        next = segment == "download"
+    }
+    Option.None
+}
+
+/// The SHA-256 listed for `name` in a SHA2-256SUMS file.
+priv fn update_checksum_for(sums: str, name: str) -> Option<str> {
+    for line in sums.split("\n") {
+        let text = line.trim().clone()
+        let gap = text.find(" ") ?? text.len
+        let tab = text.find("\t") ?? text.len
+        let end = if tab < gap { tab } else { gap }
+        if end != 64 || end == text.len { continue }
+        // `sha256sum` marks binary-mode entries with a leading `*`.
+        let file = std.text.trim_start(text[end..text.len])
+        while file.starts_with("*") { file = file[1..file.len].clone() }
+        if file != name { continue }
+        let hash = std.text.lower(text[0..end])
+        let raw: [u8] = hash
+        let plain = true
+        for b in raw { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { plain = false } }
+        if plain { return Option.Some(hash) }
+    }
+    Option.None
+}
+
+/// yt-dlp versions are dates with an optional build number:
+/// `2026.11.23`, `2026.11.23.1`, or a nightly's `2026.11.23.203045`.
+priv fn update_parse_version(version: str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = Vec.new()
+    for part in version.split(".") {
+        if part.len == 0 || part.len > 10 { return Option.None }
+        let raw: [u8] = part
+        for b in raw { if b < 48 || b > 57 { return Option.None } }
+        parts.push(try { std.text.parse_u64(part)? } catch { _ => return Option.None })
+    }
+    if parts.len() == 3 || parts.len() == 4 { Option.Some(parts) } else { Option.None }
+}
+
+/// Whether `candidate` is a newer version than `than`. Anything readable
+/// is newer than a version that isn't.
+pub fn ytdlp_update_is_newer(candidate: str, than: str) -> bool {
+    let new = update_parse_version(candidate) ?? return false
+    let old = update_parse_version(than) ?? return true
+    for i in 0..new.len() {
+        if i >= old.len() { return true }
+        if new[i] != old[i] { return new[i] > old[i] }
+    }
+    false
+}
+
+priv fn update_hex(bytes: [u8; 32]) -> str {
+    let out = ""
+    for b in bytes {
+        std.text.push_byte(mut out, std.enc.hex_digit_lower((b >> 4).to_u64()))
+        std.text.push_byte(mut out, std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out
+}
+
+priv fn asset_name(os: str, arch: str, musl: bool) -> str {
+    if ytdlp_update_asset_for(os, arch, musl) is .Some(asset) { asset.name.clone() } else { "none" }
+}
+
+/// A yt-dlp run that failed, as the engine counts it.
+priv fn update_note_failure(e: Engine) {
+    let _ = e.slot.failures.count.with { a => a.fetch_add(1, .AcqRel) }
+    e.slot.failures.news.with { a => a.store(true, .Release) }
+}
+
+test "picks the release file for each platform" {
+    assert asset_name("linux", "x86_64", false) == "yt-dlp_linux"
+    assert asset_name("linux", "aarch64", false) == "yt-dlp_linux_aarch64"
+    assert asset_name("linux", "x86_64", true) == "yt-dlp_musllinux"
+    assert asset_name("windows", "x86_64", false) == "yt-dlp.exe"
+    assert asset_name("windows", "aarch64", false) == "yt-dlp_arm64.exe"
+    assert asset_name("linux", "riscv64", false) == "none"
+    for arch in ["x86_64", "aarch64"] {
+        assert ytdlp_update_asset_for("macos", arch, false) == Option.Some(YtdlpAsset { name: "yt-dlp_macos.zip", entry: Option.Some("yt-dlp_macos") })
+    }
+}
+
+test "orders yt-dlp versions" {
+    assert ytdlp_update_is_newer("2026.12.12", "2026.11.23")
+    assert ytdlp_update_is_newer("2026.11.23.1", "2026.11.23")
+    assert ytdlp_update_is_newer("2027.01.02", "2026.12.31")
+    assert !ytdlp_update_is_newer("2026.11.23", "2026.11.23")
+    assert !ytdlp_update_is_newer("2026.11.09", "2026.11.23")
+    // Numeric, not text, comparison.
+    assert ytdlp_update_is_newer("2026.11.100", "2026.11.99")
+    assert ytdlp_update_is_newer("2026.11.23", "garbage")
+    assert !ytdlp_update_is_newer("garbage", "2026.11.23")
+    for bad in ["", "2026", "2026.11", "2026..23", "../2026.11.23", "v2026.11.23"] {
+        std.r#test.assert_msg(update_parse_version(bad) is .None, bad)
+    }
+}
+
+test "reads the published checksum for one file" {
+    let a = std.text.repeat("a", 64)
+    let b = std.text.repeat("B", 64)
+    let sums = "$a  yt-dlp\n$b *yt-dlp_linux\nnot-a-hash  yt-dlp.exe\n"
+    assert update_checksum_for(sums, "yt-dlp") == Option.Some(a)
+    assert update_checksum_for(sums, "yt-dlp_linux") == Option.Some(std.text.repeat("b", 64))
+    assert update_checksum_for(sums, "yt-dlp.exe") is .None
+    assert update_checksum_for(sums, "yt-dlp_linux_aarch64") is .None
+    // The name must match exactly, not as a prefix.
+    assert update_checksum_for(sums, "yt-dlp_lin") is .None
+}
+
+test "reads the version from the latest redirect" {
+    assert update_version_in("https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/SHA2-256SUMS") == Option.Some("2026.12.12")
+    assert update_version_in("https://github.com/yt-dlp/yt-dlp/releases/latest") is .None
+    assert update_version_in("https://example.com/download/..%2Fetc/SHA2-256SUMS") is .None
+}
+
+test "builds release links under the releases address" {
+    let updater = Updater.new("unused", YtdlpAsset { name: "yt-dlp_linux", entry: Option.None })
+    defer Updater.release(move updater)
+    assert updater.release_url("latest/download/$UPDATE_SUMS") == "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
+}
+
+test "the tools folder is each system's own" {
+    let home: Option<str> = Option.Some("/home/a")
+    let no: Option<str> = Option.None
+    assert ytdlp_update_default_dir("macos", home, no, no, no) == Option.Some("/home/a/Library/Application Support/Pawket/yt-dlp")
+    assert ytdlp_update_default_dir("linux", home, no, no, no) == Option.Some("/home/a/.local/share/pawket/yt-dlp")
+    assert ytdlp_update_default_dir("linux", home, no, no, Option.Some("/data")) == Option.Some("/data/pawket/yt-dlp")
+    // Only a full path counts.
+    assert ytdlp_update_default_dir("linux", home, no, no, Option.Some("data")) == Option.Some("/home/a/.local/share/pawket/yt-dlp")
+    assert ytdlp_update_default_dir("windows", no, Option.Some("C:\\L"), no, no) == Option.Some("C:\\L\\Pawket\\yt-dlp")
+    assert ytdlp_update_default_dir("windows", no, no, Option.Some("C:\\U"), no) == Option.Some("C:\\U\\AppData\\Local\\Pawket\\yt-dlp")
+    assert ytdlp_update_default_dir("macos", no, no, no, no) is .None
+}
+
+/// A stand-in for yt-dlp's GitHub releases. What it publishes is in the folder `dir`: `version`,
+/// `body`, `wrong` to publish another checksum, `silent` to never finish an answer. It counts the
+/// downloads in `downloads`.
+priv layer FakeReleases(dir: str): YtdlpReleases needs { std.sys.Fs, std.sys.Clock } {
+    fn redirect(link: str) -> YtdlpRedirect fails { UpdateError } {
+        if link != "${YTDLP_RELEASES}latest/download/SHA2-256SUMS" { return YtdlpRedirect { status: 404, location: Option.None } }
+        let version = std.sys.Fs.read_text("$dir/version") ?? fail UpdateError.Http { status: 500 }
+        YtdlpRedirect { status: 302, location: Option.Some("/yt-dlp/yt-dlp/releases/download/$version/SHA2-256SUMS") }
+    }
+    fn read(link: str, _limit: u64, on_piece: |[u8]| -> bool) fails { UpdateError } {
+        while std.sys.Fs.exists("$dir/silent") ?? false {
+            if !on_piece("") { return }
+            std.time.sleep(std.time.millis(5))
+        }
+        let version = std.sys.Fs.read_text("$dir/version") ?? fail UpdateError.Http { status: 500 }
+        let body = std.sys.Fs.read("$dir/body") ?? fail UpdateError.Http { status: 500 }
+        if link == "${YTDLP_RELEASES}download/$version/SHA2-256SUMS" {
+            let hash = if std.sys.Fs.exists("$dir/wrong") ?? false { std.text.repeat("0", 64) } else { update_hex(std.crypto.sha256(body)) }
+            let _ = on_piece("${std.text.repeat("1", 64)}  yt-dlp.exe\n$hash  yt-dlp_linux\n")
+            return
+        }
+        if link != "${YTDLP_RELEASES}download/$version/yt-dlp_linux" { fail UpdateError.Http { status: 404 } }
+        let count = std.sys.Fs.read_text("$dir/downloads") ?? ""
+        std.sys.write_text("$dir/downloads", "$count.") ?? ()
+        let _ = on_piece(body)
+    }
+}
+
+/// A shell script that answers `--version` like yt-dlp.
+priv fn fake_ytdlp(version: str) -> str { "#!/bin/sh\necho $version\n" }
+
+priv fn publish(dir: str, version: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/version", version)?
+    std.sys.write_text("$dir/body", body)?
+}
+
+priv fn downloads(dir: str) -> u64 needs { std.sys.Fs } {
+    let count = std.sys.Fs.read_text("$dir/downloads") ?? return 0
+    count.len
+}
+
+/// Runs `body` with the folder of a fake releases site, an updater that uses it and that updater's folder.
+priv fn with_updater(body: |str, Updater, str, Progress| -> () fails E)
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, E } {
+    let tmp = std.r#test.TempDir.with_prefix("pawket-update")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let site = "${tmp.path()}/site"
+    let dir = "${tmp.path()}/tools"
+    std.sys.Fs.make_dir_all(site)?
+    std.sys.Fs.make_dir_all(dir)?
+    let updater = Updater.new(dir, YtdlpAsset { name: "yt-dlp_linux", entry: Option.None })
+    defer Updater.release(move updater)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    body(site, updater, dir, progress)?
+}
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return "" }
+    for entry in entries { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+/// What a check that should leave nothing behind left behind.
+priv fn leftovers(dir: str) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return 0 }
+    for entry in entries {
+        if entry.name != "check.lock" && entry.name != "state.json" && entry.name != "versions" { count += 1 }
+    }
+    count
+}
+
+test "a missing or corrupt state means nothing installed and a check is due" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { _, updater, dir, _ =>
+            assert updater.installed() is .None
+            assert updater.due(YTDLP_UPDATE_DAILY_MS)
+            std.sys.write_text("$dir/state.json", "{not json")?
+            assert updater.installed() is .None
+            assert updater.due(YTDLP_UPDATE_DAILY_MS)
+        }?
+    }
+}
+
+test "installs a newer release once and then waits" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let outcome = update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?
+                let path = "$dir/versions/2026.12.12/yt-dlp"
+                assert outcome == YtdlpOutcome.Installed { path: path.clone(), version: "2026.12.12" }
+                assert update_try_run(path, progress)? == "2026.12.12"
+                assert updater.installed() == Option.Some((path, "2026.12.12"))
+                assert leftovers(dir) == 0
+
+                // Within the day nothing is fetched.
+                assert update_check(updater, Option.Some("2026.12.12"), YTDLP_UPDATE_DAILY_MS, progress)? == YtdlpOutcome.NotDue
+                // When due again, the same release isn't downloaded twice.
+                assert update_check(updater, Option.Some("2026.12.12"), 0, progress)? == YtdlpOutcome.UpToDate { latest: "2026.12.12" }
+                assert downloads(site) == 1
+            }
+        }?
+    }
+}
+
+priv fn installs(outcome: YtdlpOutcome) -> bool { outcome is .Installed { .. } }
+
+priv fn check_trouble(updater: Updater, in_use: str, gap_ms: u64, progress: Progress) -> str needs { Machine, YtdlpReleases } {
+    try { let _ = update_check(updater, Option.Some(in_use.clone()), gap_ms, progress)?; "none" } catch { e => e.message() }
+}
+
+test "does nothing when the copy in use is current or newer" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, _, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.11.23", fake_ytdlp("2026.11.23"))?
+                for in_use in ["2026.11.23", "2026.12.01"] {
+                    assert update_check(updater, Option.Some(in_use.clone()), 0, progress)? == YtdlpOutcome.UpToDate { latest: "2026.11.23" }
+                }
+                assert downloads(site) == 0
+                assert updater.installed() is .None
+            }
+        }?
+    }
+}
+
+test "rejects a download that doesn't match the published checksum" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                std.sys.write_text("$site/wrong", "")?
+                assert check_trouble(updater, "2026.11.23", YTDLP_UPDATE_DAILY_MS, progress) == UpdateError.ChecksumMismatch.message()
+                assert updater.installed() is .None
+                assert names_in("$dir/versions") == ""
+                assert leftovers(dir) == 0
+                // A failed check is retried after a short wait, not a whole day.
+                assert !updater.due(YTDLP_UPDATE_DAILY_MS)
+                let state = updater.load()
+                state.failed_at -= UPDATE_RETRY_MS / 1000
+                updater.save(state)?
+                assert updater.due(YTDLP_UPDATE_DAILY_MS)
+            }
+        }?
+    }
+}
+
+test "a download is stopped at the size limit" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, _, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let link = updater.release_url("download/2026.12.12/yt-dlp_linux")
+                let kept = 0u64
+                let trouble = try { update_read(link, 10, progress) { piece => kept += piece.len; Option.None }?; "none" } catch { e => e.message() }
+                assert trouble == UpdateError.TooLarge.message()
+                assert kept == 0
+            }
+        }?
+    }
+}
+
+/// Tells `progress` to stop a little later.
+priv fn stop_soon(progress: Progress, ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+    progress.cancel()
+}
+
+/// A check that is told to stop part-way, and what it said.
+priv fn stopped_check(updater: Updater) -> str needs { Machine, YtdlpReleases } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    scope {
+        let stopper = fork { stop_soon(progress, 200) }
+        let trouble = check_trouble(updater, "2026.11.23", YTDLP_UPDATE_DAILY_MS, progress)
+        std.tasks.Task.join_ok(move stopper)
+        trouble
+    }
+}
+
+test "an interrupted check doesn't hold up the next one" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                std.sys.write_text("$site/silent", "")?
+                assert stopped_check(updater) == "stopped"
+                assert leftovers(dir) == 0
+                std.sys.Fs.remove("$site/silent")?
+                assert updater.due(YTDLP_UPDATE_DAILY_MS)
+                assert installs(update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?)
+            }
+        }?
+    }
+}
+
+/// Pawket 0.4.0 and older noted only when a check started, so one that
+/// was cut off looks like this.
+test "a check an older Pawket didn't finish is due" {
+    provide { std.sys.Host } {
+        with_updater { _, updater, dir, _ =>
+            std.sys.write_text("$dir/state.json", "{\"checked_at\":0,\"attempted_at\":${unix_now()},\"current\":null}")?
+            assert updater.due(YTDLP_UPDATE_DAILY_MS)
+        }?
+    }
+}
+
+test "one Pawket checks at a time" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let first = Updater.new(dir, YtdlpAsset { name: "yt-dlp_linux", entry: Option.None })
+                defer Updater.release(move first)
+                let checking = first.claim()? ?? fail UpdateError.DidNotRun
+                let outcome = try update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)
+                YtdlpClaim.release(move checking)
+                assert outcome is .Ok(.NotDue)
+                assert downloads(site) == 0
+                assert installs(update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?)
+            }
+        }?
+    }
+}
+
+/// An engine on an old yt-dlp kept beside the updater's folder.
+priv fn on_an_old_copy(dir: str) -> Engine needs { Machine } fails { PawketError, std.sys.IoError } {
+    let bundled = "$dir/../bundled-yt-dlp"
+    helper_test_program(bundled, fake_ytdlp("2026.11.23"))?
+    Engine.new().with_ytdlp(bundled)?
+}
+
+/// Fails the way an outdated yt-dlp does until `works` is in use, and
+/// counts how often it ran.
+priv fn fake_save(engine: Engine, works: str, runs: Shared<Atomic<u64>>) -> str needs { std.sys.Fs } fails { PawketError } {
+    let _ = runs.with { r => r.fetch_add(1, .Relaxed) }
+    let version = engine.ytdlp_version() ?? ""
+    if version == works { return version }
+    update_note_failure(engine)
+    fail PawketError.Unsupported
+}
+
+test "a command yt-dlp fails runs again on a newer copy" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, _, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                let runs = Shared.new_atomic(0u64)
+                defer Shared.release_atomic(move runs)
+                let one: Option<Updater> = Option.Some(Updater.new(dir, YtdlpAsset { name: "yt-dlp_linux", entry: Option.None }))
+                defer release_updater(move one)
+                let saved = update_with_newer(engine, one, progress) { try fake_save(engine, "2026.12.12", runs) }?
+                assert saved == "2026.12.12"
+                assert runs.with { r => r.load(.Relaxed) } == 2
+            }
+        }?
+    }
+}
+
+test "a command isn't run again without a newer copy" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, _, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.11.23", fake_ytdlp("2026.11.23"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                let runs = Shared.new_atomic(0u64)
+                defer Shared.release_atomic(move runs)
+                let one: Option<Updater> = Option.Some(Updater.new(dir, YtdlpAsset { name: "yt-dlp_linux", entry: Option.None }))
+                defer release_updater(move one)
+                let first = try update_with_newer(engine, one, progress) { try fake_save(engine, "none", runs) }
+                assert first is .Err(_)
+                assert runs.with { r => r.load(.Relaxed) } == 1
+
+                // Updates turned off.
+                let none: Option<Updater> = Option.None
+                defer release_updater(move none)
+                let second = try update_with_newer(engine, none, progress) { try fake_save(engine, "none", runs) }
+                assert second is .Err(_)
+                assert runs.with { r => r.load(.Relaxed) } == 2
+            }
+        }?
+    }
+}
+
+test "a failure that isn't yt-dlp's doesn't look for a newer one" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, _, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                let one: Option<Updater> = Option.Some(Updater.new(dir, YtdlpAsset { name: "yt-dlp_linux", entry: Option.None }))
+                defer release_updater(move one)
+                let failed = try update_with_newer<str>(engine, one, progress) { Result.Err(PawketError.Unsupported) }
+                assert failed is .Err(_)
+                assert downloads(site) == 0
+            }
+        }?
+    }
+}
+
+test "keeps the current copy when the new one won't run" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.01", fake_ytdlp("2026.12.01"))?
+                assert installs(update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?)
+                let before = updater.installed()
+                assert before is .Some(_)
+
+                publish(site, "2026.12.12", "#!/bin/sh\nexit 3\n")?
+                assert check_trouble(updater, "2026.12.01", 0, progress) == UpdateError.DidNotRun.message()
+                assert updater.installed() == before
+                assert names_in("$dir/versions") == "2026.12.01"
+                assert leftovers(dir) == 0
+            }
+        }?
+    }
+}
+
+test "keeps the previous version and prunes older ones" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                for version in ["2026.12.01", "2026.12.05", "2026.12.12"] {
+                    publish(site, version, fake_ytdlp(version))?
+                    assert installs(update_check(updater, Option.None, 0, progress)?)
+                }
+                assert names_in("$dir/versions") == "2026.12.05 2026.12.12"
+
+                // A rejected release goes back to the one before it and is skipped.
+                updater.reject("2026.12.12")?
+                assert updater.installed() == Option.Some(("$dir/versions/2026.12.05/yt-dlp", "2026.12.05"))
+                assert names_in("$dir/versions") == "2026.12.05"
+                assert update_check(updater, Option.Some("2026.12.05"), 0, progress)? == YtdlpOutcome.UpToDate { latest: "2026.12.12" }
+            }
+        }?
+    }
+}
+
+test "a damaged install is dropped and fetched again" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site) } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                assert installs(update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?)
+                updater.discard("2026.12.12")?
+                assert updater.installed() is .None
+                assert names_in("$dir/versions") == ""
+                // Due again at once, and the same release is installed afresh.
+                assert installs(update_check(updater, Option.Some("2026.11.23"), YTDLP_UPDATE_DAILY_MS, progress)?)
+                assert downloads(site) == 2
+            }
+        }?
+    }
+}
+
+test "switches a running engine to the new copy" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                assert update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress) == Option.Some("2026.12.12")
+                assert engine.ytdlp_version() == Option.Some("2026.12.12")
+                assert engine.ytdlp_executable() == Option.Some(std.sys.Fs.resolve("$dir/versions/2026.12.12/yt-dlp")?)
+                // Nothing more to do until tomorrow.
+                assert update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress) is .None
+            }
+        }?
+    }
+}
+
+test "a copy the engine can't run is put aside" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                // It runs when tried and never again.
+                std.sys.write_text("$site/body", "#!/bin/sh\n[ -e $site/ran ] && exit 1\n: > $site/ran\necho 2026.12.12\n")?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                assert update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress) is .None
+                assert engine.ytdlp_version() == Option.Some("2026.11.23")
+                assert updater.installed() is .None
+                assert update_check(updater, Option.Some("2026.11.23"), 0, progress)? == YtdlpOutcome.UpToDate { latest: "2026.12.12" }
+            }
+        }?
+    }
+}
+
+/// The server's own check and two failed calls at the same time: whether both calls saw a new copy.
+priv fn refresh_and_two_calls(engine: Engine, updater: Updater, progress: Progress) -> bool needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    let used = engine.ytdlp_version()
+    scope {
+        let own = fork { let _ = update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress) }
+        let first = fork { update_replaced(engine, updater, used, progress) }
+        let second = update_replaced(engine, updater, used, progress)
+        std.tasks.Task.join_ok(move own)
+        std.tasks.Task.join_ok(move first) && second
+    }
+}
+
+test "a call waits for a switch that is under way" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.12.12", fake_ytdlp("2026.12.12"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                assert refresh_and_two_calls(engine, updater, progress)
+                assert downloads(site) == 1
+                // The new copy fails too, and it was looked up a moment ago.
+                assert !update_replaced(engine, updater, engine.ytdlp_version(), progress)
+            }
+        }?
+    }
+}
+
+/// Runs the background check while yt-dlp fails once, and says which version was in use before and
+/// after.
+priv fn watch_a_failure(engine: Engine, updater: Updater) -> (str, str) needs { Machine, YtdlpReleases, std.sys.Stdio } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    scope {
+        let watch = fork { update_watch(engine, updater, progress) }
+        // Its own startup check is not due yet.
+        std.time.sleep(std.time.millis(200))
+        let before = engine.ytdlp_version() ?? ""
+        update_note_failure(engine)
+        let after = before.clone()
+        for _ in 0..100 {
+            after = engine.ytdlp_version() ?? ""
+            if after != before { break }
+            std.time.sleep(std.time.millis(50))
+        }
+        progress.cancel()
+        std.tasks.Task.join_ok(move watch)
+        (before, after)
+    }
+}
+
+test "a failed yt-dlp run brings the check forward" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_updater { site, updater, dir, progress =>
+            provide { FakeReleases(site), std.sys.Stdio.Null } {
+                publish(site, "2026.11.23", fake_ytdlp("2026.11.23"))?
+                let engine = on_an_old_copy(dir)?
+                defer Engine.release(move engine)
+                // The startup check finds nothing newer.
+                assert update_refresh(engine, updater, YTDLP_UPDATE_DAILY_MS, progress) is .None
+                // A fix ships, but the daily check isn't due for hours.
+                publish(site, "2026.11.24", fake_ytdlp("2026.11.24"))?
+                assert !updater.due(YTDLP_UPDATE_DAILY_MS)
+                let state = updater.load()
+                state.checked_at -= YTDLP_UPDATE_AFTER_FAILURE_MS / 1000
+                updater.save(state)?
+                assert watch_a_failure(engine, updater) == ("2026.11.23", "2026.11.24")
+            }
+        }?
+    }
+}
+
+priv fn release_updater(move u: Option<Updater>) {
+    match move u { .Some(one) => Updater.release(move one), .None => {} }
+}

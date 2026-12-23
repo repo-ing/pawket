@@ -1,0 +1,299 @@
+/// MPEG transport stream timestamps: reading when a segment's pictures and sound start and end,
+/// and moving every timestamp by the same amount.
+namespace pawket_blood
+
+priv const HLS_TS_PACKET: u64 = 188
+priv const HLS_TS_SYNC: u8 = 0x47
+/// Timestamps count at 90 kHz and wrap at 33 bits.
+priv const HLS_TS_RATE: f64 = 90000.0
+priv const HLS_TS_WRAP: i64 = 8_589_934_592
+priv const HLS_AAC_SAMPLES: f64 = 1024.0
+priv const HLS_AAC_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+]
+
+/// When one kind of stream starts and ends in a segment, in 90 kHz ticks.
+@derive(Copy, Eq, Show)
+priv struct HlsSpan { start: i64, end: i64 }
+
+@derive(Copy, Eq, Show)
+priv struct HlsSpans { video: Option<HlsSpan> = .None, audio: Option<HlsSpan> = .None }
+
+priv fn hls_ts_is(data: [u8]) -> bool {
+    data.len() >= HLS_TS_PACKET && data[0] == HLS_TS_SYNC
+        && (data.len() == HLS_TS_PACKET || data[HLS_TS_PACKET] == HLS_TS_SYNC)
+}
+
+/// Where the payload of the packet at `at` starts, if it has one.
+priv fn hls_ts_payload(data: [u8], at: u64) -> Option<u64> {
+    let from: u64 = match (data[at + 3] >> 4) & 3 {
+        1 => 4,
+        3 => 5 + data[at + 4].to_u64(),
+        _ => return .None,
+    }
+    if from < HLS_TS_PACKET { .Some(at + from) } else { .None }
+}
+
+/// The start of a PES packet: its stream ID, where its timestamps are (PTS, then DTS when it
+/// differs) and where its data starts.
+@derive(Copy)
+priv struct HlsPes { stream: u8, pts: u64, dts: Option<u64>, body: u64 }
+
+priv fn HlsPes.is_video(p: HlsPes) -> bool { p.stream >= 0xe0 && p.stream <= 0xef }
+priv fn HlsPes.is_audio(p: HlsPes) -> bool { p.stream >= 0xc0 && p.stream <= 0xdf }
+
+priv fn hls_ts_pes(data: [u8], at: u64) -> Option<HlsPes> {
+    if data[at] != HLS_TS_SYNC || (data[at + 1] & 0x40) == 0 { return .None }
+    let pes = hls_ts_payload(data, at) ?? return .None
+    let size = at + HLS_TS_PACKET - pes
+    if size < 9 || data[pes] != 0 || data[pes + 1] != 0 || data[pes + 2] != 1 || (data[pes + 6] & 0xc0) != 0x80 {
+        return .None
+    }
+    let stamps = (data[pes + 7] >> 7).to_u64() + ((data[pes + 7] >> 6) & 1).to_u64()
+    let body = 9 + data[pes + 8].to_u64()
+    if stamps == 0 || size < 9 + 5 * stamps || body > size { return .None }
+    .Some(HlsPes {
+        stream: data[pes + 3],
+        pts: pes + 9,
+        dts: if stamps == 2 { .Some(pes + 14) } else { .None },
+        body: pes + body,
+    })
+}
+
+priv fn hls_ts_read_stamp(b: [u8], at: u64) -> i64 {
+    (((b[at] >> 1) & 7).to_i64() << 30)
+        | (b[at + 1].to_i64() << 22)
+        | ((b[at + 2] >> 1).to_i64() << 15)
+        | (b[at + 3].to_i64() << 7)
+        | (b[at + 4] >> 1).to_i64()
+}
+
+/// Replaces a timestamp, keeping the marker bits around it.
+priv fn hls_ts_write_stamp(mut b: Vec<u8>, at: u64, value: i64) {
+    b[at] = (b[at] & 0xf1) | ((value >> 29) & 0x0e).to_u8()
+    b[at + 1] = (value >> 22).to_u8()
+    b[at + 2] = (b[at + 2] & 0x01) | ((value >> 14) & 0xfe).to_u8()
+    b[at + 3] = (value >> 7).to_u8()
+    b[at + 4] = (b[at + 4] & 0x01) | ((value << 1) & 0xfe).to_u8()
+}
+
+/// `value`, moved by whole wraps to be as near `reference` as it can.
+priv fn hls_ts_unwrap_near(value: i64, reference: i64) -> i64 {
+    let wraps = ((reference - value).to_f64() / HLS_TS_WRAP.to_f64()).round()
+    value + wraps.to_i64() * HLS_TS_WRAP
+}
+
+priv fn hls_ts_wrapped(value: i64) -> i64 {
+    let left = value % HLS_TS_WRAP
+    if left < 0 { left + HLS_TS_WRAP } else { left }
+}
+
+/// Moves every timestamp and clock reference in a segment by `ticks`.
+priv fn hls_ts_shift(mut data: Vec<u8>, ticks: i64) {
+    for n in 0..data.len() / HLS_TS_PACKET {
+        let at = n * HLS_TS_PACKET
+        if data[at] != HLS_TS_SYNC { continue }
+        // The clock reference in the adaptation field.
+        if (data[at + 3] & 0x20) != 0 && data[at + 4] >= 7 && (data[at + 5] & 0x10) != 0 {
+            let old = (data[at + 6].to_i64() << 25) | (data[at + 7].to_i64() << 17) | (data[at + 8].to_i64() << 9)
+                | (data[at + 9].to_i64() << 1) | (data[at + 10] >> 7).to_i64()
+            let base = hls_ts_wrapped(old + ticks)
+            data[at + 6] = (base >> 25).to_u8()
+            data[at + 7] = (base >> 17).to_u8()
+            data[at + 8] = (base >> 9).to_u8()
+            data[at + 9] = (base >> 1).to_u8()
+            data[at + 10] = (data[at + 10] & 0x7f) | ((base & 1).to_u8() << 7)
+        }
+        if hls_ts_pes(data, at) is .Some(pes) {
+            let pts = hls_ts_wrapped(hls_ts_read_stamp(data, pes.pts) + ticks)
+            hls_ts_write_stamp(mut data, pes.pts, pts)
+            if pes.dts is .Some(place) {
+                let dts = hls_ts_wrapped(hls_ts_read_stamp(data, place) + ticks)
+                hls_ts_write_stamp(mut data, place, dts)
+            }
+        }
+    }
+}
+
+/// When the pictures and the sound of a segment start and end. Pictures are timed by when they
+/// decode, which never goes backwards.
+priv fn hls_ts_spans(data: [u8]) -> HlsSpans {
+    let video: Vec<i64> = []
+    let audio: Vec<i64> = []
+    // The packet ID and data so far of the last stretch of sound.
+    let sound_id: u64 = 0
+    let sound: Vec<u8> = []
+    for n in 0..data.len() / HLS_TS_PACKET {
+        let at = n * HLS_TS_PACKET
+        let id = ((data[at + 1] & 0x1f).to_u64() << 8) | data[at + 2].to_u64()
+        let pes = hls_ts_pes(data, at)
+        if pes is .Some(p) && p.is_video() {
+            hls_ts_push(mut video, hls_ts_read_stamp(data, p.dts ?? p.pts))
+        } else if pes is .Some(p) && p.is_audio() {
+            hls_ts_push(mut audio, hls_ts_read_stamp(data, p.pts))
+            sound_id = id
+            sound.clear()
+            sound.push_bytes(data[p.body..at + HLS_TS_PACKET])
+        } else if id == sound_id && sound.len() > 0 && data[at] == HLS_TS_SYNC {
+            if hls_ts_payload(data, at) is .Some(from) { sound.push_bytes(data[from..at + HLS_TS_PACKET]) }
+        }
+    }
+    HlsSpans { video: hls_ts_span(video, .None), audio: hls_ts_span(audio, hls_aac_ticks(sound)) }
+}
+
+priv fn hls_ts_has_video(data: [u8]) -> bool {
+    for n in 0..data.len() / HLS_TS_PACKET {
+        if hls_ts_pes(data, n * HLS_TS_PACKET) is .Some(p) && p.is_video() { return true }
+    }
+    false
+}
+
+/// Where the first stretch of sound starts and ends.
+priv fn hls_ts_first_sound(data: [u8]) -> Option<(u64, u64)> {
+    for n in 0..data.len() / HLS_TS_PACKET {
+        let at = n * HLS_TS_PACKET
+        if hls_ts_pes(data, at) is .Some(p) && p.is_audio() { return .Some((p.body, at + HLS_TS_PACKET)) }
+    }
+    .None
+}
+
+/// Adds a timestamp, unwrapped against the one before.
+priv fn hls_ts_push(mut stamps: Vec<i64>, value: i64) {
+    let n = stamps.len()
+    stamps.push(if n == 0 { value } else { hls_ts_unwrap_near(value, stamps[n - 1]) })
+}
+
+/// From the first timestamp to the last plus how long that one lasts: `tail`, or the usual step
+/// between them.
+priv fn hls_ts_span(stamps: Vec<i64>, tail: Option<i64>) -> Option<HlsSpan> {
+    if stamps.len() == 0 { return .None }
+    let start = stamps[0]
+    let last = stamps[0]
+    for stamp in stamps {
+        if stamp < start { start = stamp }
+        if stamp > last { last = stamp }
+    }
+    let lasts = tail ?? hls_ts_usual_step(stamps)
+    .Some(HlsSpan { start, end: last + lasts })
+}
+
+priv fn hls_ts_usual_step(stamps: Vec<i64>) -> i64 {
+    if stamps.len() < 2 { return 0 }
+    let steps: Vec<i64> = []
+    for n in 1..stamps.len() { steps.push(stamps[n] - stamps[n - 1]) }
+    steps.sort_by { a, b => a.cmp(b) }
+    let middle = steps[steps.len() / 2]
+    if middle > 0 { middle } else { 0 }
+}
+
+/// How long the AAC frames in `data` last. None when it isn't ADTS.
+priv fn hls_aac_ticks(data: [u8]) -> Option<i64> {
+    let frames: u64 = 0
+    let rate: Option<u32> = .None
+    let at: u64 = 0
+    while at + 7 <= data.len() && data[at] == 0xff && (data[at + 1] & 0xf6) == 0xf0 {
+        let index = ((data[at + 2] >> 2) & 0xf).to_u64()
+        rate = if index < HLS_AAC_RATES.len() { .Some(HLS_AAC_RATES[index]) } else { .None }
+        let length = ((data[at + 3] & 3).to_u64() << 11) | (data[at + 4].to_u64() << 3) | (data[at + 5] >> 5).to_u64()
+        frames += 1 + (data[at + 6] & 3).to_u64()
+        at += if length > 7 { length } else { 7 }
+    }
+    let hz = rate ?? return .None
+    .Some((frames.to_f64() * HLS_AAC_SAMPLES * HLS_TS_RATE / hz.to_f64()).round().to_i64())
+}
+
+priv fn hls_test_stamp(marker: u8, value: i64) -> Vec<u8> {
+    let b: Vec<u8> = [(marker << 4) | 1, 0, 1, 0, 1]
+    hls_ts_write_stamp(mut b, 0, value)
+    b
+}
+
+/// One packet that starts a PES packet, its clock reference equal to its first timestamp, filled
+/// up with `body`.
+priv fn hls_test_packet(id: u16, stream: u8, pts: i64, dts: Option<i64>, body: [u8]) -> Vec<u8> {
+    let pes: Vec<u8> = [0, 0, 1, stream, 0, 0, 0x80]
+    match dts {
+        .Some(dts) => {
+            pes.push(0xc0)
+            pes.push(10)
+            pes.push_bytes(hls_test_stamp(3, pts))
+            pes.push_bytes(hls_test_stamp(1, dts))
+        },
+        .None => {
+            pes.push(0x80)
+            pes.push(5)
+            pes.push_bytes(hls_test_stamp(2, pts))
+        },
+    }
+    pes.push_bytes(body)
+    let field = HLS_TS_PACKET - 5 - pes.len()
+    let clock = hls_ts_wrapped(dts ?? pts)
+    let out: Vec<u8> = [HLS_TS_SYNC, 0x40 | (id >> 8).to_u8(), id.to_u8(), 0x30, field.to_u8(), 0x10]
+    out.push_u32_be((clock >> 1).to_u32())
+    out.push(((clock & 1).to_u8() << 7) | 0x7e)
+    out.push(0)
+    out.resize_u8(5 + field, 0xff)
+    out.push_bytes(pes)
+    assert out.len() == HLS_TS_PACKET
+    out
+}
+
+/// An ADTS frame of 9 bytes at 48 kHz.
+priv const HLS_TEST_AAC: [u8; 9] = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 0, 0]
+
+priv fn hls_test_joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+test "hls ts: stamps survive a round trip" {
+    let values: Vec<i64> = [0, 1, 90_000, 0x1_2345_6789, HLS_TS_WRAP - 1]
+    for value in values {
+        let b = hls_test_stamp(2, value)
+        assert hls_ts_read_stamp(b, 0) == value
+        // The marker bits stay set.
+        assert (b[0] & 1) == 1 && (b[2] & 1) == 1 && (b[4] & 1) == 1 && (b[0] >> 4) == 2
+    }
+}
+
+test "hls ts: spans cover the last picture and the last sound" {
+    let one: Vec<u8> = []
+    one.push_bytes(HLS_TEST_AAC)
+    let two = hls_test_joined([one.clone(), one])
+    let data = hls_test_joined([
+        hls_test_packet(256, 0xe0, 12_000, .Some(6_000), "picture"),
+        hls_test_packet(257, 0xc0, 9_000, .None, two),
+        hls_test_packet(256, 0xe0, 9_000, .None, "picture"),
+        hls_test_packet(256, 0xe0, 15_000, .Some(12_000), "picture"),
+        hls_test_packet(257, 0xc0, 12_840, .None, HLS_TEST_AAC),
+    ])
+    assert hls_ts_is(data)
+    let found = hls_ts_spans(data)
+    assert found.video == .Some(HlsSpan { start: 6_000, end: 15_000 })
+    // The last stretch of sound holds one frame: 1024 samples, 1920 ticks.
+    assert found.audio == .Some(HlsSpan { start: 9_000, end: 14_760 })
+}
+
+test "hls ts: every stamp and clock moves together and wraps" {
+    let data = hls_test_packet(256, 0xe0, 9_000, .Some(6_000), "picture")
+    let original = data.clone()
+    hls_ts_shift(mut data, -7_000)
+    assert data == hls_test_packet(256, 0xe0, 2_000, .Some(HLS_TS_WRAP - 1_000), "picture")
+    hls_ts_shift(mut data, 7_000)
+    assert data == original
+    assert hls_ts_unwrap_near(500, HLS_TS_WRAP + 400) == HLS_TS_WRAP + 500
+    assert hls_ts_unwrap_near(HLS_TS_WRAP - 5, 10) == -5
+}
+
+test "hls ts: other data is left alone" {
+    // A program table packet and one that isn't a packet at all.
+    let data: Vec<u8> = [HLS_TS_SYNC, 0x40, 0, 0x10, 0, 0, 0xb0, 0x0d]
+    data.resize_u8(HLS_TS_PACKET, 0)
+    data.resize_u8(2 * HLS_TS_PACKET, 0xff)
+    let before = data.clone()
+    hls_ts_shift(mut data, 90_000)
+    assert data == before
+    assert hls_ts_spans(data) == HlsSpans {}
+}

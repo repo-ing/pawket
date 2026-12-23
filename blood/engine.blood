@@ -1,0 +1,547 @@
+/// The engine every front end shares: what a link is, and saving what was chosen. Methods that
+/// belong to one part (captions, clips, speech) live beside that part.
+namespace pawket_blood
+
+/// Built once at the start and shared by reference; `Engine.release` ends it.
+pub struct Engine {
+    /// A checked FFmpeg, or None: then nothing can be converted, joined or cut.
+    pub ffmpeg: Option<str>,
+    pub encoders: Encoders,
+    pub youtube_preview: bool,
+    /// Where working files go: the system's temporary folder.
+    pub temp: str,
+    pub whisper: Option<Whisper>,
+    pub slot: YtdlpSlot,
+    pub routes: RouteMemory,
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        ffmpeg: Option.None, encoders: Encoders {}, youtube_preview: false, temp: "/tmp", whisper: Option.None,
+        slot: YtdlpSlot.new(), routes: RouteMemory.new(),
+    }
+}
+
+pub fn Engine.release(move e: Engine) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let Engine { ffmpeg: _, encoders: _, youtube_preview: _, temp: _, whisper: _, slot, routes } = move e
+    YtdlpSlot.release(move slot)
+    RouteMemory.release(move routes)
+}
+
+pub fn Engine.can_convert(e: Engine) -> bool { e.ffmpeg is .Some(_) }
+/// The yt-dlp in use now, for the caller to release: `defer YtdlpBackend.release(move backend)`.
+pub fn Engine.ytdlp(e: Engine) -> Option<YtdlpBackend> { e.slot.get() }
+/// What there is to know about the yt-dlp in use, without taking a share of it.
+priv struct YtdlpFacts { executable: str, version: str, login: Option<str> }
+priv fn Engine.ytdlp_facts(e: Engine) -> Option<YtdlpFacts> {
+    Shared.with_mutex(e.slot.current) { mut now =>
+        match now {
+            .Some(b) => {
+                let login: Option<str> = match b.cookies { .Some(c) => Option.Some(c.kind()), .None => Option.None }
+                Option.Some(YtdlpFacts { executable: b.executable.clone(), version: b.version.clone(), login })
+            },
+            .None => Option<YtdlpFacts>.None,
+        }
+    }
+}
+pub fn Engine.has_ytdlp(e: Engine) -> bool { e.ytdlp_facts() is .Some(_) }
+/// Whether yt-dlp runs are signed in.
+priv fn Engine.signed_in(e: Engine) -> bool { e.cookies_kind() is .Some(_) }
+pub fn Engine.abilities(e: Engine) -> YtdlpAbilities { YtdlpAbilities { merge: e.can_convert(), opus: e.can_convert() && e.encoders.opus } }
+
+/// Optional encoders found in the configured FFmpeg, e.g. `["opus"]`.
+pub fn Engine.optional_encoders(e: Engine) -> Vec<str> { if e.encoders.opus { ["opus"] } else { [] } }
+pub fn Engine.youtube_preview_enabled(e: Engine) -> bool { e.youtube_preview }
+pub fn Engine.route_summary(e: Engine) -> RouteSummary needs { std.sys.Net, std.sys.Clock } { e.routes.summary() }
+
+// Setting it up. The `set_` forms change nothing when they fail, so a program that doesn't work
+// can be passed over; the `with_` forms are for chaining.
+
+pub fn Engine.set_ffmpeg(mut e: Engine, executable: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PawketError } {
+    let (path, encoders) = convert_check_executable(executable)?
+    e.ffmpeg = Option.Some(path)
+    e.encoders = encoders
+}
+
+/// Uses an FFmpeg an earlier check accepted, without starting it again. The caller vouches that
+/// the file hasn't changed since; if it no longer works, the first conversion reports that.
+pub fn Engine.set_ffmpeg_known(mut e: Engine, executable: str, opus: bool) needs { std.sys.Fs } fails { PawketError } {
+    e.ffmpeg = Option.Some(try { ytdlp_real_path(executable)? } catch { _ => fail PawketError.ConverterUnavailable })
+    e.encoders = Encoders { opus }
+}
+
+pub fn Engine.set_ytdlp(e: Engine, executable: str) needs { Machine } fails { PawketError } {
+    let _ = e.replace_ytdlp(executable)?
+}
+
+/// Uses a yt-dlp whose version an earlier check found, without running it again.
+pub fn Engine.set_ytdlp_known(e: Engine, executable: str, version: str) needs { std.sys.Process, std.sys.Net, std.sys.Fs } fails { PawketError } {
+    e.slot.replace(ytdlp_known_executable(executable, version)?)
+}
+
+/// Switches this engine to another yt-dlp, such as a newer copy the updater installed. Runs
+/// already started keep the old one; logins carry over. On an error nothing changes. Gives the
+/// new version.
+pub fn Engine.replace_ytdlp(e: Engine, executable: str) -> str needs { Machine } fails { PawketError } {
+    let backend = ytdlp_check_executable(executable)?
+    let version = backend.version.clone()
+    e.slot.replace(backend)
+    version
+}
+
+pub fn Engine.with_ytdlp(move e: Engine, executable: str) -> Engine needs { Machine } fails { PawketError } {
+    let wrong: Option<PawketError> = try { e.set_ytdlp(executable)?; Option.None } catch { why => Option.Some(why) }
+    if wrong is .Some(why) {
+        Engine.release(move e)
+        fail why
+    }
+    e
+}
+
+/// Signs yt-dlp runs in with a browser's session or a cookies file.
+pub fn Engine.set_cookies(e: Engine, source: CookieSource) needs { std.sys.Process, std.sys.Net, std.sys.Fs } fails { PawketError } {
+    let backend = e.ytdlp() ?? fail PawketError.CookiesUnavailable { why: "logins need the yt-dlp backend (--yt-dlp)." }
+    e.slot.replace(YtdlpBackend.with_cookies(move backend, source.clone()))
+}
+
+/// Keeps what the engine learns about routes in this JSON file, so that it survives restarts.
+pub fn Engine.with_route_memory(move e: Engine, path: str) -> Engine needs { std.sys.Fs } {
+    let old = std.mem.replace(mut e.routes, RouteMemory.load(path))
+    RouteMemory.release(move old)
+    e
+}
+
+pub fn Engine.set_whisper(mut e: Engine, executable: Option<str>, model: Option<str>) needs { std.sys.Fs } fails { PawketError } {
+    e.whisper = speech_whisper(executable, model)?
+}
+
+pub fn Engine.can_transcribe(e: Engine) -> bool { e.can_convert() && e.whisper is .Some(_) }
+/// The name of the configured model, whether or not there is an FFmpeg to use it with.
+pub fn Engine.speech_model(e: Engine) -> Option<str> {
+    let w = e.whisper?
+    Option.Some(w.model_name())
+}
+
+pub fn Engine.ffmpeg_executable(e: Engine) -> Option<str> { e.ffmpeg.clone() }
+pub fn Engine.ytdlp_executable(e: Engine) -> Option<str> { let f = e.ytdlp_facts()?; Option.Some(f.executable) }
+pub fn Engine.ytdlp_version(e: Engine) -> Option<str> { let f = e.ytdlp_facts()?; Option.Some(f.version) }
+/// Starts the helper for quick public audio, so the first save needn't wait for it.
+pub fn Engine.warm_audio(e: Engine) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let backend = e.ytdlp() ?? return
+    defer YtdlpBackend.release(move backend)
+    backend.warm_audio()
+}
+/// How many yt-dlp runs have ended with an error so far.
+pub fn Engine.ytdlp_failure_count(e: Engine) -> u64 { e.slot.failure_count() }
+/// Which login source is configured: a browser's name or "file".
+pub fn Engine.cookies_kind(e: Engine) -> Option<str> {
+    let f = e.ytdlp_facts()?
+    f.login
+}
+
+/// Whether saved files can be measured: there is an ffprobe beside the configured FFmpeg.
+pub fn Engine.can_measure_files(e: Engine) -> bool needs { std.sys.Fs } {
+    let ffmpeg = e.ffmpeg ?? return false
+    facts_ffprobe_beside(ffmpeg) is .Some(_)
+}
+
+/// A saved file's length, picture and tracks. None without an ffprobe, or when it can't read it.
+pub fn Engine.measure_file(e: Engine, path: str, progress: Progress) -> Option<FileFacts> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    facts_measure(facts_ffprobe_beside(e.ffmpeg?)?, path, progress)
+}
+
+pub fn Engine.mp3_selection(e: Engine, input: str, progress: Progress) -> (MediaInfo, MediaFormat) needs { Machine } fails { PawketError } {
+    e.audio_selection(input, false, progress)?
+}
+
+/// Resolves an audio shortcut. For one YouTube video, yt-dlp finds the title and the audio in a
+/// single run, so it isn't looked up first.
+pub fn Engine.audio_selection(e: Engine, input: str, original: bool, progress: Progress) -> (MediaInfo, MediaFormat)
+    needs { Machine }
+    fails { PawketError } {
+    if !original && !e.can_convert() { fail PawketError.ConverterUnavailable }
+    let source = LinkPolicy.check(input)?
+    if e.has_ytdlp() && youtube_video_id(source) is .Some(_) {
+        let format = if original {
+            MediaFormat { id: "ytdlp-quick-original", url: source.text.clone(), extension: "", mime_type: "", kind: MediaKind.Audio, label: Option.Some("Original audio") }
+        } else {
+            MediaFormat {
+                id: "ytdlp-quick-mp3", url: source.text.clone(), extension: "mp3", mime_type: "audio/mpeg", kind: MediaKind.Audio,
+                conversion: Option.Some(Conversion.Mp3), label: Option.Some("MP3 · 128 kbps"), bitrate: Option.Some(128_000),
+            }
+        }
+        return (MediaInfo { source_url: source.text.clone(), title: "YouTube audio", provider: YTDLP_PROVIDER, formats: [format.clone()] }, format)
+    }
+    let info = e.inspect(input, progress)?
+    for f in info.formats {
+        let fits = if original { f.kind == MediaKind.Audio && f.conversion is .None } else { f.conversion == Option.Some(Conversion.Mp3) && f.bitrate == Option.Some(128_000) }
+        if !fits { continue }
+        let format = f.clone()
+        if !original && info.provider != YTDLP_PROVIDER { format.id = if hls_is_provider(info.provider) { HLS_QUICK_MP3 } else { "quick-mp3" } }
+        return (info.clone(), format)
+    }
+    fail PawketError.FormatUnavailable
+}
+
+/// What a public HTTPS media file, or a page with media in it, offers.
+pub fn Engine.inspect(e: Engine, input: str, progress: Progress) -> MediaInfo needs { Machine } fails { PawketError } {
+    let info = inspect_originals(e, input, progress)?
+    // yt-dlp and HLS results already list their own conversions.
+    if e.can_convert() && info.provider != YTDLP_PROVIDER && !hls_is_provider(info.provider) { convert_add_formats(mut info, e.encoders) }
+    for i in 0..info.formats.len() {
+        if info.formats[i].choice is .None { info.formats[i].choice = Option.Some(choice_infer(info.formats[i], info.provider)) }
+    }
+    info
+}
+
+priv fn inspect_originals(e: Engine, input: str, progress: Progress) -> MediaInfo needs { Machine } fails { PawketError } {
+    let source = LinkPolicy.check(input)?
+    if hls_obstacle(e) is .None {
+        if HlsOrigin.of(source) is .Some(origin) {
+            try { return hls_inspect(origin, e.abilities(), progress)? } catch { why => if !hls_falls_back(why) { fail why } }
+        }
+    }
+    if e.has_ytdlp() { return inspect_routed(e, source, progress)? }
+    // Without yt-dlp each link has one route; there is nothing to learn.
+    match x_post_id(source) {
+        .Some(id) => x_inspect(source, id, progress)?,
+        .None => e.inspect_native(source, progress)?,
+    }
+}
+
+pub fn Engine.inspect_native(e: Engine, source: std.url.Url, progress: Progress) -> MediaInfo needs { Machine } fails { PawketError } {
+    if e.youtube_preview {
+        if youtube_video_id(source) is .Some(id) { return youtube_inspect(source, id, e.can_convert(), progress)? }
+    }
+    if providers_unsupported_provider(source) is .Some(name) { fail PawketError.UnsupportedProvider { name: name.clone() } }
+    provide { http.tls.Live } {
+        let fetched = fetch(source, Option.None)?
+        let mime = stated_mime(fetched.stream)
+        let length = stated_length(fetched.stream)
+        let Fetched { url, stream } = move fetched
+        if hls_is_mime(mime) && e.can_convert() {
+            http.HttpStream.close(move stream)
+            return hls_inspect(HlsOrigin.Playlist { link: source.clone() }, e.abilities(), progress)?
+        }
+        if direct_format(url, mime, length) is .Some(format) {
+            http.HttpStream.close(move stream)
+            return MediaInfo { source_url: url.text.clone(), title: title_from_url(url), formats: [format.clone()], provider: "direct_https" }
+        }
+        if mime != "text/html" && mime != "application/xhtml+xml" {
+            http.HttpStream.close(move stream)
+            fail PawketError.Unsupported
+        }
+        pages_parse_html(url, std.sys.decode_utf8_lossy(network_read_limited(move stream, MAX_HTML_BYTES)?))?
+    }
+}
+
+/// Saves a link, converting only when that was chosen. Files are written as they arrive and never
+/// replace one.
+///
+/// `selection` is a format's ID from `inspect`, or `QUICK_MP3`. A yt-dlp ID that spells out its
+/// selection, such as `ytdlp-1080p`, goes straight to yt-dlp without listing the formats first.
+pub fn Engine.download(e: Engine, input: str, directory: str, selection: Option<str>, progress: Progress) -> DownloadResult
+    needs { Machine }
+    fails { PawketError } {
+    if save_link(e, input, directory, selection, progress)? is .Some(saved) { return saved.clone() }
+    if selection == Option.Some(QUICK_MP3) {
+        let (info, format) = e.mp3_selection(input, progress)?
+        return e.download_format_tracked(info, format, directory, progress)?
+    }
+    // Some saves need nothing a look-up would tell, so yt-dlp finds the link's streams as it saves
+    // instead of reading the link twice.
+    let shortcut = match selection {
+        .None => quick_video(e, input)?,
+        .Some(id) => ytdlp_selection(e, input, id)?,
+    }
+    if shortcut is .Some((info, format)) { return e.download_format_tracked(info, format, directory, progress)? }
+    let info = e.inspect(input, progress)?
+    for f in info.formats {
+        let wanted = match selection { .Some(id) => f.id == id, .None => true }
+        if wanted { return e.download_format_tracked(info, f, directory, progress)? }
+    }
+    fail PawketError.FormatUnavailable
+}
+
+/// With no format chosen, a YouTube video needn't be looked up first: yt-dlp finds it and its best
+/// format in one run, as the look-up's first offer would.
+priv fn quick_video(e: Engine, input: str) -> Option<(MediaInfo, MediaFormat)> needs { LinkPolicy } fails { PawketError } {
+    let source = LinkPolicy.check(input)?
+    if !e.has_ytdlp() || youtube_video_id(source) is .None { return Option.None }
+    let format = MediaFormat { id: YTDLP_QUICK_VIDEO, url: source.text.clone(), kind: MediaKind.Video, label: Option.Some("Best video"), extension: "mp4", mime_type: "video/mp4" }
+    Option.Some((MediaInfo { source_url: source.text.clone(), title: "YouTube video", provider: YTDLP_PROVIDER, formats: [format.clone()] }, format))
+}
+
+/// A save of yt-dlp format `id` without a look-up first, when `id` spells out its own selection.
+/// The empty title marks the skipped look-up: yt-dlp refuses a live stream, and its file name
+/// supplies the title.
+priv fn ytdlp_selection(e: Engine, input: str, id: str) -> Option<(MediaInfo, MediaFormat)> needs { LinkPolicy } fails { PawketError } {
+    if !e.has_ytdlp() || !ytdlp_names_selection(id, e.can_convert()) { return Option.None }
+    let source = LinkPolicy.check(input)?
+    let format = MediaFormat { id: id.clone(), url: source.text.clone(), extension: "", mime_type: "", kind: MediaKind.Video }
+    Option.Some((MediaInfo { source_url: source.text.clone(), title: "", provider: YTDLP_PROVIDER, formats: [format.clone()] }, format))
+}
+
+/// Saves a format an earlier inspect returned, and reports the bytes as they arrive. The address
+/// and folder are checked again: this is no way around the network checks.
+pub fn Engine.download_format_tracked(e: Engine, info: MediaInfo, format: MediaFormat, directory: str, progress: Progress) -> DownloadResult
+    needs { Machine }
+    fails { PawketError } {
+    let ours = hls_is_provider(info.provider)
+    if ours || info.provider == YTDLP_PROVIDER {
+        let link = LinkPolicy.check(format.url)?
+        // A playlist whose link doesn't say so was found by its answer.
+        let origin: Option<HlsOrigin> = match HlsOrigin.of(link) { .Some(o) => Option.Some(o), .None => if ours { Option.Some(HlsOrigin.Playlist { link: link.clone() }) } else { Option.None } }
+        if origin is .Some(o) {
+            if save_stream(e, o, format.id, info.title, directory, progress)? is .Some(saved) { return saved.clone() }
+            if ours { fail PawketError.NotMedia }
+        }
+    }
+    if info.provider == YTDLP_PROVIDER {
+        let backend = e.ytdlp() ?? fail PawketError.FormatUnavailable
+        defer YtdlpBackend.release(move backend)
+        if ytdlp_is_quick_audio(format) && backend.cookies is .None { return save_audio_routed(e, backend, info, format, directory, progress)? }
+        return ytdlp_download_with_options(backend, e.ffmpeg, info, format, directory, false, progress)?
+    }
+    let youtube = info.provider == "youtube"
+    let audio: Option<std.url.Url> = match format.audio_source_url {
+        .Some(link) => if youtube && format.conversion == Option.Some(Conversion.Mp4) { Option.Some(LinkPolicy.check(link)?) } else { fail PawketError.FormatUnavailable },
+        .None => Option.None,
+    }
+    if format.conversion is .Some(_) && !e.can_convert() { fail PawketError.ConverterUnavailable }
+    let rule = if youtube { LinkRule.YoutubeMedia } else { LinkRule.Anyone }
+    let source = LinkPolicy.check(format.url)?
+    provide { http.tls.Live } { save_file(e, info, format, source, audio, rule, directory, progress)? }
+}
+
+priv fn vague_mime(mime: str) -> bool { mime == "" || mime == "application/octet-stream" || mime == "binary/octet-stream" }
+
+priv fn save_file(e: Engine, info: MediaInfo, format: MediaFormat, source: std.url.Url, audio: Option<std.url.Url>, rule: LinkRule, directory: str, progress: Progress) -> DownloadResult
+    needs { Machine, http.Tls }
+    fails { PawketError } {
+    let fetched = fetch_by(rule, source, Option.None)?
+    let length = stated_length(fetched.stream)
+    if audio is .None { progress.set_total(length) }
+    let mime = stated_mime(fetched.stream)
+    let found: Option<MediaFormat> = match direct_format(fetched.url, mime, length) {
+        .Some(f) => Option.Some(f),
+        .None => if rule == LinkRule.YoutubeMedia && vague_mime(mime) { direct_format(fetched.url, format.mime_type, length) } else { Option.None },
+    }
+    let actual = match found {
+        .Some(f) => f,
+        .None => {
+            let Fetched { url: _, stream } = move fetched
+            http.HttpStream.close(move stream)
+            fail PawketError.NotMedia
+        },
+    }
+    let saved = transfer_save(move fetched, rule, directory, TransferPlan {}, progress)?
+    defer std.sys.Fs.remove(saved.path) ?? ()
+    let audio_path: Option<str> = match audio { .Some(link) => Option.Some(save_sound(link, rule, directory, progress)?), .None => Option.None }
+    defer { if audio_path is .Some(p) { std.sys.Fs.remove(p) ?? () } }
+    let conversion = format.conversion ?? {
+        // FFmpeg rejects junk when converting; unconverted files are checked here.
+        require_media(saved.path)?
+        return named_result(commit_temporary(saved.path, directory, info.title, actual.extension)?, saved.bytes, info.source_url)
+    }
+    progress.set_total(Option.None)
+    let kbps: Option<u32> = match format.bitrate { .Some(bits) => Option.Some((bits / 1000).to_u32()), .None => Option.None }
+    let effort: Option<u8> = if format.id == "quick-mp3" { Option.Some(7u8) } else { Option.None }
+    let ffmpeg = e.ffmpeg ?? fail PawketError.ConverterUnavailable
+    let (converted, bytes) = convert_run_with_effort(ffmpeg, saved.path, audio_path, directory, conversion, kbps, effort, progress)?
+    defer std.sys.Fs.remove(converted) ?? ()
+    named_result(commit_temporary(converted, directory, info.title, conversion.extension())?, bytes, info.source_url)
+}
+
+/// The sound that belongs to a picture-only file.
+priv fn save_sound(link: std.url.Url, rule: LinkRule, directory: str, progress: Progress) -> str needs { Machine, http.Tls } fails { PawketError } {
+    let fetched = fetch_by(rule, link, Option.None)?
+    let mime = stated_mime(fetched.stream)
+    if mime != "audio/mp4" && mime != "audio/x-m4a" && !vague_mime(mime) {
+        let Fetched { url: _, stream } = move fetched
+        http.HttpStream.close(move stream)
+        fail PawketError.NotMedia
+    }
+    transfer_save(move fetched, rule, directory, TransferPlan {}, progress)?.path
+}
+
+/// What a save reports: the file's own name, where it is and how big it is.
+pub fn named_result(path: str, bytes: u64, source_url: str) -> DownloadResult {
+    DownloadResult { filename: std.path.file_name(path) ?? path.clone(), path: path.clone(), bytes, source_url: source_url.clone() }
+}
+
+/// What keeps the HLS engine from being used at all, if anything.
+priv fn hls_obstacle(e: Engine) -> Option<PawketError> {
+    if !e.can_convert() { return Option.Some(PawketError.ConverterUnavailable) }
+    if e.signed_in() { Option.Some(PawketError.CookiesUnavailable { why: "Pawket’s HLS engine doesn’t use them." }) } else { Option.None }
+}
+
+/// Saves a link the HLS engine knows without looking it up first: the save reads the page or
+/// playlists itself. None when the link or the selection isn't for the HLS engine.
+priv fn save_link(e: Engine, input: str, directory: str, selection: Option<str>, progress: Progress) -> Option<DownloadResult> needs { Machine } fails { PawketError } {
+    let link = LinkPolicy.check(input)?
+    let id = match selection { .None => HLS_BEST, .Some(s) => if s == QUICK_MP3 { HLS_QUICK_MP3 } else { s.clone() } }
+    let origin = HlsOrigin.of(link) ?? return Option.None
+    if !hls_names_selection(id) || !e.can_convert() { return Option.None }
+    save_stream(e, origin, id, "", directory, progress)?
+}
+
+/// Saves an HLS stream with Pawket's own engine, or with yt-dlp when the engine can't, which the
+/// result's note then says. None when the link doesn't lead to a stream.
+priv fn save_stream(e: Engine, origin: HlsOrigin, id: str, title: str, directory: str, progress: Progress) -> Option<DownloadResult>
+    needs { Machine }
+    fails { PawketError } {
+    let source_url = origin.link().text.clone()
+    let reason = match hls_obstacle(e) {
+        .Some(why) => why,
+        .None => {
+            let job = HlsJob { ffmpeg: (e.ffmpeg ?? "").clone(), directory: directory.clone() }
+            let saved: Result<(str, u64), HlsFailure> = try hls_save(job, origin, id, title, progress)
+            match saved {
+                .Ok((path, bytes)) => return Option.Some(named_result(path, bytes, source_url)),
+                .Err(failure) => {
+                    if !failure.found { return Option.None }
+                    if failure.kept || !hls_falls_back(failure.error) { fail failure.error.clone() }
+                    failure.error.clone()
+                }
+            }
+        }
+    }
+    let backend = e.ytdlp() ?? fail reason
+    defer YtdlpBackend.release(move backend)
+    let format = MediaFormat { id: hls_ytdlp_id(id), url: source_url.clone(), extension: "", mime_type: "", kind: MediaKind.Video }
+    let info = MediaInfo { source_url: source_url.clone(), title: title.clone(), provider: HLS_PROVIDER }
+    let saved = ytdlp_download_with_options(backend, e.ffmpeg, info, format, directory, false, progress)?
+    hls_discard(directory, origin)
+    saved.note = Option.Some(hls_fallback_note(reason))
+    Option.Some(saved)
+}
+
+// Several routes, with yt-dlp configured.
+
+priv fn route_plan(source: std.url.Url, signed_in: bool) -> RoutePlan {
+    if x_post_id(source) is .Some(post) { return RoutePlan { source: source.clone(), site: "x", routes: [Route.XNative, Route.Ytdlp], x_post: Option.Some(post.clone()) } }
+    let routes: Vec<Route> = []
+    // Logged-in runs go straight to yt-dlp, which carries the login.
+    if !signed_in {
+        if direct_format(source, "", Option.None) is .Some(_) { routes.push(Route.DirectNative) }
+        if youtube_video_id(source) is .Some(_) { routes.push(Route.YoutubeCatalog) }
+    }
+    routes.push(Route.Ytdlp)
+    routes.push(Route.PageNative)
+    RoutePlan { source: source.clone(), site: site_of(source), routes }
+}
+
+/// The name learning is filed under: one per service for the big ones, otherwise the host without
+/// `www.`.
+priv fn site_of(url: std.url.Url) -> str {
+    if youtube_video_id(url) is .Some(_) { return "youtube" }
+    let host = std.text.lower(url.host)
+    if providers_host_matches(host, "x.com") || providers_host_matches(host, "twitter.com") { return "x" }
+    if host.starts_with("www.") { host[4..host.len].clone() } else { host }
+}
+
+priv layer RealRoutes: RouteAsker needs { Machine } {
+    fn ask(e: Engine, plan: RoutePlan, index: u64, stop: Progress) -> RouteAnswer {
+        try { ask_route(e, plan, plan.routes[index], stop)? } catch { error => RouteAnswer.Trouble { error } }
+    }
+}
+
+priv fn ask_route(e: Engine, plan: RoutePlan, r: Route, stop: Progress) -> RouteAnswer needs { Machine } fails { PawketError } {
+    match r {
+        Route.XNative => RouteAnswer.Media { info: x_inspect(plan.source, plan.x_post ?? "", stop)? },
+        Route.YoutubeCatalog => {
+            let id = youtube_video_id(plan.source) ?? return RouteAnswer.Declined
+            match youtube_inspect_catalog(plan.source, id, e.abilities(), stop) { .Some(info) => RouteAnswer.Media { info }, .None => RouteAnswer.Declined }
+        }
+        Route.DirectNative => {
+            let info = try { e.inspect_native(plan.source, stop)? } catch { _ => return RouteAnswer.Declined }
+            if info.provider == "direct_https" { RouteAnswer.Media { info } } else { RouteAnswer.Declined }
+        }
+        Route.PageNative => RouteAnswer.Media { info: e.inspect_native(plan.source, stop)? },
+        Route.Ytdlp => {
+            let backend = e.ytdlp() ?? fail PawketError.BackendUnavailable
+            defer YtdlpBackend.release(move backend)
+            let (info, generic) = ytdlp_inspect(backend, plan.source, e.abilities(), stop)?
+            // X results from yt-dlp were never second-guessed.
+            if generic && plan.x_post is .None { RouteAnswer.Generic { info } } else { RouteAnswer.Media { info } }
+        }
+        Route.DirectAudio | Route.FullAudio => RouteAnswer.Declined,
+    }
+}
+
+priv fn inspect_routed(e: Engine, source: std.url.Url, progress: Progress) -> MediaInfo needs { Machine } fails { PawketError } {
+    let plan = route_plan(source, e.signed_in())
+    let key = e.routes.key(plan.site, RouteTask.Inspect)
+    let starts = e.routes.head_starts(key, plan.routes)
+    let (winner, tried) = provide { RealRoutes } { in_preference_order(e, plan, starts, progress) }
+    if progress.stopped() { fail PawketError.Storage { why: STOPPED } }
+    for t in tried {
+        let outcome = match t.answer {
+            RouteAnswer.Media { .. } => RouteOutcome.Good,
+            RouteAnswer.Generic { .. } => RouteOutcome.Weak,
+            RouteAnswer.Declined => RouteOutcome.Failed,
+            RouteAnswer.Trouble { error } => if counts_against_route(error) { RouteOutcome.Failed } else { continue },
+        }
+        e.routes.record(key, plan.routes[t.index], outcome, t.seconds)
+    }
+    let generic: Option<MediaInfo> = Option.None
+    let errors: Vec<(Route, PawketError)> = []
+    for i in 0..plan.routes.len() {
+        for t in tried {
+            if t.index != i { continue }
+            match t.answer {
+                RouteAnswer.Media { info } => if winner == Option.Some(i) { return info.clone() },
+                RouteAnswer.Generic { info } => generic = Option.Some(info.clone()),
+                RouteAnswer.Trouble { error } => errors.push((plan.routes[i], error.clone())),
+                RouteAnswer.Declined => (),
+            }
+        }
+    }
+    generic ?? fail best_error(errors)
+}
+
+/// Saves a quick-audio choice through yt-dlp: its quick direct-audio client first, then its full
+/// set of clients when that one can't offer the audio. A quick MP3 skips the first where it rarely
+/// works, since both give the same MP3. Original audio never does: they can pick different files.
+priv fn save_audio_routed(e: Engine, backend: YtdlpBackend, info: MediaInfo, format: MediaFormat, directory: str, progress: Progress) -> DownloadResult
+    needs { Machine }
+    fails { PawketError } {
+    let site = try { site_of(std.url.parse(format.url)?) } catch { _ => "" }
+    let key = e.routes.key(site, RouteTask.SaveAudio)
+    if !skips_direct_audio(format.id, e.routes.success_rate(key, Route.DirectAudio)) {
+        try { return save_audio_by(e, backend, key, Route.DirectAudio, info, format, directory, progress)? } catch { why => if !(why is .FormatUnavailable) { fail why } }
+    }
+    save_audio_by(e, backend, key, Route.FullAudio, info, format, directory, progress)?
+}
+
+priv fn save_audio_by(e: Engine, backend: YtdlpBackend, key: RouteKey, r: Route, info: MediaInfo, format: MediaFormat, directory: str, progress: Progress) -> DownloadResult
+    needs { Machine }
+    fails { PawketError } {
+    let started = std.sys.Clock.now()
+    let result: Result<DownloadResult, PawketError> = try ytdlp_download_with_options(backend, e.ffmpeg, info, format, directory, r == Route.DirectAudio, progress)
+    let seconds = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+    match result {
+        .Ok(saved) => { e.routes.record(key, r, RouteOutcome.Good, seconds); saved },
+        .Err(why) => {
+            if counts_against_route(why) && !progress.stopped() { e.routes.record(key, r, RouteOutcome.Failed, seconds) }
+            fail why
+        }
+    }
+}
+
+test "plans keep the order for each kind of link" {
+    let x = route_plan(std.url.parse("https://x.com/a/status/123")?, false)
+    assert x.site == "x" && x.routes == [Route.XNative, Route.Ytdlp]
+    let yt = route_plan(std.url.parse("https://www.youtube.com/watch?v=jNQXAC9IVRw")?, false)
+    assert yt.site == "youtube" && yt.routes == [Route.YoutubeCatalog, Route.Ytdlp, Route.PageNative]
+    let file = route_plan(std.url.parse("https://www.cdn.example.org/a.mp4")?, false)
+    assert file.site == "cdn.example.org" && file.routes == [Route.DirectNative, Route.Ytdlp, Route.PageNative]
+    assert route_plan(std.url.parse("https://vimeo.com/22444573")?, false).routes == [Route.Ytdlp, Route.PageNative]
+    // Signed-in links skip the anonymous shortcuts; X posts still read X's public post first.
+    assert route_plan(std.url.parse("https://www.youtube.com/watch?v=jNQXAC9IVRw")?, true).routes == [Route.Ytdlp, Route.PageNative]
+    assert route_plan(std.url.parse("https://x.com/a/status/1")?, true).routes[0] == Route.XNative
+}
+
+/// What this version reads by itself, as `capabilities` lists it.
+pub const PROVIDERS: [str; 5] = ["direct_https", "html_media", "x", "hls", "soundcloud"]

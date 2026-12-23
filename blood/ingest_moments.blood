@@ -1,0 +1,105 @@
+/// Which moments of a video its key pictures come from.
+namespace pawket_blood
+
+/// Up to `places` moments before `end_ms`, in order: the opening, then scene
+/// changes, then evenly spaced ones between those, so a talk with a single
+/// shot is covered too. Never two within `SCENE_GAP_MS`.
+pub fn ingest_moments_choose(changes_ms: Vec<u64>, end_ms: u64, places: u64) -> Vec<u64> {
+    if places == 0 { return Vec.new() }
+    let chosen: Vec<u64> = [0]
+    let changes: Vec<u64> = Vec.new()
+    for at in changes_ms { if at < end_ms { changes.push(at) } }
+    // The change farthest from everything chosen comes first. When there are
+    // too many, the ones taken still cover the whole video.
+    while chosen.len() < places {
+        let best: Option<u64> = Option.None
+        let best_gap = 0u64
+        for i in 0..changes.len() {
+            let gap = moment_gap(chosen, changes[i])
+            // On a tie, the earlier one; of two at the same time, the later in the list.
+            let better = match best {
+                .Some(b) => gap > best_gap || (gap == best_gap && changes[i] <= changes[b]),
+                .None => true,
+            }
+            if better { best = Option.Some(i); best_gap = gap }
+        }
+        let index = best ?? break
+        if best_gap < SCENE_GAP_MS { break }
+        chosen.push(changes.swap_remove(index) ?? break)
+    }
+    chosen.sort()
+    moment_fill(chosen, end_ms, places)
+}
+
+/// How far `at_ms` is from the nearest chosen moment.
+priv fn moment_gap(chosen: Vec<u64>, at_ms: u64) -> u64 {
+    let nearest = 18_446_744_073_709_551_615u64
+    for other in chosen {
+        let gap = if other > at_ms { other - at_ms } else { at_ms - other }
+        if gap < nearest { nearest = gap }
+    }
+    nearest
+}
+
+/// Where a gap starts, its length, and the parts it is cut into.
+priv struct MomentGap { start: u64, length: u64, parts: u64 }
+
+/// Put the remaining places in the widest gaps, evenly within each.
+priv fn moment_fill(chosen: Vec<u64>, end_ms: u64, places: u64) -> Vec<u64> {
+    let gaps: Vec<MomentGap> = Vec.new()
+    for i in 0..chosen.len() {
+        let end = if i + 1 < chosen.len() { chosen[i + 1] } else { end_ms }
+        gaps.push(MomentGap { start: chosen[i], length: if end > chosen[i] { end - chosen[i] } else { 0 }, parts: 1 })
+    }
+    for _ in chosen.len()..places {
+        let widest: Option<u64> = Option.None
+        for i in 0..gaps.len() {
+            if gaps[i].length / (gaps[i].parts + 1) < SCENE_GAP_MS { continue }
+            // Gaps are in order, so on a tie the earlier one stays.
+            let wider = match widest {
+                .Some(w) => gaps[i].length / gaps[i].parts > gaps[w].length / gaps[w].parts,
+                .None => true,
+            }
+            if wider { widest = Option.Some(i) }
+        }
+        let index = widest ?? break
+        gaps[index].parts += 1
+    }
+    let moments: Vec<u64> = Vec.new()
+    for gap in gaps {
+        for n in 0..gap.parts { moments.push(gap.start + gap.length * n / gap.parts) }
+    }
+    moments
+}
+
+test "a video without scene changes is covered evenly" {
+    assert ingest_moments_choose([], 120_000, 4) == [0, 30_000, 60_000, 90_000]
+    assert ingest_moments_choose([], 600_000, 12).len() == 12
+    assert ingest_moments_choose([], 600_000, 1) == [0]
+    assert ingest_moments_choose([], 600_000, 0).len() == 0
+}
+
+test "scene changes come first and the widest gaps are filled" {
+    assert ingest_moments_choose([10_000, 20_000], 100_000, 5) == [0, 10_000, 20_000, 46_666, 73_333]
+    // As many changes as places: nothing is added.
+    assert ingest_moments_choose([10_000, 20_000], 100_000, 3) == [0, 10_000, 20_000]
+}
+
+test "too many scene changes are thinned out across the video" {
+    // A busy first minute, then one change every minute.
+    let changes: Vec<u64> = Vec.new()
+    for n in 1u64..30 { changes.push(n * 2_000) }
+    for n in 2u64..10 { changes.push(n * 60_000) }
+    let chosen = ingest_moments_choose(changes, 600_000, 6)
+    assert chosen.len() == 6
+    for i in 1..chosen.len() { assert chosen[i] - chosen[i - 1] >= 60_000 }
+    assert chosen[5] == 540_000
+}
+
+test "moments stay apart and inside the video" {
+    assert ingest_moments_choose([], 1_500, 12) == [0]
+    assert ingest_moments_choose([], 0, 12) == [0]
+    assert ingest_moments_choose([], 7_000, 50) == [0, 2_333, 4_666]
+    // Changes too close to the opening or past the end are left out.
+    assert ingest_moments_choose([500, 9_000], 5_000, 12) == [0, 2_500]
+}

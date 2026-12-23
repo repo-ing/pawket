@@ -1,0 +1,606 @@
+/// A loopback CONNECT proxy that every yt-dlp run must use.
+///
+/// yt-dlp resolves names, follows redirects, embedded players and stream segments by itself. Routing
+/// it through this proxy means every outbound connection is resolved and checked here, then pinned
+/// to the checked address, with the same public-HTTPS rules as Pawket's own downloads.
+///
+/// One task runs all of a run's connections over one readiness queue; only name lookups, which can
+/// wait, get a task of their own.
+namespace pawket_blood
+
+const YTDLP_MAX_HEAD_BYTES: u64 = 8192
+const YTDLP_HEAD_TIMEOUT_NS: u64 = 15_000_000_000
+const YTDLP_CONNECT_TIMEOUT_NS: u64 = 15_000_000_000
+const YTDLP_LOOKUP_TIMEOUT_NS: u64 = 10_000_000_000
+/// Pawket's own downloads only use HTTPS on the default port.
+const YTDLP_ALLOWED_PORT: u16 = 443
+const YTDLP_ESTABLISHED: str = "HTTP/1.1 200 Connection Established\r\n\r\n"
+const YTDLP_FORBIDDEN: str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+/// What one direction of a tunnel may hold before its sender has to wait.
+const YTDLP_TUNNEL_BYTES: u64 = 262_144
+/// How soon the proxy sees that it must stop, and that a lookup has finished.
+const YTDLP_IDLE_LOOK_NS: u64 = 25_000_000
+const YTDLP_BUSY_LOOK_NS: u64 = 2_000_000
+/// Connections are watched under twice their number, plus one for the far side.
+const YTDLP_LISTENER: u64 = 9223372036854775808
+const YTDLP_NO_DEADLINE: u64 = 18446744073709551615
+
+// ---- Which addresses are public ----
+
+/// Every address of `url`'s host, all of them public.
+pub fn ytdlp_public_addresses(url: std.url.Url) -> Vec<str> needs { http.HostLookup } fails { PawketError } {
+    let bare = url.host.clone()
+    if bare.starts_with("[") && bare.ends_with("]") { bare = url.host[1..url.host.len - 1].clone() }
+    let all: Vec<str> = [bare.clone()]
+    if http.parse_ip(bare) is .None {
+        all = try { http.HostLookup.resolve(url.host)? } catch {
+            http.FetchError.PrivateAddress { .. } => fail PawketError.BlockedAddress,
+            _ => fail PawketError.Network { why: "DNS lookup failed" },
+        }
+    }
+    if all.len() == 0 { fail PawketError.Network { why: "No address found" } }
+    for address in all { if !is_public_address(address) { fail PawketError.BlockedAddress } }
+    all
+}
+
+/// `CONNECT host:443 HTTP/1.1` becomes `https://host/` after Pawket's URL rules. Plain-HTTP proxy
+/// requests and other ports are refused.
+priv fn ytdlp_connect_target(head: [u8]) -> Option<std.url.Url> {
+    let text = std.bytes.to_str(head) ?? return Option.None
+    let line = text[0..text.find("\n") ?? text.len].clone()
+    if line.ends_with("\r") { line = line[0..line.len - 1].clone() }
+    let parts = line.split(" ")
+    if parts.len() != 3 || parts[0] != "CONNECT" || !parts[2].starts_with("HTTP/1.") { return Option.None }
+    let named = std.text.rsplit_once(parts[1], ":") ?? return Option.None
+    let port = ytdlp_parse_u32(named.after) ?? return Option.None
+    if named.before.len == 0 || port != YTDLP_ALLOWED_PORT.to_u32() { return Option.None }
+    let raw: [u8] = named.before
+    // None of / @ ? # \ belongs in a host name.
+    for b in raw { if b == 47 || b == 64 || b == 63 || b == 35 || b == 92 { return Option.None } }
+    try { Option.Some(validate_url("https://${named.before}/")?) } catch { _ => Option.None }
+}
+
+// ---- The proxy ----
+
+/// A listener on this computer only. Close it with `YtdlpProxy.close`.
+pub struct YtdlpProxy { priv listener: std.os.Fd, priv port: u16 }
+
+pub fn YtdlpProxy.start() -> YtdlpProxy needs { std.sys.Net } fails { PawketError } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })? } catch {
+        e => fail PawketError.Storage { why: e.kind.message() }
+    }
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    } catch { _ => 0u16 }
+    if port == 0 {
+        std.sys.Net.close_quiet(move listener)
+        fail PawketError.Storage { why: "no local port" }
+    }
+    YtdlpProxy { listener: move listener, port }
+}
+
+/// What yt-dlp gets as `--proxy`.
+pub fn YtdlpProxy.url(p: YtdlpProxy) -> str { "http://127.0.0.1:${p.port}" }
+
+pub fn YtdlpProxy.close(move p: YtdlpProxy) needs { std.sys.Net } {
+    let YtdlpProxy { listener, port: _ } = move p
+    std.sys.Net.close_quiet(move listener)
+}
+
+@derive(Copy, Eq)
+enum YtdlpStage {
+    /// Reading the request.
+    Head,
+    LookingUp,
+    Dialing,
+    Open,
+    /// Sending the refusal, then closing.
+    Refusing,
+    Closed,
+}
+
+/// One connection from yt-dlp and, once open, the one it leads to. Raw descriptors, since a list
+/// can't own them: `ytdlp_hang_up` closes both.
+struct YtdlpTunnel {
+    id: u64,
+    stage: YtdlpStage,
+    client: i32,
+    /// -1 while there is none.
+    upstream: i32,
+    deadline: u64,
+    addresses: Vec<str>,
+    next: u64,
+    to_upstream: std.bytes.Bytes,
+    to_client: std.bytes.Bytes,
+    client_ended: bool,
+    upstream_ended: bool,
+    told_client: bool,
+    told_upstream: bool,
+    /// What each side is watched for: 1 readable, 2 writable.
+    client_watch: u8,
+    upstream_watch: u8,
+}
+
+struct YtdlpWanted { id: u64, url: std.url.Url }
+struct YtdlpFound { id: u64, addresses: Vec<str> }
+/// Hosts to look up, each taken by a task of its own, and what those found.
+struct YtdlpLookups { wanted: Vec<YtdlpWanted>, found: Vec<YtdlpFound> }
+
+/// Runs the proxy until `stop` is set, then closes every connection it still has.
+pub fn YtdlpProxy.serve(p: YtdlpProxy, stop: Shared<Atomic<bool>>)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // Without a queue nothing is accepted, and yt-dlp reports that it can't connect.
+    let poll = std.sys.Poll.open() ?? return
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, p.listener.borrow(), std.sys.Token { raw: YTDLP_LISTENER }, std.sys.Interest.of(.Readable)) ?? return
+    let names: Shared<Mutex<YtdlpLookups>> = Shared.new_mutex(YtdlpLookups { wanted: [], found: [] })
+    defer Shared.release_mutex(move names)
+    let tunnels: Vec<YtdlpTunnel> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let last_id = 0u64
+    scope {
+        let lookups: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !stop.with({ a => a.load(.Acquire) }) {
+            let waiting = false
+            for t in tunnels { if t.stage is .LookingUp { waiting = true } }
+            let _ = std.sys.Poll.wait(mut poll, mut events, Option.Some(if waiting { YTDLP_BUSY_LOOK_NS } else { YTDLP_IDLE_LOOK_NS })) ?? 0
+            let now = std.sys.Clock.now()
+            for e in events {
+                if e.token.raw == YTDLP_LISTENER {
+                    ytdlp_accept(p.listener, mut tunnels, mut last_id, now)
+                    continue
+                }
+                for i in 0..tunnels.len() {
+                    if tunnels[i].id == e.token.raw / 2 { ytdlp_step(mut tunnels[i], e.token.raw % 2 == 1, now) }
+                }
+            }
+            events.clear()
+            let news: Vec<YtdlpFound> = Shared.with_mutex(names) { mut n => std.mem.replace(mut n.found, []) }
+            for n in news {
+                for i in 0..tunnels.len() {
+                    if tunnels[i].id == n.id && tunnels[i].stage is .LookingUp {
+                        tunnels[i].addresses = n.addresses.clone()
+                        ytdlp_dial(mut tunnels[i], now)
+                    }
+                }
+            }
+            for i in 0..tunnels.len() {
+                if tunnels[i].stage is .Head && ytdlp_head_end(tunnels[i].to_upstream.view_of()) is .Some(end) {
+                    let target = ytdlp_connect_target(tunnels[i].to_upstream.view_of()[0..end])
+                    // What came after the request goes to the far side once that is open.
+                    tunnels[i].to_upstream.consume(end)
+                    if target is .Some(url) {
+                        tunnels[i].stage = YtdlpStage.LookingUp
+                        tunnels[i].deadline = now + YTDLP_LOOKUP_TIMEOUT_NS
+                        let id = tunnels[i].id
+                        let link = url.clone()
+                        Shared.with_mutex(names) { mut n => n.wanted.push(YtdlpWanted { id, url: link.clone() }) }
+                        lookups.push(fork { ytdlp_look_up(names) })
+                    } else { ytdlp_refuse(mut tunnels[i]) }
+                }
+                if now > tunnels[i].deadline { ytdlp_late(mut tunnels[i], now) }
+            }
+            let at = 0u64
+            while at < tunnels.len() {
+                if !(tunnels[at].stage is .Closed) && ytdlp_watch(mut poll, mut tunnels[at]) { at += 1; continue }
+                ytdlp_hang_up(mut poll, mut tunnels[at])
+                let _ = tunnels.swap_remove(at) ?? break
+            }
+        }
+        for i in 0..tunnels.len() { ytdlp_hang_up(mut poll, mut tunnels[i]) }
+        for lookup in move lookups { std.tasks.Task.join_ok(move lookup) }
+    }
+}
+
+/// Takes one wanted host and leaves its checked addresses; none when it may not be reached.
+priv fn ytdlp_look_up(names: Shared<Mutex<YtdlpLookups>>) needs { http.HostLookup } {
+    let next: Option<YtdlpWanted> = Shared.with_mutex(names) { mut n => try { Option.Some(n.wanted.swap_remove(0)?) } catch { _ => Option<YtdlpWanted>.None } }
+    let .Some(one) = next else { return }
+    let addresses = ytdlp_public_addresses(one.url) ?? []
+    Shared.with_mutex(names) { mut n => n.found.push(YtdlpFound { id: one.id, addresses: addresses.clone() }) }
+}
+
+/// Takes every waiting connection.
+priv fn ytdlp_accept(listener: std.os.Fd, mut tunnels: Vec<YtdlpTunnel>, mut last_id: u64, now: u64) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let client = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            e => {
+                // Out of descriptors, say: the listener stays ready, so don't spin on it.
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }
+                -1
+            }
+        }
+        if client < 0 { return }
+        last_id += 1
+        tunnels.push(YtdlpTunnel {
+            id: last_id,
+            stage: YtdlpStage.Head,
+            client,
+            upstream: -1,
+            deadline: now + YTDLP_HEAD_TIMEOUT_NS,
+            addresses: [],
+            next: 0,
+            to_upstream: std.bytes.Bytes.new(),
+            to_client: std.bytes.Bytes.new(),
+            client_ended: false,
+            upstream_ended: false,
+            told_client: false,
+            told_upstream: false,
+            client_watch: 0,
+            upstream_watch: 0,
+        })
+    }
+}
+
+/// Where the blank line after the request ends.
+priv fn ytdlp_head_end(data: [u8]) -> Option<u64> {
+    let i = 3u64
+    while i < data.len {
+        if data[i] == 10 && data[i - 1] == 13 && data[i - 2] == 10 && data[i - 3] == 13 { return Option.Some(i + 1) }
+        i += 1
+    }
+    Option.None
+}
+
+enum YtdlpMoved { Some { n: u64 }, Nothing, Ended, Failed }
+
+priv fn ytdlp_moved(e: std.sys.IoError) -> YtdlpMoved {
+    match e.kind {
+        .WouldBlock => YtdlpMoved.Nothing,
+        .Other(code) => if code == std.os.EINTR { YtdlpMoved.Nothing } else { YtdlpMoved.Failed },
+        _ => YtdlpMoved.Failed,
+    }
+}
+
+priv fn ytdlp_receive(raw: i32, mut into: std.bytes.Bytes, most: u64) -> YtdlpMoved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got: YtdlpMoved = try {
+        let n = std.sys.Net.recv_upto(fd, mut into, most)?
+        if n == 0 { YtdlpMoved.Ended } else { YtdlpMoved.Some { n } }
+    } catch { e => ytdlp_moved(e) }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+/// Sends what it can and keeps the rest. False when the connection broke.
+priv fn ytdlp_send(raw: i32, mut from: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while from.len() > 0 {
+        let fd = std.os.from_raw(raw)
+        let put: YtdlpMoved = try { YtdlpMoved.Some { n: std.sys.Net.send_from(fd, from, 0)? } } catch { e => ytdlp_moved(e) }
+        let _ = std.os.into_raw(move fd)
+        match put {
+            YtdlpMoved.Some { n } => from.consume(n),
+            YtdlpMoved.Nothing => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn ytdlp_end_sending(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn ytdlp_refuse(mut t: YtdlpTunnel) needs { std.sys.Net } {
+    t.to_client.clear()
+    t.to_client.push_str(YTDLP_FORBIDDEN)
+    t.stage = YtdlpStage.Refusing
+    t.deadline += YTDLP_HEAD_TIMEOUT_NS
+    if !ytdlp_send(t.client, mut t.to_client) || t.to_client.len() == 0 { t.stage = YtdlpStage.Closed }
+}
+
+/// Starts connecting to the next checked address, or refuses when there is none left.
+priv fn ytdlp_dial(mut t: YtdlpTunnel, now: u64) needs { std.sys.Net } {
+    while t.next < t.addresses.len() {
+        let address = t.addresses[t.next].clone()
+        t.next += 1
+        let to = std.sys.SocketAddr.parse_ip(address, YTDLP_ALLOWED_PORT) ?? continue
+        let started = std.sys.Net.connect_start(to) ?? continue
+        t.deadline = now + YTDLP_CONNECT_TIMEOUT_NS
+        t.upstream_watch = 0
+        match move started {
+            std.os.TcpConnectStart.Connected { fd } => { t.upstream = std.os.into_raw(move fd); ytdlp_opened(mut t) },
+            std.os.TcpConnectStart.InProgress { fd } => { t.upstream = std.os.into_raw(move fd); t.stage = YtdlpStage.Dialing },
+        }
+        return
+    }
+    ytdlp_refuse(mut t)
+}
+
+priv fn ytdlp_opened(mut t: YtdlpTunnel) needs { std.sys.Net } {
+    t.stage = YtdlpStage.Open
+    // An open tunnel has no time limit of its own; the run does.
+    t.deadline = YTDLP_NO_DEADLINE
+    t.to_client.push_str(YTDLP_ESTABLISHED)
+    if !ytdlp_send(t.client, mut t.to_client) || !ytdlp_send(t.upstream, mut t.to_upstream) { t.stage = YtdlpStage.Closed }
+}
+
+/// Closes the connection to the far side, which the queue forgets with it.
+priv fn ytdlp_drop_upstream(mut t: YtdlpTunnel) needs { std.sys.Net } {
+    if t.upstream < 0 { return }
+    std.sys.Net.close_quiet(std.os.from_raw(t.upstream))
+    t.upstream = -1
+    t.upstream_watch = 0
+}
+
+/// A stage took too long: a request that never ended, a lookup, or a connection.
+priv fn ytdlp_late(mut t: YtdlpTunnel, now: u64) needs { std.sys.Net } {
+    match t.stage {
+        YtdlpStage.LookingUp => ytdlp_refuse(mut t),
+        YtdlpStage.Dialing => { ytdlp_drop_upstream(mut t); ytdlp_dial(mut t, now) },
+        _ => t.stage = YtdlpStage.Closed,
+    }
+}
+
+/// One side of a connection is ready for something.
+priv fn ytdlp_step(mut t: YtdlpTunnel, far_side: bool, now: u64) needs { std.sys.Net } {
+    match t.stage {
+        YtdlpStage.Head => match ytdlp_receive(t.client, mut t.to_upstream, 1024) {
+            YtdlpMoved.Some { .. } => {
+                if t.to_upstream.len() > YTDLP_MAX_HEAD_BYTES && ytdlp_head_end(t.to_upstream.view_of()) is .None { t.stage = YtdlpStage.Closed }
+            },
+            YtdlpMoved.Nothing => {},
+            _ => t.stage = YtdlpStage.Closed,
+        },
+        YtdlpStage.Dialing => {
+            if !far_side { return }
+            let fd = std.os.from_raw(t.upstream)
+            let connected = try { std.sys.Net.connect_finish(fd)?; true } catch { _ => false }
+            let _ = std.os.into_raw(move fd)
+            if connected { ytdlp_opened(mut t) } else { ytdlp_drop_upstream(mut t); ytdlp_dial(mut t, now) }
+        },
+        YtdlpStage.Open => ytdlp_relay(mut t, far_side),
+        YtdlpStage.Refusing => { if !ytdlp_send(t.client, mut t.to_client) || t.to_client.len() == 0 { t.stage = YtdlpStage.Closed } },
+        _ => {},
+    }
+}
+
+/// Moves bytes both ways. Each side that ends is passed on, and the tunnel ends with both.
+priv fn ytdlp_relay(mut t: YtdlpTunnel, far_side: bool) needs { std.sys.Net } {
+    let ok = true
+    if far_side && !t.upstream_ended && t.to_client.len() < YTDLP_TUNNEL_BYTES {
+        match ytdlp_receive(t.upstream, mut t.to_client, 65536) {
+            YtdlpMoved.Ended => t.upstream_ended = true,
+            YtdlpMoved.Failed => ok = false,
+            _ => {},
+        }
+    }
+    if !far_side && !t.client_ended && t.to_upstream.len() < YTDLP_TUNNEL_BYTES {
+        match ytdlp_receive(t.client, mut t.to_upstream, 65536) {
+            YtdlpMoved.Ended => t.client_ended = true,
+            YtdlpMoved.Failed => ok = false,
+            _ => {},
+        }
+    }
+    if !ytdlp_send(t.client, mut t.to_client) || !ytdlp_send(t.upstream, mut t.to_upstream) { ok = false }
+    if t.upstream_ended && !t.told_client && t.to_client.len() == 0 { t.told_client = true; ytdlp_end_sending(t.client) }
+    if t.client_ended && !t.told_upstream && t.to_upstream.len() == 0 { t.told_upstream = true; ytdlp_end_sending(t.upstream) }
+    if !ok || (t.told_client && t.told_upstream) { t.stage = YtdlpStage.Closed }
+}
+
+/// Watches each side for what its stage waits for. False when the queue refuses.
+priv fn ytdlp_watch(mut poll: std.sys.Poller, mut t: YtdlpTunnel) -> bool needs { std.sys.Poll } {
+    let client = 0u8
+    let upstream = 0u8
+    match t.stage {
+        YtdlpStage.Head => client = 1,
+        YtdlpStage.Dialing => upstream = 2,
+        YtdlpStage.Refusing => client = 2,
+        YtdlpStage.Open => {
+            if !t.client_ended && t.to_upstream.len() < YTDLP_TUNNEL_BYTES { client = 1 }
+            if t.to_client.len() > 0 { client += 2 }
+            if !t.upstream_ended && t.to_client.len() < YTDLP_TUNNEL_BYTES { upstream = 1 }
+            if t.to_upstream.len() > 0 { upstream += 2 }
+        },
+        _ => {},
+    }
+    if client != t.client_watch {
+        if !ytdlp_watch_one(mut poll, t.client, t.id * 2, t.client_watch, client) { return false }
+        t.client_watch = client
+    }
+    if t.upstream >= 0 && upstream != t.upstream_watch {
+        if !ytdlp_watch_one(mut poll, t.upstream, t.id * 2 + 1, t.upstream_watch, upstream) { return false }
+        t.upstream_watch = upstream
+    }
+    true
+}
+
+priv fn ytdlp_watch_one(mut poll: std.sys.Poller, fd: i32, token: u64, before: u8, now: u8) -> bool needs { std.sys.Poll } {
+    let interest = std.sys.Interest.empty()
+    if now % 2 == 1 { interest = interest.with(.Readable) }
+    if now >= 2 { interest = interest.with(.Writable) }
+    try {
+        if now == 0 { std.sys.Poll.deregister(mut poll, fd)? }
+        else if before == 0 { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, interest)? }
+        else { std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: token }, interest)? }
+        true
+    } catch { _ => false }
+}
+
+/// Closes both sides.
+priv fn ytdlp_hang_up(mut poll: std.sys.Poller, mut t: YtdlpTunnel) needs { std.sys.Poll, std.sys.Net } {
+    if t.client_watch != 0 { std.sys.Poll.deregister(mut poll, t.client) ?? () }
+    if t.upstream_watch != 0 { std.sys.Poll.deregister(mut poll, t.upstream) ?? () }
+    ytdlp_drop_upstream(mut t)
+    std.sys.Net.close_quiet(std.os.from_raw(t.client))
+    t.client = -1
+    t.stage = YtdlpStage.Closed
+}
+
+// ---- Tests ----
+
+/// Names for tests, without the internet: `localtest.me` is this computer, `mixed.example.org` has
+/// one public and one private address, and everything else is a public address.
+pub layer YtdlpTestLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match host {
+            "localtest.me" => ["127.0.0.1"],
+            "mixed.example.org" => ["93.184.216.34", "10.0.0.7"],
+            "nowhere.example.org" => fail http.FetchError.NoAddress { host: host.clone() },
+            _ => ["93.184.216.34"],
+        }
+    }
+}
+
+/// The real network, except that 93.184.A.B on port 443 leads to port A*256+B of this computer.
+pub layer YtdlpTestNet: std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let said = "$addr"
+        if !said.starts_with("93.184.") || !said.ends_with(":443") { fail std.sys.io(std.sys.IoKind.Denied, said) }
+        let parts = said[7..said.len - 4].clone().split(".")
+        let port = (std.num.parse_u16(parts[0]) ?? 0) * 256 + (std.num.parse_u16(parts[1]) ?? 0)
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+priv fn ytdlp_target_of(line: str) -> str {
+    match ytdlp_connect_target("$line\r\n\r\n") { .Some(url) => url.text.clone(), .None => "refused" }
+}
+
+test "only public https connect requests are accepted" {
+    assert ytdlp_target_of("CONNECT www.youtube.com:443 HTTP/1.1") == "https://www.youtube.com/"
+    assert ytdlp_target_of("CONNECT [2606:4700:4700::1111]:443 HTTP/1.1") != "refused"
+    for line in [
+        "GET http://example.org/video.mp4 HTTP/1.1",
+        "CONNECT example.org:80 HTTP/1.1",
+        "CONNECT 127.0.0.1:443 HTTP/1.1",
+        "CONNECT 169.254.169.254:443 HTTP/1.1",
+        "CONNECT localhost:443 HTTP/1.1",
+        "CONNECT [::1]:443 HTTP/1.1",
+        "CONNECT user@example.org:443 HTTP/1.1",
+        "CONNECT example.org/x:443 HTTP/1.1",
+        "CONNECT example.org:443 HTTP/1.1 extra",
+        "CONNECT :443 HTTP/1.1",
+    ] {
+        std.test.assert_msg(ytdlp_target_of(line) == "refused", line)
+    }
+}
+
+test "addresses inside a network are not public" {
+    for address in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::ffff:127.0.0.1", "fe80::1",
+        "fc00::1", "2002:7f00:1::", "2001::1", "2001:db8::1", "3fff::1", "4000::1", "64:ff9b::7f00:1", "nonsense", ""] {
+        std.test.assert_msg(!is_public_address(address), address)
+    }
+    for address in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "2001:4860:4860::8888"] {
+        std.test.assert_msg(is_public_address(address), address)
+    }
+}
+
+/// Sends `request` through a running proxy and reads until it closes the connection.
+priv fn ytdlp_ask(p: YtdlpProxy, request: str, more: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    if more > 0 {
+        std.sys.Net.send(fd, std.bytes.Bytes.zeroed(more).view_of())?
+        std.sys.Net.shutdown_write(fd)?
+    }
+    let reply = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut reply, 65536)? > 0 {}
+    reply
+}
+
+priv fn ytdlp_ask_all(requests: Vec<str>) -> Vec<str>
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { PawketError } {
+    let proxy = YtdlpProxy.start()?
+    defer YtdlpProxy.close(move proxy)
+    let stop = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop)
+    let replies: Vec<str> = []
+    scope {
+        let served = fork { proxy.serve(stop) }
+        for r in requests {
+            let reply = ytdlp_ask(proxy, r, 0) ?? std.bytes.Bytes.new()
+            replies.push(std.text.from_utf8_lossy(reply.view_of()))
+        }
+        stop.with { a => a.store(true, .Release) }
+        std.tasks.Task.join_ok(move served)
+    }
+    replies
+}
+
+test "private targets and plain requests are refused over the wire" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let replies = ytdlp_ask_all([
+            "CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT localtest.me:443 HTTP/1.1\r\n\r\n",
+            "CONNECT mixed.example.org:443 HTTP/1.1\r\n\r\n",
+            "CONNECT nowhere.example.org:443 HTTP/1.1\r\n\r\n",
+            "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n\r\n",
+        ])?
+        assert replies.len() == 5
+        for reply in replies { std.test.assert_msg(reply == YTDLP_FORBIDDEN, reply) }
+        let long = "CONNECT "
+        for _ in 0..1200 { long.push("aaaaaaaa") }
+        // A request that never ends is dropped without an answer.
+        assert ytdlp_ask_all([long])?[0] == ""
+    }
+}
+
+/// A server that reads to the end, then says how much came and sends `back` bytes.
+priv fn ytdlp_test_server(listener: std.os.Fd, back: u64) -> u64 needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+        std.sys.Net.send(fd, std.bytes.Bytes.zeroed(back).view_of())?
+    } catch { _ => {} }
+    got.len()
+}
+
+priv fn ytdlp_test_tunnel(more: u64, back: u64) -> (u64, str, u64)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { PawketError, std.sys.IoError } {
+    let proxy = YtdlpProxy.start()?
+    defer YtdlpProxy.close(move proxy)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let stop = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop)
+    scope {
+        let served = fork { proxy.serve(stop) }
+        let far = fork { ytdlp_test_server(listener, back) }
+        // "early" arrives with the request and must reach the server first.
+        let reply = ytdlp_ask(proxy, "CONNECT 93.184.${port / 256}.${port % 256}:443 HTTP/1.1\r\nHost: x\r\n\r\nearly", more) ?? std.bytes.Bytes.new()
+        let sent = std.tasks.Task.join_ok(move far)
+        stop.with { a => a.store(true, .Release) }
+        std.tasks.Task.join_ok(move served)
+        let head = std.num.min(YTDLP_ESTABLISHED.len, reply.len())
+        (sent, std.text.from_utf8_lossy(reply.view_range(0, head)), reply.len() - head)
+    }
+}
+
+test "an open tunnel carries everything both ways and passes on each end" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        provide { YtdlpTestNet } {
+            let (sent, head, back) = ytdlp_test_tunnel(3_000_000, 5_000_000)?
+            assert head == YTDLP_ESTABLISHED
+            assert sent == 3_000_005
+            assert back == 5_000_000
+        }
+    }
+}

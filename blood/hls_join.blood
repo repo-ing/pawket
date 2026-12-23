@@ -1,0 +1,116 @@
+/// Joining a save's tracks into one file with FFmpeg: streams copied, or the sound encoded when that
+/// is what was asked for.
+///
+/// As for conversions, FFmpeg gets only opened descriptors (the first track as 0, separate sound as
+/// 2, the output as 1), with the `fd` protocol alone allowed and only the containers HLS uses. No
+/// path or address from a playlist reaches it.
+///
+/// The Rust version starts FFmpeg with the download and feeds it the files as they grow. Here it
+/// runs once every track is whole.
+namespace pawket_blood
+
+/// How long a copy may take. It is quick; this only catches an FFmpeg that hangs.
+priv const HLS_COPY_TIMEOUT_MS: u64 = 600_000
+priv const HLS_FORMATS: str = "mpegts,mov,aac,mp3,ac3,eac3"
+
+/// What the joined file holds.
+@derive(Eq, Show)
+priv enum HlsOutput {
+    /// The picture, and the sound if there is any.
+    Video,
+    VideoOnly,
+    /// Sound in an MP4 container (`.m4a`).
+    Audio,
+    Mp3,
+    /// The sound, encoded as this at so many kbps.
+    Encoded { conversion: Conversion, kbps: Option<u32> },
+}
+
+priv fn hls_output_extension(o: HlsOutput) -> str {
+    match o {
+        HlsOutput.Video | HlsOutput.VideoOnly => "mp4",
+        HlsOutput.Audio => "m4a",
+        HlsOutput.Mp3 => "mp3",
+        HlsOutput.Encoded { conversion, .. } => conversion.extension(),
+    }
+}
+
+priv struct HlsInput {
+    path: str,
+    /// A transport stream put together from runs either side of a discontinuity.
+    spliced_ts: bool,
+}
+
+priv fn hls_join_args(inputs: Vec<HlsInput>, output: HlsOutput) -> Vec<str> {
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "quiet", "-nostdin", "-abort_on", "empty_output+empty_output_stream"]
+    for at in 0..inputs.len() {
+        args.append_move(["-protocol_whitelist", "fd", "-format_whitelist", HLS_FORMATS])
+        // An ad may number its streams differently: follow them by their place in the programme.
+        if inputs[at].spliced_ts { args.append_move(["-merge_pmt_versions", "1"]) }
+        args.append_move(["-fd", if at == 0 { "0" } else { "2" }, "-i", "fd:"])
+    }
+    args.append_move(["-map_metadata", "-1", "-map_chapters", "-1"])
+    let format = match output {
+        HlsOutput.Video => {
+            args.append_move(["-map", "0:V:0", "-map", if inputs.len() > 1 { "1:a:0" } else { "0:a:0?" }, "-c", "copy"])
+            "mp4"
+        },
+        HlsOutput.VideoOnly => { args.append_move(["-map", "0:V:0", "-c", "copy"]); "mp4" },
+        HlsOutput.Audio => { args.append_move(["-map", "0:a:0", "-c", "copy"]); "mp4" },
+        HlsOutput.Mp3 => { args.append_move(["-map", "0:a:0", "-c", "copy"]); "mp3" },
+        HlsOutput.Encoded { conversion, kbps } => {
+            args.push("-xerror")
+            args.append_move(convert_encode_args(conversion, kbps))
+            conversion.extension()
+        },
+    }
+    args.append_move(["-f", format, "-fd", "1", "fd:"])
+    args
+}
+
+/// Joins `inputs` into `name`, or a new temporary file in `directory`: the file and its size. The
+/// caller removes the file.
+priv fn hls_join_files(ffmpeg: str, inputs: Vec<HlsInput>, output: HlsOutput, directory: str, name: Option<str>, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PawketError } {
+    let path = if name is .Some(own) { hls_new_file(own)?; own.clone() } else { convert_empty_file(directory)? }
+    let encodes = output is .Encoded { .. }
+    let second: Option<str> = .None
+    if inputs.len() > 1 { second = .Some(inputs[1].path.clone()) }
+    let run = FdRun { program: ffmpeg.clone(), args: hls_join_args(inputs, output), input: inputs[0].path.clone(), output: .Some(path.clone()), second }
+    let bytes = try {
+        let bytes = convert_run_to_file(run, if encodes { CONVERT_ENCODE_TIMEOUT_MS } else { HLS_COPY_TIMEOUT_MS }, progress)?
+        hls_settle(path)?
+        bytes
+    } catch { e => {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    } }
+    (path, bytes)
+}
+
+/// An empty file at `path`, replacing what a save that was killed left there.
+priv fn hls_new_file(path: str) needs { std.sys.Fs } fails { PawketError } {
+    std.sys.Fs.remove(path) ?? ()
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreateNew)? } catch { e => fail storage_error(e) }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The file reaches the disk before it gets its name.
+priv fn hls_settle(path: str) needs { std.sys.Fs } fails { PawketError } {
+    let fd = try { std.sys.Fs.open(path, .WriteOnly)? } catch { e => fail storage_error(e) }
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    if synced is .Err(e) { fail storage_error(e) }
+}
+
+test "hls join: ffmpeg is told exactly what each kind of file needs" {
+    let one: Vec<HlsInput> = [HlsInput { path: "/a", spliced_ts: true }]
+    let two: Vec<HlsInput> = [HlsInput { path: "/a", spliced_ts: false }, HlsInput { path: "/b", spliced_ts: false }]
+    let start = "-hide_banner -loglevel quiet -nostdin -abort_on empty_output+empty_output_stream -protocol_whitelist fd -format_whitelist mpegts,mov,aac,mp3,ac3,eac3"
+    let bare = "-map_metadata -1 -map_chapters -1"
+    assert std.text.join(hls_join_args(one, HlsOutput.Video), " ") == "$start -merge_pmt_versions 1 -fd 0 -i fd: $bare -map 0:V:0 -map 0:a:0? -c copy -f mp4 -fd 1 fd:"
+    let second = "-protocol_whitelist fd -format_whitelist mpegts,mov,aac,mp3,ac3,eac3 -fd 2 -i fd:"
+    assert std.text.join(hls_join_args(two, HlsOutput.Video), " ") == "$start -fd 0 -i fd: $second $bare -map 0:V:0 -map 1:a:0 -c copy -f mp4 -fd 1 fd:"
+    assert std.text.join(hls_join_args(one, HlsOutput.Mp3), " ").ends_with("$bare -map 0:a:0 -c copy -f mp3 -fd 1 fd:")
+    assert std.text.join(hls_join_args(one, HlsOutput.Encoded { conversion: Conversion.Mp3, kbps: .Some(320) }), " ").ends_with("$bare -xerror -map 0:a:0 -c:a libmp3lame -b:a 320k -f mp3 -fd 1 fd:")
+}

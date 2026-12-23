@@ -1,0 +1,287 @@
+/// What the local server answers with, and how a file is opened and sent: single ranges, no way
+/// out of the folder, no links followed, and never more than one piece of a file in memory.
+namespace pawket_blood
+
+/// A file opened for sending. It ends in `ServerReply.close` or by being sent.
+pub struct ServerFile { priv fd: std.os.Fd, pub start: u64, pub len: u64 }
+
+pub enum ServerContent {
+    Empty,
+    Text { text: str },
+    /// One of the web page's own files, by its place in `web_page()`, and its size.
+    Web { index: u64, len: u64 },
+    File { file: ServerFile },
+}
+
+/// One answer. `Content-Length`, `Date` and `Connection` are added when it is sent.
+pub struct ServerReply { pub status: u16, pub headers: Vec<(str, str)>, pub content: ServerContent }
+
+pub fn ServerReply.text(status: u16, content_type: str, text: str) -> ServerReply {
+    ServerReply { status, headers: [("Content-Type", content_type.clone())], content: ServerContent.Text { text: text.clone() } }
+}
+
+pub fn ServerReply.json(json: str) -> ServerReply { ServerReply.text(200, "application/json", json) }
+
+@derive(std.Json)
+priv struct ServerErrorBody { error: JobError }
+
+pub fn ServerReply.error(status: u16, code: str, message: str) -> ServerReply {
+    ServerReply.text(status, "application/json", std.json.encode(ServerErrorBody { error: JobError { code: code.clone(), message: message.clone() } }))
+}
+
+pub fn ServerReply.header(r: ServerReply, name: str) -> Option<str> {
+    for (n, v) in r.headers { if n.eq_ignore_ascii_case(name) { return Option.Some(v.clone()) } }
+    Option.None
+}
+
+/// How many bytes the body has.
+pub fn ServerReply.length(r: ServerReply) -> u64 {
+    match r.content {
+        .Empty => 0,
+        .Text { text } => text.len(),
+        .Web { len, .. } => len,
+        .File { file } => file.len,
+    }
+}
+
+/// Ends a reply that is not sent, or that was sent without its body.
+pub fn ServerReply.close(move r: ServerReply) needs { std.sys.Fs } {
+    let ServerReply { content, .. } = move r
+    match move content {
+        .File { file } => {
+            let ServerFile { fd, .. } = move file
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .Empty => {},
+        .Text { .. } => {},
+        .Web { .. } => {},
+    }
+}
+
+/// One of the page's files, ready to send.
+pub struct WebFile { pub address: str, pub content_type: str, pub bytes: Vec<u8> }
+
+/// The page's files, unpacked once when the server starts. The index is not among them: it
+/// carries the session's token.
+pub fn web_page() -> Vec<WebFile> {
+    let script = "text/javascript; charset=utf-8"
+    [
+        WebFile { address: "/style.css", content_type: "text/css; charset=utf-8", bytes: server_bytes(WEB_STYLE) },
+        WebFile { address: "/manifest.webmanifest", content_type: "application/manifest+json", bytes: server_bytes(WEB_MANIFEST) },
+        WebFile { address: "/icons/pawket-192.png", content_type: "image/png", bytes: web_unpack(WEB_ICON_192) },
+        WebFile { address: "/icons/pawket-512.png", content_type: "image/png", bytes: web_unpack(WEB_ICON_512) },
+        WebFile { address: "/bootstrap.js", content_type: script.clone(), bytes: server_bytes(WEB_BOOTSTRAP) },
+        WebFile { address: "/pkg/pawket_browser.js", content_type: script, bytes: server_bytes(WEB_BROWSER_JS) },
+        WebFile { address: "/pkg/pawket_browser_bg.wasm", content_type: "application/wasm", bytes: web_unpack(WEB_BROWSER_WASM) },
+    ]
+}
+
+/// The program writes these constants itself, so they always unpack; a test compares them.
+priv fn web_unpack(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    std.enc.base64_decode_vec(raw, std.enc.Base64.Standard) ?? []
+}
+
+/// Where `address` is in the page's files.
+pub fn web_find(page: Vec<WebFile>, address: str) -> Option<u64> {
+    for i in 0..page.len() { if page[i].address == address { return Option.Some(i) } }
+    Option.None
+}
+
+/// Which part of a file a `Range` header asks for.
+@derive(Eq, Show)
+pub enum ServerRange {
+    /// Everything: no range, several ranges, or one that makes no sense, which HTTP says to ignore.
+    Whole,
+    Part { start: u64, len: u64 },
+    /// It starts past the end.
+    Outside,
+}
+
+pub fn server_range(header: Option<str>, size: u64) -> ServerRange {
+    let .Some(text) = header else { return ServerRange.Whole }
+    let none = std.text.Pair { before: "", after: "" }
+    let given = std.text.split_once(text, "=") ?? none.clone()
+    if !std.text.trim(given.before).eq_ignore_ascii_case("bytes") { return ServerRange.Whole }
+    let bounds = std.text.split_once(std.text.trim(given.after), "-") ?? none
+    let from_text = std.text.trim(bounds.before)
+    let to_text = std.text.trim(bounds.after)
+    if !server_digits(from_text) || !server_digits(to_text) || (from_text.len == 0 && to_text.len == 0) { return ServerRange.Whole }
+    // A number too large to hold is past the end of every file.
+    let last = std.text.parse_u64(to_text) ?? std.u64.MAX
+    if from_text.len == 0 {
+        // The last so many bytes.
+        if last == 0 || size == 0 { return ServerRange.Outside }
+        let len = if last < size { last } else { size }
+        return ServerRange.Part { start: size - len, len }
+    }
+    let start = std.text.parse_u64(from_text) ?? std.u64.MAX
+    if to_text.len > 0 && last < start { return ServerRange.Whole }
+    if start >= size { return ServerRange.Outside }
+    let end = if to_text.len == 0 || last >= size { size - 1 } else { last }
+    ServerRange.Part { start, len: end - start + 1 }
+}
+
+priv fn server_digits(text: str) -> bool {
+    for i in 0..text.len { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// Opens the regular file at `path`, which must be inside `folder` once every link is resolved,
+/// and must not be a link itself.
+pub fn server_open_inside(folder: str, path: str) -> ServerFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    // `resolve` also succeeds for a file that isn't there. The `open` below proves that it is.
+    let real_folder = std.sys.Fs.resolve(folder)?
+    let real = std.sys.Fs.resolve(path)?
+    if real.len <= real_folder.len + 1 || !real.starts_with("$real_folder/") { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    // Not `real`: a link would have been resolved there, and opening it must fail.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let len: Option<u64> = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if stat.kind is .File { Option.Some(stat.len) } else { Option.None }
+    } catch { _ => Option.None }
+    match len {
+        .Some(size) => ServerFile { fd: move fd, start: 0, len: size },
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(std.sys.IoKind.NotFound, path)
+        },
+    }
+}
+
+/// The answer that sends `file`, or the part of it that `range` asks for.
+pub fn ServerReply.file(move file: ServerFile, content_type: str, range: Option<str>) -> ServerReply {
+    let size = file.len
+    let headers: Vec<(str, str)> = [("Content-Type", content_type.clone()), ("Accept-Ranges", "bytes")]
+    let ServerFile { fd, .. } = move file
+    match server_range(range, size) {
+        .Whole => ServerReply { status: 200, headers, content: ServerContent.File { file: ServerFile { fd: move fd, start: 0, len: size } } },
+        .Part { start, len } => {
+            headers.push(("Content-Range", "bytes $start-${start + len - 1}/$size"))
+            ServerReply { status: 206, headers, content: ServerContent.File { file: ServerFile { fd: move fd, start, len } } }
+        },
+        .Outside => {
+            headers.push(("Content-Range", "bytes */$size"))
+            // The file is closed with the reply; nothing of it is sent.
+            ServerReply { status: 416, headers, content: ServerContent.File { file: ServerFile { fd: move fd, start: 0, len: 0 } } }
+        },
+    }
+}
+
+/// The path below `folder` that a web address names, or None for one that tries to leave it. Each
+/// piece is decoded on its own, so `%2e%2e` and `%2f` are caught too.
+pub fn server_asset_path(folder: str, address: str) -> Option<str> {
+    let path = folder.clone()
+    for piece in std.text.split(address, "/") {
+        let name = try {
+            let text = ""
+            std.url.decode_component(piece, mut text)?
+            text
+        } catch { _ => return Option.None }
+        if name.len == 0 || name == "." || name == ".." { return Option.None }
+        for i in 0..name.len {
+            let c = name.byte(i)
+            if c == '/' || c == '\\' || c < 32 || c == 127 { return Option.None }
+        }
+        path = "$path/$name"
+    }
+    Option.Some(path)
+}
+
+/// A file of a web folder given on the command line, or `not_found`.
+pub fn server_asset(folder: str, address: str, range: Option<str>) -> ServerReply needs { std.sys.Fs } {
+    let .Some(path) = server_asset_path(folder, address) else { return server_not_found() }
+    let opened: Result<ServerFile, std.sys.IoError> = try { Result.Ok(server_open_inside(folder, path)?) } catch { e => Result.Err(e) }
+    match move opened {
+        .Ok(file) => ServerReply.file(move file, server_asset_type(path), range),
+        .Err(_) => server_not_found(),
+    }
+}
+
+pub fn server_not_found() -> ServerReply { ServerReply.error(404, "not_found", "This Pawket endpoint does not exist.") }
+
+priv fn server_asset_type(path: str) -> str {
+    let extension = std.text.lower(std.path.extension(path) ?? "")
+    if extension == "js" || extension == "mjs" { return "text/javascript" }
+    if extension == "wasm" { return "application/wasm" }
+    if extension == "css" { return "text/css" }
+    if extension == "html" { return "text/html" }
+    if extension == "json" || extension == "map" { return "application/json" }
+    if extension == "png" { return "image/png" }
+    if extension == "svg" { return "image/svg+xml" }
+    if extension == "txt" { return "text/plain" }
+    "application/octet-stream"
+}
+
+test "a range names one part of the file, or is ignored, or lies outside it" {
+    let whole = ServerRange.Whole
+    let outside = ServerRange.Outside
+    assert server_range(Option.None, 10) == whole
+    for (text, start, len) in [("bytes=0-4", 0u64, 5u64), ("bytes=5-", 5, 5), ("bytes=9-9", 9, 1), ("bytes=-3", 7, 3), ("bytes=-99", 0, 10),
+        ("bytes=2-99", 2, 8), ("bytes=0-99999999999999999999999", 0, 10), ("bytes=-99999999999999999999999", 0, 10), ("BYTES = 1 - 2 ", 1, 2), ("bytes=0-18446744073709551615", 0, 10)] {
+        std.test.assert_msg(server_range(Option.Some(text.clone()), 10) == ServerRange.Part { start, len }, text)
+    }
+    for text in ["bytes=10-", "bytes=10-20", "bytes=-0", "bytes=99999999999999999999999-", "bytes=18446744073709551615-"] {
+        std.test.assert_msg(server_range(Option.Some(text.clone()), 10) == outside, text)
+    }
+    for text in ["", "bytes", "bytes=", "bytes=-", "bytes=a-b", "bytes=1-2,4-5", "bytes=5-2", "items=0-1", "bytes=+1-2", "bytes=--1", "bytes=1--2", "bytes=1", "=", "é=1-2"] {
+        std.test.assert_msg(server_range(Option.Some(text.clone()), 10) == whole, text)
+    }
+    assert server_range(Option.Some("bytes=0-"), 0) == outside
+    assert server_range(Option.Some("bytes=-1"), 0) == outside
+}
+
+test "an address can't leave the web folder" {
+    assert (server_asset_path("/web", "pkg/a%20b.js") ?? "") == "/web/pkg/a b.js"
+    for bad in ["", "..", "pkg/../secret", "pkg/%2e%2e/secret", "pkg/..%2fsecret", "%2fetc/passwd", "a//b", "a/./b", "a%00b", "a\\b", "a%5cb", "a%zz", "a%", "a/", "%2e"] {
+        std.test.assert_msg(server_asset_path("/web", bad) is .None, bad)
+    }
+}
+
+/// `size` of the file `path` opens as, or None when it is refused.
+priv fn server_test_open(folder: str, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Result<ServerFile, std.sys.IoError> = try { Result.Ok(server_open_inside(folder, path)?) } catch { e => Result.Err(e) }
+    match move opened {
+        .Ok(file) => {
+            let ServerFile { fd, len, .. } = move file
+            std.sys.Fs.close_quiet(move fd)
+            Option.Some(len)
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+test "only real files inside the folder are opened, never links" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/in/sub")?
+        std.sys.Fs.make_dir_all("$root/inside-too")?
+        std.sys.Fs.write("$root/in/sub/a.txt", b"hello")?
+        std.sys.Fs.write("$root/secret.txt", b"secret")?
+        std.sys.Fs.write("$root/inside-too/b.txt", b"other")?
+        let made = shell("ln -s '$root/secret.txt' '$root/in/link.txt'; ln -s a.txt '$root/in/sub/near.txt'; ln -s '$root' '$root/in/up'; mkfifo '$root/in/pipe'", 5000)?
+        assert made.ok
+        assert server_test_open("$root/in", "$root/in/sub/a.txt") == Option.Some(5u64)
+        for bad in ["in/link.txt", "in/sub/near.txt", "in/up/secret.txt", "in/../secret.txt", "in/sub", "in", "in/pipe", "in/none", "inside-too/b.txt", "secret.txt"] {
+            std.test.assert_msg(server_test_open("$root/in", "$root/$bad") is .None, bad)
+        }
+        // A deleted file, and then its whole folder.
+        std.sys.Fs.remove("$root/in/sub/a.txt")?
+        assert server_test_open("$root/in", "$root/in/sub/a.txt") is .None
+        std.sys.Fs.remove_tree("$root/in")?
+        assert server_test_open("$root/in", "$root/in/sub/a.txt") is .None
+    }
+}
+
+test "the page's files inside the program are the ones in web/" {
+    provide { std.sys.Host } {
+        let page = web_page()
+        assert page.len() == 7
+        for file in page { std.test.assert_msg(std.sys.Fs.read("../web${file.address}")? == file.bytes, file.address) }
+        assert std.sys.Fs.read_text("../web/index.html")? == WEB_INDEX
+        assert web_find(page, "/pkg/pawket_browser_bg.wasm") == Option.Some(6u64)
+        assert web_find(page, "/other") is .None
+    }
+}

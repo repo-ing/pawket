@@ -1,0 +1,266 @@
+/// From a link to the segments to save: which playlists to read, and what in them to fetch.
+namespace pawket_blood
+
+/// Playlists are text; even a day in two-second segments with long signed links stays well under
+/// this.
+priv const HLS_PLAYLIST_LIMIT: u64 = 16_777_216
+
+/// Where a stream's playlist comes from, now and again later when the links in it run out.
+@derive(Eq, Show)
+pub enum HlsOrigin {
+    /// A link to the playlist itself.
+    Playlist { link: std.url.Url },
+    /// A link to a SoundCloud track's page.
+    SoundCloud { link: std.url.Url },
+}
+
+/// What a link is to this engine, going by the link alone.
+pub fn HlsOrigin.of(link: std.url.Url) -> Option<HlsOrigin> {
+    if hls_sc_is_track(link) { return .Some(HlsOrigin.SoundCloud { link: link.clone() }) }
+    let named = std.text.ascii_lower_str(link.path).contains(".m3u8") || std.text.ascii_lower_str(link.query ?? "").contains(".m3u8")
+    if named { .Some(HlsOrigin.Playlist { link: link.clone() }) } else { .None }
+}
+
+pub fn HlsOrigin.link(o: HlsOrigin) -> std.url.Url {
+    match o { .Playlist { link } | .SoundCloud { link } => link.clone() }
+}
+
+/// Names this stream's files in the output folder. Links to one stream differ in their query, which
+/// holds the tokens sites sign them with.
+priv fn hls_tag(o: HlsOrigin) -> str {
+    let link = o.link()
+    let hash = HLS_FNV
+    hls_fnv_feed(mut hash, std.text.ascii_lower_str(link.host))
+    hls_fnv_feed(mut hash, if link.path.len() == 0 { "/" } else { link.path })
+    hls_fnv_hex(hash)
+}
+
+/// 128-bit FNV-1a: for names and records, which must stay the same from one build of Pawket to the
+/// next. Not for anything an attacker gains by.
+@derive(Copy)
+priv struct HlsFnv { high: u64, low: u64 }
+
+priv const HLS_FNV: HlsFnv = HlsFnv { high: 0x6c62_272e_07bb_0142, low: 0x62b8_2175_6295_c58d }
+
+priv fn hls_fnv_feed(mut h: HlsFnv, data: [u8]) {
+    // The length keeps "ab", "c" apart from "a", "bc".
+    for at in 0..8 { hls_fnv_byte(mut h, (data.len >> (56 - 8 * at)).to_u8()) }
+    for byte in data { hls_fnv_byte(mut h, byte) }
+}
+
+/// Times the prime 2^88 + 0x13b, keeping 128 bits.
+@overflow(wrap)
+priv fn hls_fnv_byte(mut h: HlsFnv, byte: u8) {
+    let low = h.low ^ byte.to_u64()
+    let first = (low & 0xffff_ffff) * 0x13b
+    let second = (low >> 32) * 0x13b + (first >> 32)
+    h.high = h.high * 0x13b + (second >> 32) + (low << 24)
+    h.low = (second << 32) | (first & 0xffff_ffff)
+}
+
+priv fn hls_fnv_hex(h: HlsFnv) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(h.high)
+    bytes.push_u64_be(h.low)
+    std.text.to_hex(bytes)
+}
+
+@derive(Copy, Eq, Show)
+priv enum HlsTracks { Both, VideoOnly, AudioOnly }
+
+/// Which of a stream's qualities and tracks to save.
+@derive(Copy, Eq, Show)
+priv struct HlsWanted {
+    tracks: HlsTracks,
+    /// The tallest picture allowed.
+    cap: Option<u32>,
+}
+
+/// One thing to fetch: an init section or a segment.
+@derive(Copy, Eq, Show)
+priv struct HlsPiece { is_init: bool, run: u64, seconds: f64 }
+
+/// One playlist to save, as the pieces to fetch in order.
+@derive(Eq, Show)
+priv struct HlsTrack {
+    pieces: Vec<HlsPiece>,
+    /// Where each piece is. Unlike the pieces, these may be renewed.
+    parts: Vec<HlsPart>,
+    /// Several runs or init sections: its timestamps need looking at.
+    uneven: bool,
+    runs: u64,
+    seconds: f64,
+    /// Tells this rendition's files from the others of the same link.
+    name: str,
+}
+
+/// Everything a save needs to know about a link.
+@derive(Eq, Show)
+priv struct HlsSource {
+    /// What to call it when nobody chose a name.
+    title: str,
+    /// A second track is the sound for the first.
+    tracks: Vec<HlsTrack>,
+    /// The playlist says there is a picture.
+    expects_video: bool,
+}
+
+priv fn hls_track(media: HlsMedia, name: str) -> HlsTrack fails { PawketError } {
+    if !media.ended { fail PawketError.SourceUnavailable { why: YTDLP_LIVE } }
+    let pieces: Vec<HlsPiece> = []
+    let parts: Vec<HlsPart> = []
+    let init: Option<u64> = .None
+    let seconds = 0.0
+    let runs: u64 = 0
+    for segment in media.segments {
+        if segment.init != init {
+            if segment.init is .Some(at) {
+                pieces.push(HlsPiece { is_init: true, run: segment.run, seconds: 0.0 })
+                parts.push(media.inits[at].clone())
+            }
+            init = segment.init
+        }
+        pieces.push(HlsPiece { is_init: false, run: segment.run, seconds: segment.seconds })
+        parts.push(segment.part.clone())
+        seconds += segment.seconds
+        runs = segment.run + 1
+    }
+    HlsTrack { pieces, parts, uneven: runs > 1 || media.inits.len() > 1, runs, seconds, name: name.clone() }
+}
+
+/// Whether a playlist read again lists the same media: everything but the links, which may carry
+/// new tokens.
+priv fn hls_same_shape(a: HlsTrack, b: HlsTrack) -> bool {
+    if a.pieces != b.pieces || a.parts.len() != b.parts.len() { return false }
+    for at in 0..a.parts.len() {
+        if a.parts[at].range != b.parts[at].range || (a.parts[at].key is .Some(_)) != (b.parts[at].key is .Some(_)) { return false }
+    }
+    true
+}
+
+/// Sums up what the playlist lists, for a resume record: lengths, byte ranges, runs and file names,
+/// without the parts of links that change each time a site signs them.
+priv fn hls_fingerprint(track: HlsTrack) -> str {
+    let hash = HLS_FNV
+    for at in 0..track.pieces.len() {
+        let (piece, part) = (track.pieces[at], track.parts[at].clone())
+        hls_fnv_number(mut hash, piece.seconds.to_bits())
+        hls_fnv_number(mut hash, piece.run)
+        let (first, last) = part.range ?? (0, 0)
+        hls_fnv_number(mut hash, first)
+        hls_fnv_number(mut hash, last)
+        let names = part.url.path.split("/")
+        hls_fnv_feed(mut hash, names[names.len() - 1])
+        hls_fnv_feed(mut hash, [if piece.is_init { 1u8 } else { 0u8 }, if part.key is .Some(_) { 1u8 } else { 0u8 }])
+    }
+    hls_fnv_hex(hash)
+}
+
+priv fn hls_fnv_number(mut h: HlsFnv, n: u64) {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(n)
+    hls_fnv_feed(mut h, bytes)
+}
+
+/// A playlist's text and where it came from. Fails with `NotMedia` when the link leads to something
+/// else.
+priv fn hls_read_playlist(mut p: HlsPipe, url: std.url.Url) -> (std.url.Url, str) needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let answer = hls_ask(mut p, url, .None)?
+    // Look at the start alone first: the link may lead to anything.
+    let bytes: Vec<u8> = []
+    while bytes.len() < 16 {
+        let chunk = hls_await_more(mut p, HLS_IDLE_NS)? ?? break
+        bytes.push_bytes(chunk)
+    }
+    let start = std.text.from_utf8_lossy(bytes.view_of()[0..std.num.min(bytes.len(), 64)])
+    if !hls_is_playlist(start) { fail PawketError.NotMedia }
+    hls_read_rest(mut p, answer.head, HLS_PLAYLIST_LIMIT, mut bytes)?
+    let text = std.text.from_utf8(bytes) ?? fail PawketError.Unsupported
+    (answer.url, text)
+}
+
+/// The playlist's address now, and the stream's name if the site gave it one.
+priv fn hls_origin_playlist(mut p: HlsPipe, origin: HlsOrigin) -> (std.url.Url, Option<str>) needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    match origin {
+        .Playlist { link } => (link.clone(), Option<str>.None),
+        .SoundCloud { link } => {
+            let page = hls_sc_read(mut p, link)?
+            (hls_sc_playlist(mut p, page)?, .Some(page.title.clone()))
+        },
+    }
+}
+
+priv fn hls_variant_name(v: HlsVariant) -> str { "${v.height ?? 0}p-${v.bandwidth}" }
+
+priv fn hls_load_track(mut p: HlsPipe, base: std.url.Url, uri: str, name: str) -> HlsTrack needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let (found, text) = hls_read_playlist(mut p, hls_join(base, uri)?)?
+    hls_track(hls_media(text, found)?, name)?
+}
+
+/// Reads the playlists `wanted` needs from `origin`.
+priv fn hls_load(mut p: HlsPipe, origin: HlsOrigin, wanted: HlsWanted) -> HlsSource needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let (place, named) = hls_origin_playlist(mut p, origin)?
+    let (url, text) = hls_read_playlist(mut p, place)?
+    let title = named ?? hls_title(url)
+    if !hls_is_master(text) {
+        return HlsSource { title, tracks: [hls_track(hls_media(text, url)?, "main")?], expects_video: false }
+    }
+    let master = hls_master(text)?
+    let picked = hls_choose(master, wanted.cap)
+    if picked is .None && !(wanted.tracks is .VideoOnly) && hls_choose(master, .None) is .None {
+        // Nothing but sound, or nothing that small.
+        picked = hls_best_audio(master)
+    }
+    let variant = picked ?? fail PawketError.FormatUnavailable
+    let sound = hls_audio_for(master, variant)
+    let name = hls_variant_name(variant)
+    let tracks: Vec<HlsTrack> = []
+    if wanted.tracks is .AudioOnly {
+        if sound is .Some(uri) {
+            tracks.push(hls_load_track(mut p, url, uri, "$name-sound")?)
+        } else {
+            // A variant with only sound saves fetching pictures to throw away.
+            let only = hls_best_audio(master) ?? variant.clone()
+            tracks.push(hls_load_track(mut p, url, only.uri, hls_variant_name(only))?)
+        }
+    } else {
+        tracks.push(hls_load_track(mut p, url, variant.uri, name)?)
+        if wanted.tracks is .Both && sound is .Some(uri) {
+            tracks.push(hls_load_track(mut p, url, uri, "$name-sound")?)
+            // Sound follows the pictures run by run, so both need the same.
+            if tracks[0].runs != tracks[1].runs && (tracks[0].uneven || tracks[1].uneven) { fail PawketError.Unsupported }
+        }
+    }
+    HlsSource { title, tracks, expects_video: variant.height is .Some(_) }
+}
+
+/// A playlist's file name without its extension, as yt-dlp names it.
+priv fn hls_title(url: std.url.Url) -> str {
+    let parts = hls_path_parts(url.path)
+    if parts.len() == 0 { return "media" }
+    let name = parts[parts.len() - 1].clone()
+    let dot = std.text.rfind(name, ".") ?? return name
+    if dot == 0 { name } else { name[0..dot].clone() }
+}
+
+test "hls source: names and sums match the rust version's" {
+    let hash = HLS_FNV
+    hls_fnv_feed(mut hash, "")
+    assert hls_fnv_hex(hash) == "9d30c1f78465995be47dda5e4e4e77ed"
+    let link = std.url.parse("https://CDN.example.com/show/master.m3u8?token=1")?
+    assert hls_tag(HlsOrigin.Playlist { link: link.clone() }) == "fde5005f9be5807d3ac2457f1574d313"
+    let media = hls_media("#EXTM3U\n#EXTINF:2.5,\na/0.ts?t=1\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\n#EXT-X-BYTERANGE:10@5\nb.ts\n#EXT-X-ENDLIST\n", link)?
+    let track = hls_track(media, "main")?
+    assert hls_fingerprint(track) == "b3adba737293cf37d2ca4d45b4f984dd"
+    assert track.uneven && track.runs == 2 && track.seconds == 6.5
+}
+
+test "hls source: a link is told by its name" {
+    assert HlsOrigin.of(std.url.parse("https://a.com/x/V.M3U8?t=1")?) is .Some(.Playlist { .. })
+    assert HlsOrigin.of(std.url.parse("https://a.com/play?src=/v.m3u8")?) is .Some(.Playlist { .. })
+    assert HlsOrigin.of(std.url.parse("https://soundcloud.com/a/b")?) is .Some(.SoundCloud { .. })
+    assert HlsOrigin.of(std.url.parse("https://a.com/v.mp4")?) is .None
+    assert hls_title(std.url.parse("https://a.com/show/film.one.m3u8/?x=1")?) == "film.one"
+    assert hls_title(std.url.parse("https://a.com/.m3u8")?) == ".m3u8"
+    assert hls_title(std.url.parse("https://a.com/")?) == "media"
+}

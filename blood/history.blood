@@ -1,0 +1,168 @@
+/// A small, local record of what the engine has saved for the browser.
+///
+/// Kept as one JSON file next to the transfer folder. It stores titles and source links only; the
+/// files themselves live wherever the browser put them.
+namespace pawket_blood
+
+pub const HISTORY_MAX_ENTRIES: u64 = 50
+priv const HISTORY_FILE: str = "history.json"
+priv const HISTORY_MAX_BYTES: u64 = 1024 * 1024
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub title: str,
+    pub source_url: str,
+    pub filename: str,
+    pub bytes: u64,
+    /// Seconds since the Unix epoch.
+    pub saved_at: u64,
+    pub provider: str = "",
+}
+
+pub fn HistoryEntry.now(title: str, source_url: str, filename: str, bytes: u64, provider: str) -> HistoryEntry needs { std.sys.Clock } {
+    HistoryEntry {
+        title: title.clone(),
+        source_url: source_url.clone(),
+        filename: filename.clone(),
+        bytes,
+        saved_at: server_now_seconds(),
+        provider: provider.clone(),
+    }
+}
+
+/// Seconds since the Unix epoch, or 0 when the clock says it is earlier.
+pub fn server_now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+/// Newest-first list of saved files, written to disk after every change. Ends in `close`.
+pub struct History { priv path: str, priv entries: Mutex<Vec<HistoryEntry>> }
+
+/// Load the history kept in `directory`. A missing, oversized or unreadable file starts an empty
+/// history rather than failing startup.
+pub fn History.load(directory: str) -> History needs { std.sys.Fs } {
+    let path = std.path.join(directory, HISTORY_FILE)
+    let entries = history_read(path)
+    History { path, entries: Mutex.new(entries) }
+}
+
+pub fn History.close(move h: History) {
+    let History { entries, .. } = move h
+    let _ = entries.into_inner()
+}
+
+pub fn History.list(h: History) -> Vec<HistoryEntry> { h.entries.with { entries => entries.clone() } }
+
+/// Add `entry` at the top, keep the newest `HISTORY_MAX_ENTRIES`, and write it down.
+pub fn History.record(h: History, entry: HistoryEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    h.entries.with_try { entries =>
+        let updated: Vec<HistoryEntry> = [entry.clone()]
+        for old in entries {
+            if updated.len() >= HISTORY_MAX_ENTRIES { break }
+            updated.push(old.clone())
+        }
+        history_write(h.path, updated)?
+        entries = updated
+    }
+}
+
+pub fn History.clear(h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    h.entries.with_try { entries =>
+        history_write(h.path, [])?
+        entries = []
+    }
+}
+
+priv fn history_read(path: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > HISTORY_MAX_BYTES { return [] }
+        let entries = std.json.decode_bytes<Vec<HistoryEntry>>(std.sys.Fs.read(path)?)?
+        while entries.len() > HISTORY_MAX_ENTRIES { let _ = entries.pop()? }
+        entries
+    } catch { _ => [] }
+}
+
+/// Write to a sibling temporary file and rename, so a crash mid-write never leaves a half-written
+/// history.
+priv fn history_write(path: str, entries: Vec<HistoryEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    std.sys.Fs.write(part, server_bytes(std.json.encode(entries)))?
+    std.sys.Fs.rename(part, path)?
+}
+
+pub fn server_bytes(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    (move b).into_vec()
+}
+
+priv fn history_test_entry(n: u64) -> HistoryEntry {
+    HistoryEntry { title: "Clip $n", source_url: "https://example.org/$n", filename: "clip-$n.mp4", bytes: n, saved_at: n, provider: "direct_https" }
+}
+
+test "records newest first and survives a restart" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("pawket-history")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let history = History.load(directory.path())
+        defer History.close(move history)
+        assert history.list().len() == 0
+        history.record(history_test_entry(1))?
+        history.record(history_test_entry(2))?
+        let reloaded = History.load(directory.path())
+        defer History.close(move reloaded)
+        let want: Vec<HistoryEntry> = [history_test_entry(2), history_test_entry(1)]
+        assert reloaded.list() == want
+    }
+}
+
+test "keeps only the newest entries" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("pawket-history")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let history = History.load(directory.path())
+        defer History.close(move history)
+        for n in 0..HISTORY_MAX_ENTRIES + 5 { history.record(history_test_entry(n))? }
+        let entries = history.list()
+        assert entries.len() == HISTORY_MAX_ENTRIES
+        assert entries[0] == history_test_entry(HISTORY_MAX_ENTRIES + 4)
+    }
+}
+
+test "clear empties memory and disk" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("pawket-history")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let history = History.load(directory.path())
+        defer History.close(move history)
+        history.record(history_test_entry(1))?
+        history.clear()?
+        assert history.list().len() == 0
+        let reloaded = History.load(directory.path())
+        defer History.close(move reloaded)
+        assert reloaded.list().len() == 0
+    }
+}
+
+test "a corrupt history starts empty instead of failing" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("pawket-history")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        std.sys.Fs.write(directory.join(HISTORY_FILE)?, b"{not json")?
+        let history = History.load(directory.path())
+        defer History.close(move history)
+        assert history.list().len() == 0
+        history.record(history_test_entry(7))?
+        let want: Vec<HistoryEntry> = [history_test_entry(7)]
+        assert history.list() == want
+    }
+}
+
+test "a history written by the Rust version is read, with or without a provider" {
+    let text = "[\n  {\n    \"title\": \"A\",\n    \"source_url\": \"https://a.com/\",\n    \"filename\": \"a.mp4\",\n    \"bytes\": 5,\n    \"saved_at\": 7\n  }\n]"
+    let entries = std.json.decode<Vec<HistoryEntry>>(text)?
+    assert entries.len() == 1
+    assert entries[0].provider == ""
+    assert entries[0].saved_at == 7
+}

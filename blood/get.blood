@@ -1,0 +1,64 @@
+/// `pawket get` for a direct file link: one checked download, written as it arrives.
+namespace pawket_blood
+
+priv fn stated_mime(stream: http.HttpStream) -> str {
+    let raw = stream.header("content-type") ?? ""
+    let end = raw.find(";") ?? raw.len
+    std.text.lower(raw[0..end].trim())
+}
+
+priv fn stated_length(stream: http.HttpStream) -> Option<u64> {
+    let raw = stream.header("content-length")?
+    try { Option.Some(std.text.parse_u64(raw.trim())?) } catch { _ => Option.None }
+}
+
+/// Copies the rest of `stream` into `fd` and returns how much that was.
+priv fn copy(mut stream: http.HttpStream, fd: std.os.Fd, progress: Progress) -> u64
+    needs { Online, std.sys.Fs }
+    fails { PawketError } {
+    let written = 0u64
+    loop {
+        if progress.stopped() { fail PawketError.Storage { why: STOPPED } }
+        let chunk = try { stream.next_chunk()? } catch { e => fail network_error(e) }
+        let bytes = chunk ?? return written
+        try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail storage_error(e) }
+        written += bytes.len()
+        progress.add(bytes.len())
+    }
+}
+
+/// Fails unless the file at `path` starts like media.
+pub fn require_media(path: str) needs { std.sys.Fs } fails { PawketError } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut head)?
+    } catch { e => fail storage_error(e) }
+    if !looks_like_media(head.view_of()) { fail PawketError.NotMedia }
+}
+
+pub fn get_direct(input: str, directory: str, progress: Progress) -> DownloadResult needs { Machine, http.Tls } fails { PawketError } {
+    let fetched = fetch(LinkPolicy.check(input)?, Option.None)?
+    let url = fetched.url.clone()
+    let length = stated_length(fetched.stream)
+    let format = match direct_format(url, stated_mime(fetched.stream), length) {
+        .Some(f) => f,
+        .None => {
+            let Fetched { url: _, stream } = move fetched
+            http.HttpStream.close(move stream)
+            fail PawketError.Unsupported
+        },
+    }
+    progress.set_total(length)
+    let saved = transfer_save(move fetched, LinkRule.Anyone, directory, TransferPlan {}, progress)?
+    defer std.sys.Fs.remove(saved.path) ?? ()
+    require_media(saved.path)?
+    let path = commit_temporary(saved.path, directory, title_from_url(url), format.extension)?
+    DownloadResult {
+        filename: path[directory.len + 1..path.len].clone(),
+        path: path.clone(),
+        bytes: saved.bytes,
+        source_url: url.text.clone(),
+    }
+}

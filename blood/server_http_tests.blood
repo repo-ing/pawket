@@ -1,0 +1,308 @@
+/// The local server over real connections on 127.0.0.1: what is sent, what is refused, and that
+/// nothing a browser does ends it.
+namespace pawket_blood
+
+/// What to ask a running server. A closure can't be called while its threads run, a function can.
+priv enum HtPart { Slow, Large, Many, Page, Several, Bodies, Odd }
+
+priv fn ht_part(state: ServerState, port: u16, part: HtPart) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    match part {
+        .Slow => ht_slow(state, port),
+        .Large => ht_large(state, port),
+        .Many => ht_many(state, port),
+        .Page => ht_page(state, port),
+        .Several => ht_several(state, port),
+        .Bodies => ht_bodies(state, port),
+        .Odd => ht_odd(state, port),
+    }
+}
+
+/// Does `part` against a server on a free port of its own, then stops it. Answers what went
+/// wrong: `assert` can't be used while the threads run.
+priv fn ht_with_server(output: str, part: HtPart) -> Vec<str> needs { Machine, std.sys.Stdio, std.sys.Env } fails { ServerProblem } {
+    let ServerListener { fd: listener, port } = server_listen(std.sys.IpAddr.parse("127.0.0.1") ?? fail ServerProblem { message: "address" }, 0)?
+    defer std.sys.Fs.close_quiet(move listener)
+    let state = ServerState.new(Engine.new(), port, output, Option.None)?
+    defer ServerState.close(move state)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, listener) }) }
+        for _ in 0..2 { tasks.push_linear(fork { server_job_worker(state) }) }
+        let wrong = ht_part(state, port, part)
+        server_stop(state)
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+        wrong
+    }
+}
+
+priv fn ht_want(mut wrong: Vec<str>, ok: bool, what: str) { if !ok { wrong.push(what.clone()) } }
+
+priv fn ht_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.IpAddr.parse("127.0.0.1") ?? fail std.sys.io(std.sys.IoKind.Invalid, "address")
+    std.sys.Net.connect(std.sys.SocketAddr.from_ip(address, port), Option.None)?
+}
+
+priv fn ht_send(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let at = 0u64
+    while at < out.len() { at += std.sys.Net.send_from(fd, out, at)? }
+}
+
+/// Sends `text` on a connection of its own and answers all that comes back until it is closed.
+priv fn ht_talk(port: u16, text: str) -> str needs { std.sys.Net, std.sys.Fs } {
+    let fd = ht_connect(port) ?? return "no connection"
+    defer std.sys.Fs.close_quiet(move fd)
+    ht_send(fd, text) ?? {}
+    ht_rest(fd)
+}
+
+priv fn ht_rest(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop { if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { break } }
+    (move got).into_str_lossy()
+}
+
+/// Sends `text` and hangs up without reading anything.
+priv fn ht_leave(port: u16, text: str) needs { std.sys.Net, std.sys.Fs } {
+    let fd = ht_connect(port) ?? return
+    ht_send(fd, text) ?? {}
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Reads until `end` has come.
+priv fn ht_until(fd: std.os.Fd, end: str) -> str needs { std.sys.Net } {
+    let got = ""
+    while !got.contains(end) {
+        let piece = std.bytes.Bytes.new()
+        if (std.sys.Net.recv_upto(fd, mut piece, 65_536) ?? 0) == 0 { break }
+        got.push((move piece).into_str_lossy())
+    }
+    got
+}
+
+priv fn ht_get(port: u16, target: str, more: str) -> str needs { std.sys.Net, std.sys.Fs } {
+    ht_talk(port, "GET $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n$more\r\n")
+}
+
+priv fn ht_status(answer: str) -> str { if answer.len >= 12 { answer[9..12].clone() } else { answer.clone() } }
+
+test "a page is sent with its length, and HEAD sends only the headers" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Page)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_page(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let css = ht_get(port, "/style.css", "")
+    ht_want(mut wrong, css.starts_with("HTTP/1.1 200 OK\r\nDate: "), "css.starts_with(HTTP/1.1 200 OK  Date: )")
+    ht_want(mut wrong, css.contains("\r\nContent-Length: ${WEB_STYLE.len}\r\n"), "css.contains(  Content-Length: WEB_STYLE.len  )")
+    ht_want(mut wrong, css.contains("\r\nConnection: close\r\n"), "css.contains(  Connection: close  )")
+    ht_want(mut wrong, css.ends_with(WEB_STYLE), "css.ends_with(WEB_STYLE)")
+    let head = ht_talk(port, "HEAD /style.css HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    ht_want(mut wrong, head.contains("\r\nContent-Length: ${WEB_STYLE.len}\r\n"), "head.contains(  Content-Length: WEB_STYLE.len  )")
+    ht_want(mut wrong, head.ends_with("\r\n\r\n"), "head.ends_with(    )")
+    // The largest file, which is not text.
+    let wasm = ht_get(port, "/pkg/pawket_browser_bg.wasm", "")
+    ht_want(mut wrong, wasm.contains("\r\nContent-Type: application/wasm\r\nContent-Length: ") || wasm.contains("\r\nContent-Type: application/wasm\r\n"), "wasm.contains(  Content-Type: application/wasm  Content-Length: ) || w")
+    let preflight = ht_talk(port, "OPTIONS /v1/jobs HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:$port\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n")
+    ht_want(mut wrong, ht_status(preflight) == "204", "ht_status(preflight) == 204")
+    ht_want(mut wrong, !preflight.contains("Content-Length"), "!preflight.contains(Content-Length)")
+    ht_want(mut wrong, state.token.len == 64, "state.token.len == 64")
+    wrong
+}
+
+test "one connection carries several requests" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Several)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_several(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    // Two at once, a body in between, and one that ends it.
+    let body = "{\"url\":\"http://a.b/\"}"
+    let said = ht_talk(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\nPOST /v1/inspect HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Pawket-Token: ${state.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n\r\n${body}GET /nothing HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    ht_want(mut wrong, said.starts_with("HTTP/1.1 200 "), "said.starts_with(HTTP/1.1 200 )")
+    ht_want(mut wrong, said.contains("HTTP/1.1 422 "), "said.contains(HTTP/1.1 422 )")
+    ht_want(mut wrong, said.contains("invalid_url"), "said.contains(invalid_url)")
+    ht_want(mut wrong, said.contains("HTTP/1.1 404 "), "said.contains(HTTP/1.1 404 )")
+    ht_want(mut wrong, ht_talk(port, "GET /health HTTP/1.0\r\nHost: 127.0.0.1:$port\r\n\r\n").contains("Connection: close"), "ht_talk(port, GET /health HTTP/1.0  Host: 127.0.0.1:port    ).contains")
+    wrong
+}
+
+test "bodies over 8 KiB are refused, however they are sent" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Bodies)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_bodies(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let top = "POST /v1/inspect HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Pawket-Token: ${state.token}\r\nContent-Type: application/json\r\n"
+    let filler = std.text.repeat("a", 8300)
+    let long = "{\"url\":\"http://a.b/$filler\"}"
+    let refused = ht_talk(port, "${top}Content-Length: ${long.len}\r\n\r\n$long")
+    ht_want(mut wrong, ht_status(refused) == "413", "ht_status(refused) == 413")
+    ht_want(mut wrong, refused.contains("The request exceeds the 8 KiB limit."), "refused.contains(The request exceeds the 8 KiB limit.)")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${top}Content-Length: 99999999999\r\n\r\n")) == "413", "ht_status(ht_talk(port, topContent-Length: 99999999999    )) == 413")
+    // Without the token the size is not even looked at.
+    ht_want(mut wrong, ht_status(ht_talk(port, "POST /v1/inspect HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 99999999999\r\n\r\n")) == "401", "ht_status(ht_talk(port, POST /v1/inspect HTTP/1.1  Host: 127.0.0.1:por")
+    let chunked = "${top}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    ht_want(mut wrong, ht_talk(port, "${chunked}9\r\n{\"url\":\"h\r\nd\r\nttp://a.b/\"}\n\r\n0\r\n\r\n").contains("invalid_url"), "ht_talk(port, chunked9  url:h  d  ttp://a.b/   0    ).contains(invalid")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${chunked}2100\r\n${std.text.repeat("a", 0x2100)}\r\n0\r\n\r\n")) == "413", "ht_status(ht_talk(port, chunked2100  std.text.repeat(a, 0x2100)  0")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${chunked}fffffffffffffff\r\n")) == "413", "ht_status(ht_talk(port, chunkedfffffffffffffff  )) == 413")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${chunked}ffffffffffffffffffffffff\r\n")) == "400", "ht_status(ht_talk(port, chunkedffffffffffffffffffffffff  )) == 400")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${chunked}zz\r\n")) == "400", "ht_status(ht_talk(port, chunkedzz  )) == 400")
+    // Exactly the limit is fine.
+    let fits = "{\"url\":\"http://a.b/${std.text.repeat("a", 8192 - 21)}\"}"
+    ht_want(mut wrong, fits.len == 8192, "fits.len == 8192")
+    ht_want(mut wrong, ht_status(ht_talk(port, "${top}Connection: close\r\nContent-Length: 8192\r\n\r\n$fits")) == "422", "ht_status(ht_talk(port, topConnection: close  Content-Length: 8192")
+    let waits = ht_talk(port, "${top}Connection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}")
+    ht_want(mut wrong, waits.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 422 "), "waits.starts_with(HTTP/1.1 100 Continue    HTTP/1.1 422 )")
+    wrong
+}
+
+test "odd requests are refused and the server goes on" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Odd)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_odd(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let host = "Host: 127.0.0.1:$port\r\n"
+    for odd in ["\r\n\r\n", "GET\r\n\r\n", "nonsense\r\n\r\n", "GET / HTTP/9.9\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET /health HTTP/1.1\r\n${host}${host}\r\n", "GET http://evil.example/ HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        "GET /health HTTP/1.1\r\n$host Folded: x\r\n\r\n", "GET /health HTTP/1.1\r\nHost : 127.0.0.1:$port\r\n\r\n", "GET /\u{0}x HTTP/1.1\r\n$host\r\n", "POST /v1/jobs HTTP/1.1\r\n${host}Content-Length: -1\r\n\r\n",
+        "POST /v1/jobs HTTP/1.1\r\n${host}Content-Length: 1\r\nContent-Length: 2\r\n\r\nab", "POST /v1/jobs HTTP/1.1\r\n${host}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /v1/jobs HTTP/1.1\r\n${host}Content-Length: 99999999999999999999999999\r\n\r\n", "\u{16}\u{3}\u{1}\u{2}\u{0}\u{1}\u{0}\u{1}\r\n\r\n", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        "GET /${std.text.repeat("a", 70_000)} HTTP/1.1\r\n$host\r\n", "GET /health HTTP/1.1\r\n$host${std.text.repeat("X: y\r\n", 200)}\r\n"] {
+        let said = ht_talk(port, odd)
+        ht_want(mut wrong, said.starts_with("HTTP/1.1 4") || said.starts_with("HTTP/1.1 5"), "${odd[0..if odd.len < 30 { odd.floor_char_boundary(odd.len) } else { odd.floor_char_boundary(30) }]} -> ${ht_status(said)}")
+        ht_want(mut wrong, said.contains("Content-Security-Policy"), "protected")
+    }
+    // Hanging up early in every way.
+    for part in ["", "G", "GET / HTTP/1.1\r\n", "POST /v1/inspect HTTP/1.1\r\n${host}Content-Length: 50\r\n\r\n{", "POST /v1/inspect HTTP/1.1\r\n${host}Transfer-Encoding: chunked\r\n\r\n5\r\nab"] {
+        ht_leave(port, part)
+    }
+    ht_want(mut wrong, ht_status(ht_get(port, "/health", "")) == "200", "ht_status(ht_get(port, /health, )) == 200")
+    ht_want(mut wrong, state.port == port, "state.port == port")
+    wrong
+}
+
+test "a large file is sent whole or in part, and a browser may leave in the middle" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Large)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_large(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let size = 64u64 * 1024 * 1024
+    let path = "${state.session}/large.bin"
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, size)?
+        let _ = std.sys.Fs.write_at(fd, 0, b"start")?
+        let _ = std.sys.Fs.write_at(fd, size - 3, b"end")?
+    } catch { _ => wrong.push("no file") }
+    server_keep_file(state, SavedFile { id: "big", path, filename: "large.bin", bytes: size, ticket: "t", expires: server_expiry(600) })
+    let whole = ht_count(port, "GET /v1/files/big?ticket=t HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    ht_want(mut wrong, whole > size && whole < size + 2000, "whole: $whole")
+    let end = ht_get(port, "/v1/files/big?ticket=t", "Range: bytes=-5\r\n")
+    ht_want(mut wrong, ht_status(end) == "206", "a part: ${ht_status(end)}")
+    ht_want(mut wrong, end.contains("Content-Range: bytes ${size - 5}-${size - 1}/$size"), "its place")
+    ht_want(mut wrong, end.contains("Content-Length: 5\r\n") && end.ends_with("end"), "its bytes")
+    let past = ht_get(port, "/v1/files/big?ticket=t", "Range: bytes=$size-\r\n")
+    ht_want(mut wrong, ht_status(past) == "416" && past.contains("Content-Length: 0\r\n"), "past the end")
+    // More of these than there are threads: each must be given back.
+    for _ in 0..SERVER_WORKERS + 8 { ht_leave(port, "GET /v1/files/big?ticket=t HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n") }
+    ht_want(mut wrong, ht_status(ht_get(port, "/health", "")) == "200", "after leaving")
+    wrong
+}
+
+/// Sends `text` and counts the bytes that come back.
+priv fn ht_count(port: u16, text: str) -> u64 needs { std.sys.Net, std.sys.Fs } {
+    let fd = ht_connect(port) ?? return 0
+    defer std.sys.Fs.close_quiet(move fd)
+    ht_send(fd, text) ?? {}
+    let count = 0u64
+    let piece = std.bytes.Bytes.new()
+    loop {
+        piece.clear()
+        let n = std.sys.Net.recv_upto(fd, mut piece, 262_144) ?? 0
+        if n == 0 { return count }
+        count += n
+    }
+}
+
+test "more open connections than threads still leaves room for the next request" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong = ht_with_server(dir.path(), HtPart.Many)?
+        std.test.assert_msg(wrong.len() == 0, std.text.join(wrong, "; "))
+    }
+}
+priv fn ht_many(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let open = Vec.new_linear<std.os.Fd>()
+    let since = std.sys.Clock.now()
+    for i in 0..SERVER_WORKERS * 2 {
+        let fd = ht_connect(port) ?? {
+            wrong.push("connection $i")
+            break
+        }
+        ht_send(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n") ?? {}
+        let said = ht_until(fd, "}")
+        ht_want(mut wrong, ht_status(said) == "200", "request $i")
+        // Left open, as browsers do.
+        open.push_linear(move fd)
+    }
+    let took = server_waited(since)
+    ht_want(mut wrong, took < 15_000, "took $took ms")
+    for fd in move open { std.sys.Fs.close_quiet(move fd) }
+    ht_want(mut wrong, state.gate.free.load(.Relaxed) <= SERVER_WORKERS, "free threads")
+    wrong
+}
+
+/// Needs the engine in stubs_server.blood: see the test in server_stub_tests.blood.
+priv fn ht_slow(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let body = "{\"url\":\"https://8.8.8.8/slow-inspect/a.mp4\"}"
+    let ask = "POST /v1/inspect HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Pawket-Token: ${state.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n\r\n$body"
+    let waiting = Vec.new_linear<std.os.Fd>()
+    for _ in 0..3 {
+        let fd = ht_connect(port) ?? break
+        ht_send(fd, ask) ?? {}
+        waiting.push_linear(move fd)
+    }
+    for _ in 0..300 {
+        if state.slots.available_permits() == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ht_want(mut wrong, state.slots.available_permits() == 0, "three at work")
+    let since = std.sys.Clock.now()
+    ht_want(mut wrong, ht_status(ht_get(port, "/health", "")) == "200", "health meanwhile")
+    ht_want(mut wrong, server_waited(since) < 1000, "health at once")
+    ht_want(mut wrong, ht_status(ht_talk(port, ask.replace("Content-Length", "Connection: close\r\nContent-Length"))) == "429", "a fourth is busy")
+    for fd in move waiting { std.sys.Fs.close_quiet(move fd) }
+    for _ in 0..300 {
+        if state.slots.available_permits() == 3 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ht_want(mut wrong, state.slots.available_permits() == 3, "all three stopped")
+    wrong
+}

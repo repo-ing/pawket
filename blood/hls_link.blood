@@ -1,0 +1,495 @@
+/// Requests for a stream's many small pieces, over connections that stay open between them.
+///
+/// `fetch` closes its connection after every answer, and a new HTTPS connection for each piece of a
+/// second or two takes longer than the piece. So each worker keeps one connection here and asks for
+/// piece after piece on it. The rules are `fetch`'s: every link and every redirect goes through
+/// `validate_url`, a name with any private address is refused, the connection goes to exactly the
+/// addresses that were checked, and after two minutes the name is looked up and checked again.
+///
+/// `hls_ask` holds those rules. Below it, `HlsLine` carries one request to one checked address, so
+/// tests can answer requests themselves and still go through every rule.
+namespace pawket_blood
+
+/// What to tell when the person stopped the save. It isn't a failure worth another try.
+priv const HLS_STOPPED: str = "the save was stopped"
+priv const HLS_MAX_REDIRECTS: u64 = 5
+priv const HLS_CONNECT_NS: u64 = 15_000_000_000
+/// Without a byte for this long, an answer is given up.
+priv const HLS_IDLE_NS: u64 = 30_000_000_000
+/// How often a wait looks whether it was told to stop.
+priv const HLS_LOOK_NS: u64 = 50_000_000
+/// A small answer (a key, a page, a playlist) takes no longer than this in all.
+priv const HLS_SMALL_READ_NS: u64 = 180_000_000_000
+/// How long a checked address, and the connection to it, is used before it is checked again.
+priv const HLS_REUSE_NS: u64 = 120_000_000_000
+priv const HLS_HEAD_LIMIT: u64 = 65_536
+priv const HLS_READ_BYTES: u64 = 262_144
+
+/// What workers should let go of: everything, or some jobs.
+priv struct HlsHalt { all: bool = false, jobs: Vec<u64> = [] }
+
+/// The start of an answer.
+priv struct HlsHead {
+    status: u16,
+    location: Option<str> = Option.None,
+    content_range: Option<str> = Option.None,
+    /// The body's length, when it is stated.
+    length: Option<u64> = Option.None,
+}
+
+/// What a wait for more of a body brought.
+priv enum HlsBytes { Some { data: Vec<u8> }, Quiet, End }
+
+/// One worker's connection and the answer being read from it. Every `hls_pipe` ends in one
+/// `HlsLine.close`.
+priv struct HlsPipe {
+    progress: Progress,
+    halt: Shared<Mutex<HlsHalt>>,
+    /// The job it works on, as `HlsHalt.jobs` numbers them.
+    job: u64,
+    tls: Option<http.TlsStream>,
+    /// Where the connection goes, and when its addresses were checked.
+    host: str,
+    checked: u64,
+    /// The last answer was read to its end, so another request may follow.
+    ready: bool,
+    /// The request was sent on a connection that had carried another, and `request` is what to send
+    /// again if that connection turns out to be closed.
+    reused: bool,
+    request: str,
+    rx: std.bytes.Bytes,
+    framing: http.BodyFraming,
+    left: u64,
+    chunks: http.ChunkedDecoder,
+    ended: bool,
+    keep: bool,
+}
+
+priv fn hls_pipe(progress: Progress, halt: Shared<Mutex<HlsHalt>>) -> HlsPipe {
+    HlsPipe {
+        progress: progress.share(), halt: halt.share(), job: 0, tls: .None, host: "", checked: 0, ready: false, reused: false,
+        request: "", rx: std.bytes.Bytes.new(), framing: http.BodyFraming.Empty, left: 0, chunks: http.ChunkedDecoder.new(),
+        ended: false, keep: false,
+    }
+}
+
+priv fn hls_pipe_stopped(p: HlsPipe) -> bool {
+    let job = p.job
+    p.progress.stopped() || p.halt.with_mutex { mut h => h.all || h.jobs.contains(job) }
+}
+
+priv fn hls_check_stop(p: HlsPipe) fails { PawketError } {
+    if hls_pipe_stopped(p) { fail PawketError.Storage { why: HLS_STOPPED } }
+}
+
+/// One request at a time to one host. `send` takes only links that `validate_url` has passed.
+priv service HlsLine {
+    fn send(mut p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) fails { PawketError };
+    /// None when nothing came within the wait.
+    fn head(mut p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError };
+    fn more(mut p: HlsPipe, wait_ns: u64) -> HlsBytes fails { PawketError };
+    /// Done with the answer. The connection stays when the answer was read to its end.
+    fn finish(mut p: HlsPipe);
+    fn close(move p: HlsPipe);
+}
+
+priv layer HlsLiveLine: HlsLine needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock } {
+    fn send(mut p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) fails { PawketError } { hls_link_send(mut p, url, range)? }
+    fn head(mut p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError } { hls_link_head(mut p, wait_ns)? }
+    fn more(mut p: HlsPipe, wait_ns: u64) -> HlsBytes fails { PawketError } { hls_link_more(mut p, wait_ns)? }
+    fn finish(mut p: HlsPipe) {
+        p.ready = p.ended && p.keep && p.rx.len() == 0
+        if !p.ready { hls_link_drop(mut p) }
+    }
+    fn close(move p: HlsPipe) {
+        let gone = move p
+        hls_link_drop(mut gone)
+        hls_pipe_release(move gone)
+    }
+}
+
+/// Lets go of a pipe whose connection is closed.
+priv fn hls_pipe_release(move p: HlsPipe) needs { http.Tls } {
+    let HlsPipe { progress, halt, tls, .. } = move p
+    if move tls is .Some(open) { http.Tls.close(move open) }
+    Shared.release_mutex(move halt)
+    Progress.release(move progress)
+}
+
+priv fn hls_link_drop(mut p: HlsPipe) needs { http.Tls } {
+    p.ready = false
+    if p.tls.take() is .Some(open) { http.Tls.close(move open) }
+}
+
+priv fn hls_link_send(mut p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock } fails { PawketError } {
+    let parsed = http.parse_url(url.text) ?? fail PawketError.InvalidUrl
+    if !(parsed.scheme is .Https) || parsed.port != 443 { fail PawketError.InvalidUrl }
+    let headers = "User-Agent: $USER_AGENT\r\nAccept-Encoding: identity\r\n"
+    if range is .Some(bytes) { headers.push("Range: bytes=${bytes.0}-${bytes.1}\r\n") }
+    let request = http.format_request_head(http.Method.Get, parsed, "*/*", headers, 0, true) ?? fail PawketError.InvalidUrl
+    let host = std.text.ascii_lower_str(parsed.host)
+    let fresh = std.sys.Clock.now() - p.checked < HLS_REUSE_NS
+    p.reused = p.ready && p.host == host && fresh
+    p.request = request
+    p.ended = false
+    if !p.reused { hls_link_dial(mut p, host)? }
+    p.ready = false
+    p.rx.clear()
+    try { hls_link_write(p)? } catch { e => {
+        // A server may close a connection it has kept for a while.
+        if !p.reused || hls_pipe_stopped(p) { fail e }
+        hls_link_again(mut p)?
+    } }
+}
+
+/// Sends the request once more, on a new connection.
+priv fn hls_link_again(mut p: HlsPipe) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock } fails { PawketError } {
+    p.reused = false
+    let host = p.host.clone()
+    hls_link_dial(mut p, host)?
+    p.ready = false
+    p.rx.clear()
+    hls_link_write(p)?
+}
+
+/// Opens a connection to `host`, whose addresses must all be public. IPv4 is the only kind Blood
+/// dials.
+priv fn hls_link_dial(mut p: HlsPipe, host: str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock } fails { PawketError } {
+    hls_link_drop(mut p)
+    hls_check_stop(p)?
+    let found: Vec<str> = if http.parse_ip(host) is .Some(_) { [host.clone()] } else {
+        try { http.HostLookup.resolve(host)? } catch {
+            http.FetchError.PrivateAddress { .. } => fail PawketError.BlockedAddress,
+            _ => fail PawketError.Network { why: "name lookup failed" },
+        }
+    }
+    for address in found { if !is_public_address(address) { fail PawketError.BlockedAddress } }
+    let end = std.sys.Clock.now() + HLS_CONNECT_NS
+    for address in found {
+        let .Some(http.Ip.V4 { addr }) = http.parse_ip(address) else { continue }
+        hls_check_stop(p)?
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        let left = end - now
+        let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let place = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), 443)
+        let fd = try { std.sys.Net.connect(place, .Some(wait))? } catch { _ => continue }
+        hls_link_secure(mut p, move fd, host, end)?
+        p.host = host.clone()
+        p.checked = now
+        return
+    }
+    fail PawketError.Network { why: "connection failed" }
+}
+
+priv fn hls_link_secure(mut p: HlsPipe, move fd: std.os.Fd, host: str, end: u64) needs { http.Tls, std.sys.Net, std.sys.Clock } fails { PawketError } {
+    let raw = std.os.into_raw(move fd)
+    let now = std.sys.Clock.now()
+    let left_ms = if now < end { (end - now) / 1_000_000 + 1 } else { 1 }
+    let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: left_ms }
+    let tls = try { http.Tls.connect_start(raw.to_u64(), config)? } catch { e => {
+        // The descriptor is still ours when this fails.
+        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+        fail network_error(e)
+    } }
+    let trouble: Option<PawketError> = .None
+    loop {
+        if hls_pipe_stopped(p) { trouble = .Some(PawketError.Storage { why: HLS_STOPPED }); break }
+        if std.sys.Clock.now() > end { trouble = .Some(PawketError.Network { why: "timed out" }); break }
+        let step = try { http.Tls.handshake_within(tls, .Some(HLS_LOOK_NS))? } catch { e => { trouble = .Some(network_error(e)); break } }
+        if step is .Some(_) { break }
+    }
+    if trouble is .Some(why) {
+        http.Tls.close(move tls)
+        fail why
+    }
+    if std.mem.replace(mut p.tls, .Some(move tls)) is .Some(old) { http.Tls.close(move old) }
+}
+
+priv fn hls_lost() -> PawketError { PawketError.Network { why: "connection lost" } }
+
+priv fn hls_link_write(p: HlsPipe) needs { http.Tls, std.sys.Clock } fails { PawketError } {
+    let .Some(tls) = p.tls else { fail hls_lost() }
+    let data: [u8] = p.request
+    let end = std.sys.Clock.now() + HLS_IDLE_NS
+    let done: u64 = 0
+    loop {
+        hls_check_stop(p)?
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "timed out" } }
+        // An empty write sends on what is still waiting.
+        let wrote = try { http.Tls.write_some_within(tls, data[done..], .Some(HLS_LOOK_NS))? } catch { e => fail network_error(e) }
+        let flushed = done == data.len
+        if wrote is .Some(n) {
+            if flushed { return }
+            done += n
+        }
+    }
+}
+
+/// More of the answer into `rx`: None when nothing came, false at the connection's end.
+priv fn hls_link_read(mut p: HlsPipe, wait_ns: u64) -> Option<bool> needs { http.Tls } fails { PawketError } {
+    let .Some(tls) = p.tls else { fail hls_lost() }
+    let got = try { http.Tls.read_within(tls, HLS_READ_BYTES, .Some(wait_ns))? } catch { e => fail network_error(e) }
+    let .Some(data) = got else { return .None }
+    p.rx.push_bytes(data)
+    .Some(data.len() > 0)
+}
+
+priv fn hls_link_head(mut p: HlsPipe, wait_ns: u64) -> Option<HlsHead> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock } fails { PawketError } {
+    loop {
+        if hls_head_end(p.rx.view_of()) is .Some(_) {
+            let head = http.parse_reply_head(p.rx.view_of(), false) ?? fail PawketError.Network { why: "the answer was malformed" }
+            p.rx.consume(head.body_start)
+            // "Continue" and the like come before the answer itself.
+            if head.status < 200 { continue }
+            return .Some(hls_link_begin(mut p, head))
+        }
+        if p.rx.len() > HLS_HEAD_LIMIT { fail PawketError.Network { why: "the answer was malformed" } }
+        let quiet = p.rx.len() == 0
+        let got: Option<bool> = try { hls_link_read(mut p, wait_ns)? } catch { e => { if p.reused && quiet { .Some(false) } else { fail e } } }
+        let .Some(open) = got else { return .None }
+        if !open {
+            if !p.reused || !quiet || hls_pipe_stopped(p) { fail hls_lost() }
+            hls_link_again(mut p)?
+        }
+    }
+}
+
+/// Where the blank line that ends a head is over.
+priv fn hls_head_end(rx: [u8]) -> Option<u64> {
+    for at in 3..rx.len {
+        if rx[at] == '\n' && rx[at - 1] == '\r' && rx[at - 2] == '\n' && rx[at - 3] == '\r' { return .Some(at + 1) }
+    }
+    .None
+}
+
+priv fn hls_link_begin(mut p: HlsPipe, head: http.ReplyHead) -> HlsHead {
+    p.framing = head.framing
+    p.chunks = http.ChunkedDecoder.new()
+    p.left = 0
+    p.ended = head.framing is .Empty
+    p.keep = head.minor == 1 && !std.text.ascii_lower_str(hls_header(head.headers, "connection") ?? "").contains("close")
+    let length: Option<u64> = .None
+    if head.framing is .Sized { len } {
+        length = .Some(len)
+        p.left = len
+        p.ended = len == 0
+    }
+    if head.framing is .UntilClose { p.keep = false }
+    HlsHead {
+        status: head.status, location: hls_header(head.headers, "location"),
+        content_range: hls_header(head.headers, "content-range"), length,
+    }
+}
+
+/// A header's value. `name` is in small letters.
+priv fn hls_header(headers: str, name: str) -> Option<str> {
+    for line in headers.split("\n") {
+        let colon = std.text.find(line, ":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].trim()) == name { return .Some(line[colon + 1..].trim()) }
+    }
+    .None
+}
+
+priv fn hls_link_more(mut p: HlsPipe, wait_ns: u64) -> HlsBytes needs { http.Tls } fails { PawketError } {
+    loop {
+        if p.ended { return .End }
+        if p.rx.len() > 0 {
+            let data = hls_link_take(mut p)?
+            if data.len() > 0 { return HlsBytes.Some { data } }
+            if p.ended { return .End }
+        }
+        let .Some(open) = hls_link_read(mut p, wait_ns)? else { return .Quiet }
+        if open { continue }
+        // Only a body without a stated length may end with the connection.
+        if !(p.framing is .UntilClose) { fail hls_lost() }
+        p.ended = true
+    }
+}
+
+/// The part of the body that has arrived.
+priv fn hls_link_take(mut p: HlsPipe) -> Vec<u8> fails { PawketError } {
+    let data: Vec<u8> = []
+    if p.framing is .Chunked {
+        let out = std.bytes.Bytes.new()
+        let used = try { p.chunks.feed_bounded(p.rx.view_of(), mut out, std.u64.MAX)? } catch { _ => fail PawketError.Network { why: "the answer was malformed" } }
+        p.rx.consume(used)
+        p.ended = p.chunks.is_done()
+        return (move out).into_vec()
+    }
+    let n = p.rx.len()
+    if p.framing is .Sized { .. } {
+        if n > p.left { n = p.left }
+        p.left -= n
+        p.ended = p.left == 0
+    }
+    data.push_bytes(p.rx.view_range(0, n))
+    p.rx.consume(n)
+    data
+}
+
+/// Where an answer came from in the end, and its start.
+priv struct HlsAnswer { url: std.url.Url, head: HlsHead }
+
+/// Asks for `start`, checking it and every redirect after it before anything is sent. The caller
+/// reads the body and calls `HlsLine.finish`.
+priv fn hls_ask(mut p: HlsPipe, start: std.url.Url, range: Option<(u64, u64)>) -> HlsAnswer needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let current = start.clone()
+    for hop in 0..HLS_MAX_REDIRECTS + 1 {
+        current = validate_url(current.text)?
+        HlsLine.send(mut p, current, range)?
+        let head = hls_await_head(mut p)?
+        let status = head.status
+        if status >= 300 && status < 400 {
+            HlsLine.finish(mut p)
+            if hop == HLS_MAX_REDIRECTS { break }
+            current = hls_join(current, head.location ?? fail PawketError.InvalidUrl)?
+            continue
+        }
+        if status < 200 || status > 299 {
+            HlsLine.finish(mut p)
+            if status == 429 { fail PawketError.RateLimited }
+            fail PawketError.Http { status }
+        }
+        return HlsAnswer { url: current, head }
+    }
+    fail PawketError.RedirectLimit
+}
+
+priv fn hls_await_head(mut p: HlsPipe) -> HlsHead needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let end = std.sys.Clock.now() + HLS_IDLE_NS
+    loop {
+        hls_check_stop(p)?
+        let head = HlsLine.head(mut p, HLS_LOOK_NS)?
+        if head is .Some(found) { return found.clone() }
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "timed out" } }
+    }
+}
+
+/// The next bytes of a body, or None at its end. Fails once nothing has come for `idle_ns`.
+priv fn hls_await_more(mut p: HlsPipe, idle_ns: u64) -> Option<Vec<u8>> needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let end = std.sys.Clock.now() + idle_ns
+    loop {
+        hls_check_stop(p)?
+        match HlsLine.more(mut p, if idle_ns < HLS_LOOK_NS { idle_ns } else { HLS_LOOK_NS })? {
+            HlsBytes.Some { data } => return .Some(data.clone()),
+            HlsBytes.End => return .None,
+            HlsBytes.Quiet => { if std.sys.Clock.now() > end { fail PawketError.Network { why: "the server stopped sending" } } },
+        }
+    }
+}
+
+/// Reads the rest of a small body into `data`, which may hold its start.
+priv fn hls_read_rest(mut p: HlsPipe, head: HlsHead, limit: u64, mut data: Vec<u8>) needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    if (head.length ?? 0) > limit { fail PawketError.TooLarge { limit } }
+    let end = std.sys.Clock.now() + HLS_SMALL_READ_NS
+    loop {
+        if data.len() > limit { fail PawketError.TooLarge { limit } }
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "the site took too long to answer" } }
+        let chunk = hls_await_more(mut p, HLS_IDLE_NS)? ?? break
+        data.push_bytes(chunk)
+    }
+    HlsLine.finish(mut p)
+}
+
+/// A whole small answer.
+priv fn hls_read_small(mut p: HlsPipe, url: std.url.Url, limit: u64) -> Vec<u8> needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let answer = hls_ask(mut p, url, .None)?
+    let data: Vec<u8> = []
+    hls_read_rest(mut p, answer.head, limit, mut data)?
+    data
+}
+
+test "hls link: headers and the end of a head are found" {
+    let head = "HTTP/1.1 206 Partial\r\nContent-Range: bytes 5-9/20\r\nLOCATION:  /x y \r\n\r\nbody"
+    assert hls_head_end(head) == .Some(head.len - 4)
+    assert hls_head_end("HTTP/1.1 200 OK\r\n\r") is .None
+    assert hls_head_end("") is .None
+    assert hls_header(head, "content-range") == .Some("bytes 5-9/20")
+    assert hls_header(head, "location") == .Some("/x y")
+    assert hls_header(head, "etag") is .None
+}
+
+/// A pipe that has received `text` and has no connection for more.
+priv fn hls_test_received(progress: Progress, halt: Shared<Mutex<HlsHalt>>, text: str) -> HlsPipe {
+    let p = hls_pipe(progress, halt)
+    p.rx.push_bytes(text)
+    p
+}
+
+/// What `hls_link_head` and `hls_link_more` make of an answer: its status, the body, how it ended
+/// and whether the connection may be used again.
+priv fn hls_test_answer_of(text: str) -> str needs { HlsOutside } {
+    let progress = Progress.new()
+    let halt = Shared.new_mutex(HlsHalt {})
+    let pipe = hls_test_received(progress, halt, text)
+    let told = provide { http.tls.Live, HlsLiveLine } { hls_test_read_through(mut pipe) }
+    provide { http.tls.Live } { hls_pipe_release(move pipe) }
+    Shared.release_mutex(move halt)
+    Progress.release(move progress)
+    told
+}
+
+priv fn hls_test_read_through(mut p: HlsPipe) -> str needs { HlsLine } {
+    let head = try { HlsLine.head(mut p, 1)? } catch { e => return e.message() }
+    let .Some(found) = head else { return "nothing" }
+    let told = "${found.status} "
+    loop {
+        let next: Result<HlsBytes, PawketError> = try HlsLine.more(mut p, 1)
+        match next {
+            .Ok(HlsBytes.Some { data }) => told.push(std.text.from_utf8_lossy(data)),
+            .Ok(HlsBytes.End) => { told.push(" end"); break },
+            .Ok(HlsBytes.Quiet) => { told.push(" quiet"); break },
+            .Err(_) => { told.push(" lost"); break },
+        }
+    }
+    HlsLine.finish(mut p)
+    if p.ready { told.push(", kept") }
+    told
+}
+
+test "hls link: answers of every framing are read, and kept only when whole" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public } {
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello") == "200 hello end, kept"
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") == "200  end, kept"
+        assert hls_test_answer_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 206 Partial\r\nContent-Length: 2\r\n\r\nok") == "206 ok end, kept"
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n") == "200 abcde end, kept"
+        // Closing afterwards, or more than was stated: not used again.
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 5\r\n\r\nhello") == "200 hello end"
+        assert hls_test_answer_of("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello") == "200 hello end"
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello, HTTP/1.1 200 OK") == "200 hello end"
+        // Cut short.
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello") == "200 hello lost"
+        assert hls_test_answer_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n") == "200 abc lost"
+        assert hls_test_answer_of("<html>\r\n\r\n").contains("malformed")
+    }
+}
+
+/// A name with one public and one private address.
+priv layer HlsTestLookup: http.HostLookup { fn resolve(host: str) -> Vec<str> fails { http.FetchError } { ["93.184.216.34", "10.0.0.7"] } }
+
+/// How a request to `link` fails before anything is sent.
+priv fn hls_test_send(link: str) -> str needs { HlsOutside } fails { std.Malformed } {
+    let url = std.url.parse(link)?
+    let progress = Progress.new()
+    let halt = Shared.new_mutex(HlsHalt {})
+    let pipe = hls_pipe(progress, halt)
+    let told = provide { http.tls.Live, HlsLiveLine } { hls_test_send_through(mut pipe, url) }
+    provide { http.tls.Live } { hls_pipe_release(move pipe) }
+    Shared.release_mutex(move halt)
+    Progress.release(move progress)
+    told
+}
+
+priv fn hls_test_send_through(mut p: HlsPipe, url: std.url.Url) -> str needs { HlsLine } {
+    try { HlsLine.send(mut p, url, .None)?; "sent" } catch { e => e.code().clone() }
+}
+
+test "hls link: a name with any private address is refused, and so is plain http" {
+    provide { std.sys.Host, HlsTestLookup, LinkPolicy.Public } {
+        assert hls_test_send("https://media.pawket-tests.com/v.m3u8")? == PawketError.BlockedAddress.code()
+        assert hls_test_send("https://127.0.0.1/v.m3u8")? == PawketError.BlockedAddress.code()
+        assert hls_test_send("http://media.pawket-tests.com/v.m3u8")? == PawketError.InvalidUrl.code()
+        assert hls_test_send("https://media.pawket-tests.com:8443/v.m3u8")? == PawketError.InvalidUrl.code()
+    }
+}

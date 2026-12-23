@@ -1,0 +1,118 @@
+/// Tests for youtube.blood, on made-up watch pages.
+namespace pawket_blood
+
+const YT_ID: str = "jNQXAC9IVRw"
+
+priv fn yt_source() -> std.url.Url fails { std.Malformed } { std.url.parse("https://www.youtube.com/watch?v=$YT_ID")? }
+
+test "recognises video links and rejects lookalike hosts and playlists" {
+    for url in [
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=anything", "https://m.youtube.com/shorts/jNQXAC9IVRw",
+        "https://youtu.be/jNQXAC9IVRw?t=7", "https://youtu.be/jNQXAC9IVRw/", "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw",
+        // Other parts of the query, however broken, don't matter.
+        "https://www.youtube.com/watch?list=%zz&&x&v=jNQXAC9IVR%77", "https://youtube.com/live/jNQXAC9IVRw/more",
+    ] {
+        std.test.assert_msg(youtube_video_id(std.url.parse(url)?) == Option.Some(YT_ID), url)
+    }
+    for url in [
+        "https://www.youtube.com/playlist?list=jNQXAC9IVRw", "https://www.youtube.com.evil.org/watch?v=jNQXAC9IVRw",
+        "https://www.youtube.com/watch?v=bad", "https://www.youtube.com/watch", "https://www.youtube.com/watch?v", "https://www.youtube.com/",
+        "https://www.youtube.com/watch?v=bad&v=jNQXAC9IVRw", "https://www.youtube.com/shorts", "https://m.youtu.be/jNQXAC9IVRw",
+        "https://youtu.be/jNQXAC9IVR%77", "https://www.youtube.com/watch?v=jNQXAC9IV%zz", "https://www.youtube.com//watch?v=jNQXAC9IVRw",
+    ] {
+        std.test.assert_msg(youtube_video_id(std.url.parse(url)?) is .None, url)
+    }
+}
+
+const YT_PLAYER: str = r#"<script>var ytInitialPlayerResponse = {
+    "playabilityStatus":{"status":"OK"},
+    "videoDetails":{"videoId":"jNQXAC9IVRw","title":"Fixture"},
+    "streamingData":{
+        "hlsManifestUrl":"https://manifest.googlevideo.com/hls",
+        "formats":[
+            {"itag":99,"mimeType":"video/mp4","signatureCipher":"unused"},
+            {"itag":98,"mimeType":"video/mp4","url":"https://r.googlevideo.com.evil.org/videoplayback"},
+            {"itag":97,"mimeType":"video/mp4","url":"https://r.googlevideo.com/videoplayback","drmFamilies":["WIDEVINE"]},
+            {"itag":96,"mimeType":"video/mp4","url":"https://r.googlevideo.com/other"},
+            {"itag":18,"mimeType":"video/mp4; codecs=\"avc1, mp4a\"","url":"https://r.googlevideo.com/videoplayback?mime=video%2Fmp4&sig=test","height":360}
+        ],
+        "adaptiveFormats":[
+            {"itag":137,"mimeType":"video/mp4","url":"https://r.googlevideo.com/videoplayback","height":1080},
+            {"itag":140,"mimeType":"audio/mp4","url":"https://r.googlevideo.com/videoplayback","bitrate":128000}
+        ]
+    }};</script>"#
+
+priv fn yt_ids(info: MediaInfo) -> str {
+    let ids: Vec<str> = Vec.new()
+    for f in info.formats { ids.push(f.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+test "extracts only clear, pinned, direct formats from player JSON" {
+    let player = yt_player_response(YT_PLAYER) ?? fail PawketError.Unsupported
+    let info = yt_parse_player(yt_source()?, YT_ID, player, true)?
+    assert info.title == "Fixture"
+    assert yt_ids(info) == "youtube-18 youtube-137 youtube-140 youtube-137-with-youtube-140"
+    assert info.formats[0].has_audio == Option.Some(true)
+    assert info.formats[1].has_audio == Option.Some(false)
+    assert info.formats[2].extension == "m4a"
+    assert info.unsupported.len() == 2
+    assert info.formats[3].has_audio == Option.Some(true)
+    assert info.formats[3].conversion == Option.Some(Conversion.Mp4)
+    assert info.formats[3].audio_source_url == Option.Some(info.formats[2].url.clone())
+    assert info.formats[1].label == Option.Some("1080p · no sound")
+    assert info.formats[2].label == Option.Some("Audio · 128 kbps")
+    assert info.formats[3].label == Option.Some("1080p · with sound")
+    convert_add_formats(mut info, Encoders {})
+    let all = " ${yt_ids(info)} "
+    assert all.contains(" youtube-140-as-mp3 ")
+    assert !all.contains(" youtube-137-as-mp3 ")
+}
+
+const YT_LISTED: str = r#"<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},
+    "videoDetails":{"videoId":"jNQXAC9IVRw","title":"Sample","lengthSeconds":"42"},
+    "streamingData":{"adaptiveFormats":[
+        {"itag":137,"mimeType":"video/mp4","height":1080},
+        {"itag":140,"mimeType":"audio/mp4","bitrate":128000}]}};</script>"#
+
+priv fn yt_listed(page: str) -> Option<MediaInfo> fails { PawketError, std.Malformed } {
+    let player = yt_player_response(page) ?? fail PawketError.Unsupported
+    yt_catalog(yt_source()?, YT_ID, YtdlpAbilities { merge: true }, player)
+}
+
+test "the catalog uses track metadata and leaves streams for later" {
+    let info = yt_listed(YT_LISTED)? ?? fail PawketError.Unsupported
+    assert " ${yt_ids(info)} ".contains(" ytdlp-1080p ")
+    for f in info.formats {
+        assert f.url == yt_source()?.text
+        assert f.duration_ms == Option.Some(42_000)
+    }
+    assert info.provider == "ytdlp"
+    assert yt_listed(YT_LISTED.replace("OK", "LOGIN_REQUIRED"))? is .None
+    assert yt_listed(YT_LISTED.replace(YT_ID, "another-id"))? is .None
+    assert yt_listed(YT_LISTED.replace("adaptiveFormats", "unknown"))? is .None
+}
+
+test "best files come first, few of each, and repeats are left out" {
+    let entries: Vec<str> = Vec.new()
+    for n in 0..200 {
+        entries.push("{\"itag\":${n % 150},\"mimeType\":\"video/${if n % 2 == 0 { "webm" } else { "mp4" }}\",\"url\":\"https://r.googlevideo.com/videoplayback\",\"height\":${100 * (n % 20 / 2)}}")
+    }
+    let page = r#"<script>a()</script><script>window["ytInitialPlayerResponse"] = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"jNQXAC9IVRw","title":"  "},"streamingData":{"formats":[1,ENTRIES]}}; var more = {</script>"#
+    let player = yt_player_response(page.replace("ENTRIES", std.text.join(entries, ","))) ?? fail PawketError.Unsupported
+    let info = yt_parse_player(yt_source()?, YT_ID, player, false)?
+    assert yt_ids(info) == "youtube-19 youtube-39 youtube-59 youtube-79 youtube-99 youtube-119 youtube-18 youtube-38"
+    assert info.title == "YouTube jNQXAC9IVRw"
+    assert info.unsupported.len() == 1
+}
+
+test "pages without a player are refused" {
+    for page in [
+        "", "<script>", "<script>var ytInitialPlayerResponse</script>", "<script>var ytInitialPlayerResponse = </script>", "<script>var ytInitialPlayerResponse = {</script>",
+        "<script>var ytInitialPlayerResponse = null;</script>", "<script>var ytInitialPlayerResponse = {\"playabilityStatus\":{}};</script>", "var ytInitialPlayerResponse = {\"playabilityStatus\":{\"status\":\"OK\"}}",
+        "<script>var ytInitialPlayerResponse = ${"[".repeat(100_000)}</script>",
+    ] {
+        std.test.assert_msg(yt_player_response(page) is .None, page[0..std.num.min(page.len, 90)])
+    }
+    assert yt_player_response("<script>var ytInitialPlayerResponse={\"playabilityStatus\":{\"status\":\"ERROR\"}}</script>") is .Some(_)
+}

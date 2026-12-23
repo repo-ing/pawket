@@ -1,0 +1,205 @@
+/// The `token` and the signature that X's embed widget adds to its look-ups. Since 2026-12-18 X
+/// answers 403 without the signature. Both are made up from the post ID alone: there is no key, login
+/// or cookie in them. Worked out by the react-tweet project (MIT, vercel/react-tweet#229); X can
+/// change it at any time.
+namespace pawket_blood
+
+/// The page the widget runs on, which X expects in the `Origin` header.
+const X_EMBED_ORIGIN: str = "https://platform.twitter.com"
+const X_DIGITS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// The `token` parameter X's own embed script sends:
+/// `((id / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "")`.
+priv fn x_syndication_token(post_id: str) -> str {
+    let value = (std.num.parse_f64(post_id) ?? 0.0) / 1e15 * std.f64.PI
+    x_radix36(value).replace("0", "").replace(".", "")
+}
+
+/// JavaScript's `Number.prototype.toString(36)` for finite non-negative values below 2^53, ported
+/// from V8's `DoubleToRadixCString`, which emits the shortest digit string that still identifies the
+/// double.
+priv fn x_radix36(value: f64) -> str {
+    let integer = std.f64.floor(value)
+    let fraction = value - integer
+    // Half the way to the next double, and never zero.
+    let above = std.f64.from_bits(std.f64.to_bits(value) + 1)
+    let delta = 0.5 * (above - value)
+    let least = std.f64.from_bits(1)
+    if delta < least { delta = least }
+    // Each digit's value, 0 to 35.
+    let digits: Vec<u8> = Vec.new()
+    if fraction >= delta {
+        loop {
+            fraction *= 36.0
+            delta *= 36.0
+            let digit = fraction.to_u8()
+            digits.push(digit)
+            fraction -= digit.to_f64()
+            let rounds_up = fraction > 0.5 || (fraction == 0.5 && digit % 2 == 1)
+            if rounds_up && fraction + delta > 1.0 {
+                if !x_round_up(mut digits) { integer += 1.0 }
+                break
+            }
+            if fraction < delta { break }
+        }
+    }
+    let text = x_integer36(integer.to_u64())
+    if digits.len() > 0 {
+        text.push(".")
+        for d in digits { text.push_byte(X_DIGITS[d.to_u64()]) }
+    }
+    text
+}
+
+/// Adds one to the last digit, carrying; false when every digit was the highest and all are gone.
+priv fn x_round_up(mut digits: Vec<u8>) -> bool {
+    while digits.try_pop() is .Some(last) {
+        if last < 35 {
+            digits.push(last + 1)
+            return true
+        }
+    }
+    false
+}
+
+priv fn x_integer36(value: u64) -> str {
+    let backwards: Vec<u8> = Vec.new()
+    let rest = value
+    loop {
+        backwards.push(X_DIGITS[rest % 36])
+        rest /= 36
+        if rest == 0 { break }
+    }
+    let text = ""
+    for i in 0..backwards.len() { text.push_byte(backwards[backwards.len() - 1 - i]) }
+    text
+}
+
+/// The extra query parameters, in the order the widget sends them.
+priv fn x_signature(post_id: str) -> Vec<(str, str)> {
+    let id = std.num.parse_f64(post_id) ?? 0.0
+    let numbers = x_numbers(post_id)
+    let parameters: Vec<(str, str)> = Vec.new()
+    // The widget draws its limit again on every pass, so this must too.
+    while parameters.len().to_f64() < numbers.between(4.0, 10.0) {
+        let drawn = x_radix36(numbers.next())
+        let name = drawn[std.num.min(2, drawn.len)..std.num.min(8, drawn.len)].clone()
+        let product = x_javascript_number(id * numbers.byte())
+        let keep = numbers.between(7.0, 15.0).to_u64()
+        let raw: [u8] = product
+        // The last `keep` characters up to an exponent, backwards and without zeros.
+        let from = if raw.len > keep { raw.len - keep } else { 0u64 }
+        let end = std.bytes.find_byte(raw, from, raw.len, 'e')
+        let reversed = ""
+        while end > from {
+            end -= 1
+            if raw[end] != '0' { reversed.push_byte(raw[end]) }
+        }
+        if reversed.ends_with(".") { reversed.push("0") }
+        let value = (std.num.parse_f64(reversed) ?? 0.0) * std.f64.PI
+        let coded = x_radix36(value)
+        // It has at most one point.
+        parameters.push((name, coded.replace(".", "8")))
+    }
+    parameters
+}
+
+/// JavaScript's `String(value)` for a whole, non-negative number.
+priv fn x_javascript_number(value: f64) -> str {
+    let short = ""
+    short.push_f64_shortest_compact(value)
+    // Blood may write the number with a point and an exponent: take it apart into plain digits.
+    let mark = short.find("e") ?? short.len
+    let power = 0u64
+    if mark < short.len {
+        let exponent: view str = short[mark + 1..short.len]
+        power = std.num.parse_u64(exponent) ?? 0
+    }
+    let digits = ""
+    let whole = short.find(".") ?? mark
+    digits.push(short[0..whole])
+    if whole < mark { digits.push(short[whole + 1..mark]) }
+    // The number is `digits` with its point after `places` of them.
+    let places = whole + power
+    if places <= 21 {
+        while digits.len < places { digits.push("0") }
+        return digits[0..places].clone()
+    }
+    let end = digits.len
+    let raw: [u8] = digits
+    while end > 1 && raw[end - 1] == '0' { end -= 1 }
+    let rest = if end > 1 { ".${digits[1..end]}" } else { "" }
+    "${digits[0..1]}${rest}e+${places - 1}"
+}
+
+/// The widget's random numbers, which start from the post ID and so are the same every time: the
+/// "mulberry32" generator, in 32-bit arithmetic.
+priv struct XNumbers { state: u32 }
+
+@overflow(wrap)
+priv fn x_numbers(post_id: str) -> XNumbers {
+    let seed = 9u32
+    let raw: [u8] = post_id
+    for b in raw { seed = (seed ^ b.to_u32()) * 387_420_489 }
+    XNumbers { state: seed ^ (seed >> 9) }
+}
+
+/// From 0 up to, but not including, 1.
+@overflow(wrap)
+priv fn XNumbers.next(mut n: XNumbers) -> f64 {
+    n.state = n.state + 0x6d2b_79f5
+    let mixed = n.state
+    mixed = (mixed ^ (mixed >> 15)) * (mixed | 1)
+    mixed = mixed ^ (mixed + (mixed ^ (mixed >> 7)) * (mixed | 61))
+    (mixed ^ (mixed >> 14)).to_f64() / 4_294_967_296.0
+}
+
+priv fn XNumbers.byte(mut n: XNumbers) -> f64 { std.f64.floor(n.next() * 256.0) }
+
+/// From `low` to `high`, to two decimals.
+priv fn XNumbers.between(mut n: XNumbers, low: f64, high: f64) -> f64 {
+    let value = n.byte() * (high - low) / 255.0 + low
+    std.f64.round(value * 100.0) / 100.0
+}
+
+test "the token matches JavaScript's radix formatting" {
+    // Expected strings were produced by JavaScript (V8) on 2026-11-06.
+    assert x_radix36(0.5) == "0.i"
+    assert x_radix36(35.0) == "z"
+    assert x_radix36(36.0) == "10"
+    assert x_radix36(0.1) == "0.3lllllllllm"
+    assert x_radix36(std.f64.PI) == "3.53i5ab8p5f"
+    assert x_syndication_token("20") == "6dq1a2xwd93"
+    assert x_syndication_token("1585341984679469056") == "3uchycv2wqc"
+    assert x_syndication_token("2088592754830184499") == "529i9x5bgkk"
+    assert x_syndication_token("479307198901026816") == "15tsd7r7sczh"
+}
+
+test "whole numbers are written as JavaScript writes them" {
+    assert x_javascript_number(0.0) == "0"
+    assert x_javascript_number(5100.0) == "5100"
+    assert x_javascript_number(9007199254740993.0) == "9007199254740992"
+    assert x_javascript_number(1e20) == "100000000000000000000"
+    assert x_javascript_number(123456789012345680000.0) == "123456789012345680000"
+    assert x_javascript_number(1e21) == "1e+21"
+    assert x_javascript_number(4.7e21) == "4.7e+21"
+    assert x_javascript_number(4703919738795936000000.0) == "4.703919738795936e+21"
+}
+
+priv fn x_signed(id: str) -> str {
+    let text = ""
+    for pair in x_signature(id) {
+        if text.len > 0 { text.push("&") }
+        text.push("${pair.0}=${pair.1}")
+    }
+    text
+}
+
+test "the signature matches the widget" {
+    // Expected values were produced by JavaScript (V8) on 2026-12-22, when 190,913 random IDs gave
+    // the same answer in both.
+    assert x_signed("20") == "ze8mfk=k88uky2gg23&j1ghe1=l489jzjbkh2l&pyx60j=68a70akmheav&cs3zr6=p84s16ahxl7f&fakayn=21k8d1xsh8oz&04bfdv=268jflo5t1gs&vntql1=2f8yq440qrk8"
+    assert x_signed("1546621080298835970") == "gu8gfg=ije8wf72s7z&fjsq67=1hu8d20lqo32&7iiwqp=12v27a68ef7p&7510al=b684gisnyxfb&r4qigz=373r8dvotvph&8el0ix=l8z878r91c49&0ccu3o=3hvnhr8gnpag&f3k5i1=2976tlxz86e4"
+    // Long enough that JavaScript writes the products as "4.7e+21".
+    assert x_signed("18446744073709551615") == "vazdz3=1c98atr7eomc&gn12mp=cz8z88y15x3f&4j6ywt=udr5zn8s97eh&lepv6z=mj7t84fk4ema&ckx6nr=105fy8tvz7fee&sslk9w=1168bgqk10xm&sn6o39=bua8ohfcbfcv&xhofvm=ngx1r3898vjd"
+}

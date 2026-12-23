@@ -1,0 +1,195 @@
+namespace pawket_blood
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let c = try { read_command_line()? } catch { usage => return cli.report(move usage) }
+    let around = Surroundings.read()
+    let wrong: Option<str> = provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { MozillaRoots, http.DnsLookup, PublicOnly, LinkPolicy.Public } {
+            try { run(c, around)?; Option.None } catch { e => Option.Some(e.message) }
+        }
+    }
+    match wrong { .Some(why) => { std.sys.Stdio.eprintln("Error: $why"); 1 }, .None => 0 }
+}
+
+/// An option that wasn't given takes its variable's value.
+priv fn from_env(mut option: Option<str>, name: str) needs { std.sys.Env } {
+    if option is .None { option = std.sys.Env.var(name) }
+}
+
+priv fn read_command_line() -> Cli needs { std.sys.Env } fails { cli.Usage } {
+    let c = cli.parse_versioned<Cli>("pawket", "pawket 0.5.0", cli_globals_first(std.os.args()))?
+    from_env(mut c.ffmpeg, "PAWKET_FFMPEG")
+    from_env(mut c.ytdlp, "PAWKET_YTDLP")
+    from_env(mut c.cookies_from_browser, "PAWKET_COOKIES_FROM_BROWSER")
+    from_env(mut c.cookies, "PAWKET_COOKIES")
+    from_env(mut c.whisper, "PAWKET_WHISPER")
+    from_env(mut c.whisper_model, "PAWKET_WHISPER_MODEL")
+    from_env(mut c.ytdlp_dir, "PAWKET_YTDLP_DIR")
+    from_env(mut c.ytdlp_releases, "PAWKET_YTDLP_RELEASES")
+    c.youtube_preview = setup_switch(c.youtube_preview, "PAWKET_YOUTUBE_PREVIEW", "--youtube-preview")?
+    c.no_detect = setup_switch(c.no_detect, "PAWKET_NO_DETECT", "--no-detect")?
+    c.no_ytdlp_update = setup_switch(c.no_ytdlp_update, "PAWKET_NO_YTDLP_UPDATE", "--no-yt-dlp-update")?
+    if c.cookies is .Some(_) && c.cookies_from_browser is .Some(_) {
+        fail cli.refuse("error: the argument '--cookies <COOKIES>' cannot be used with '--cookies-from-browser <COOKIES_FROM_BROWSER>'\n\nFor more information, try '--help'.\n")
+    }
+    if c.ytdlp_releases is .Some(mirror) { c.ytdlp_releases = Option.Some(releases_url(mirror)?) }
+    match c.command {
+        Command.Ingest { url, manifest, lang, max_frames, .. } => ingest_rules(url, manifest, lang, max_frames)?,
+        Command.Serve { host, .. } => { let _ = host_address(host)? },
+        _ => (),
+    }
+    c
+}
+
+priv const MORE: str = "\n\nFor more information, try '--help'.\n"
+
+/// A releases mirror must use HTTPS, except on this computer.
+priv fn releases_url(value: str) -> str fails { cli.Usage } {
+    let wrong = "error: invalid value '$value' for '--yt-dlp-releases <YTDLP_RELEASES>': "
+    let url = std.url.parse(value) ?? fail cli.refuse("${wrong}not a full address$MORE")
+    let here = url.host == "127.0.0.1" || url.host == "localhost" || url.host == "::1" || url.host == "[::1]"
+    if url.scheme != "https" && !(url.scheme == "http" && here) { fail cli.refuse("${wrong}use an https:// address$MORE") }
+    if url.text.ends_with("/") { url.text } else { "${url.text}/" }
+}
+
+/// `ingest` reads either a link or an earlier ingest, and an earlier one was already read in its language.
+priv fn ingest_rules(url: Option<str>, manifest: Option<str>, lang: Option<str>, max_frames: Option<u32>) fails { cli.Usage } {
+    let usage = "\n\nUsage: pawket ingest"
+    if manifest is .None {
+        if url is .None { fail cli.refuse("error: the following required arguments were not provided:\n  <URL>$usage <URL>$MORE") }
+        return
+    }
+    if url is .Some(_) { fail cli.refuse("error: the argument '[URL]' cannot be used with '--manifest <FILE>'$usage <URL>$MORE") }
+    let other = if lang is .Some(_) { "--lang <LANG>" } else if max_frames is .Some(_) { "--max-frames <N>" } else { return }
+    fail cli.refuse("error: the argument '--manifest <FILE>' cannot be used with '$other'$usage --manifest <FILE> [URL]$MORE")
+}
+
+priv fn host_address(host: str) -> std.sys.IpAddr fails { cli.Usage } {
+    std.sys.IpAddr.parse(host) ?? fail cli.refuse("error: invalid value '$host' for '--host <HOST>': invalid IP address syntax$MORE")
+}
+
+priv fn print_pretty(json: str) needs { std.sys.Stdio } fails { PawketError } {
+    std.sys.Stdio.write_out("${std.json.format_pretty(json) ?? json.clone()}\n") ?? fail PawketError.Storage { why: "couldn’t write the answer" }
+}
+
+/// What a command that failed says.
+priv struct CommandProblem { message: str }
+priv fn command_problem(e: PawketError) -> CommandProblem { CommandProblem { message: e.message() } }
+
+priv fn run(c: Cli, around: Surroundings) needs { Machine, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { CommandProblem } {
+    let ready = try { setup(c, around)? } catch { e => fail command_problem(e) }
+    match c.command {
+        Command.Serve { host, port, output, assets, open } => {
+            let address = try { host_address(host)? } catch { _ => {
+                Ready.release(move ready)
+                fail CommandProblem { message: "invalid IP address" }
+            } }
+            let Ready { engine, lines, updater, checks: _ } = move ready
+            for line in lines { std.sys.Stdio.eprintln(line) }
+            try { server_run(move engine, move updater, address, port, output, assets, open)? } catch { e => fail CommandProblem { message: e.message } }
+        },
+        Command.Mcp { output, allow_sites, read_only, max_saves, max_session_mb, max_batch, max_speech_minutes } => {
+            let policy = try { Policy.new(allow_sites, read_only, max_saves, max_session_mb, max_batch)? } catch { e => {
+                Ready.release(move ready)
+                fail CommandProblem { message: e.message }
+            } }
+            let Ready { engine, lines: _, updater, checks: _ } = move ready
+            try { mcp_run(move engine, output, Policy.with_max_speech_minutes(move policy, max_speech_minutes), move updater)? } catch { e => fail CommandProblem { message: e.why } }
+        },
+        Command.Ingest { url, output, manifest, lang, max_frames, from_ms, max_speech_minutes } => {
+            let request = IngestRequest { url: url.clone(), manifest: manifest.clone(), lang: lang.clone(), max_frames, from_ms }
+            run_ingest(move ready, request, output, max_speech_minutes)?
+        },
+        _ => {
+            defer Ready.release(move ready)
+            let progress = Progress.new()
+            defer Progress.release(move progress)
+            let wrong: Option<PawketError> = try { run_command(c, ready, progress)?; Option.None } catch { e => Option.Some(e) }
+            let why = wrong ?? return
+            forget_checks(ready.checks, ready.engine)
+            fail command_problem(why)
+        },
+    }
+}
+
+/// The failure may be yt-dlp's or FFmpeg's: ask them again next time.
+priv fn forget_checks(checks: Option<YtdlpChecks>, engine: Engine) needs { std.sys.Fs } {
+    if checks is .Some(kept) {
+        if engine.ytdlp_executable() is .Some(path) { kept.forget(path) }
+        if engine.ffmpeg_executable() is .Some(path) { kept.forget(path) }
+    }
+}
+
+priv fn run_command(c: Cli, ready: Ready, progress: Progress) needs { Machine, std.sys.Stdio } fails { PawketError } {
+    match c.command {
+        Command.Inspect { url } => {
+            let info = ytdlp_update_with_newer_if_needed(ready.engine, ready.updater, progress) { try ready.engine.inspect(url, progress) }?
+            print_pretty(std.json.encode(info.public()))?
+        },
+        Command.Get { url, output, format } => {
+            let saved = ytdlp_update_with_newer_if_needed(ready.engine, ready.updater, progress) { try ready.engine.download(url, output, format, progress) }?
+            print_pretty(std.json.encode(saved))?
+        },
+        _ => print_pretty(server_capabilities(ready.engine).encode())?,
+    }
+}
+
+priv fn run_ingest(move ready: Ready, request: IngestRequest, output: str, minutes: u32) needs { Machine, std.sys.Stdio, std.sys.Signals } fails { CommandProblem } {
+    let Ready { engine, lines: _, updater, checks } = move ready
+    let agent = Agent.with_updater(Agent.new(move engine, output, Policy.with_max_speech_minutes(Policy {}, minutes)), move updater)
+    defer Agent.release(move agent)
+    try {
+        if request.url is .Some(_) { std.sys.Fs.make_dir_all(output)? }
+        agent.output = std.sys.Fs.resolve(output)?
+    } catch { e => fail CommandProblem { message: e.kind.message() } }
+    // Whisper runs in a process group of its own, so Ctrl+C doesn't reach it. The signals are watched
+    // here, before the work starts, and one tells the work to stop and clean up.
+    let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch { e => fail CommandProblem { message: e.kind.message() } }
+    defer { std.sys.SignalWatcher.close(move watcher) ?? {} }
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let finished = JobSignal.new()
+    defer JobSignal.release(move finished)
+    let stopped = false
+    let done: Result<Ingest, AgentError> = scope {
+        let work = fork {
+            defer finished.set()
+            try agent.ingest(request, progress)
+        }
+        while !finished.wait(20) {
+            if !stopped && (std.sys.Signals.try_recv(watcher) ?? Option.None) is .Some(_) {
+                stopped = true
+                progress.cancel()
+            }
+        }
+        std.tasks.Task.join_ok(move work)
+    }
+    if stopped { fail CommandProblem { message: "Stopped." } }
+    match done {
+        .Ok(found) => try { print_pretty(std.json.encode(found))? } catch { e => fail command_problem(e) },
+        .Err(e) => {
+            forget_checks(checks, agent.engine)
+            fail CommandProblem { message: e.message }
+        },
+    }
+}
+
+priv fn ingest_allowed(url: Option<str>, manifest: Option<str>, lang: Option<str>) -> bool {
+    try { ingest_rules(url, manifest, lang, Option.None)?; true } catch { _ => false }
+}
+
+test "an ingest reads a link or an earlier ingest" {
+    let link = Option.Some("https://a.com")
+    let earlier = Option.Some("a.json")
+    assert ingest_allowed(link, Option.None, Option.Some("en")) && ingest_allowed(Option.None, earlier, Option.None)
+    assert !ingest_allowed(Option.None, Option.None, Option.None) && !ingest_allowed(link, earlier, Option.None)
+    assert !ingest_allowed(Option.None, earlier, Option.Some("en"))
+}
+
+priv fn mirror_read(value: str) -> str { try { releases_url(value)? } catch { _ => "refused" } }
+
+test "a releases mirror is https, or on this computer" {
+    assert mirror_read("https://mirror.example/yt") == "https://mirror.example/yt/"
+    assert mirror_read("http://127.0.0.1:8080/") == "http://127.0.0.1:8080/"
+    assert mirror_read("http://mirror.example/") == "refused" && mirror_read("ftp://127.0.0.1/") == "refused" && mirror_read("mirror") == "refused"
+}

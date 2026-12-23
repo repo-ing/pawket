@@ -1,0 +1,165 @@
+/// Reading a link through several routes. Pawket prefers their answers in a fixed order, so the
+/// answer for a link is the one that order gives. What was learned only decides when a later route
+/// starts: at once, alongside the routes ahead of it, or only after they have failed.
+namespace pawket_blood
+
+/// What one route made of a link.
+pub enum RouteAnswer {
+    Media { info: MediaInfo },
+    /// yt-dlp's generic page scan; Pawket's own scan beats it when it works.
+    Generic { info: MediaInfo },
+    /// The route didn't apply after all, e.g. a ".mp4" link served a page.
+    Declined,
+    Trouble { error: PawketError },
+}
+
+priv struct RouteTried { index: u64, answer: RouteAnswer, seconds: f64 }
+
+/// The routes worth trying for a link, in Pawket's order of preference, and the site its learning
+/// is filed under.
+priv struct RoutePlan { source: std.url.Url, site: str, routes: Vec<Route>, x_post: Option<str> = Option.None }
+
+/// Asks one route of a plan. A service, so that tests can answer in place of real sites.
+priv shareable service RouteAsker { fn ask(e: Engine, plan: RoutePlan, index: u64, stop: Progress) -> RouteAnswer; }
+
+/// Runs routes `0..starts.len` and gives every one that finished, in finishing order, up to the
+/// first whose answer wins. Routes flagged in `starts` begin at once, the others when every route
+/// ahead has failed. Routes still at work when an answer wins are stopped.
+priv fn in_preference_order(e: Engine, plan: RoutePlan, starts: [bool], progress: Progress) -> (Option<u64>, Vec<RouteTried>)
+    needs { RouteAsker, std.tasks.Tasks, std.sys.Clock } {
+    let stop = Progress.new()
+    defer Progress.release(move stop)
+    let done: std.sync.Channel<RouteTried> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move done)
+    let tried: Vec<RouteTried> = []
+    let winner: Option<u64> = Option.None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let begun: Vec<bool> = []
+        for i in 0..starts.len {
+            begun.push(starts[i])
+            if starts[i] { tasks.push_linear(fork { run_route(e, plan, i, stop, done) }) }
+        }
+        for current in 0..starts.len {
+            if !begun[current] { tasks.push_linear(fork { run_route(e, plan, current, stop, done) }) }
+            while !tried.any({ t => t.index == current }) && !progress.stopped() {
+                match done.recv_timeout(100_000_000) { .Ok(t) => tried.push(t), .Err(_) => () }
+            }
+            if progress.stopped() { break }
+            if tried.any({ t => t.index == current && t.answer is .Media { .. } }) { winner = Option.Some(current); break }
+        }
+        stop.cancel()
+        std.tasks.scope_token().cancel()
+        tasks.drain_with({ move t => { std.tasks.Task.join_ok(move t) } })
+    }
+    (winner, tried)
+}
+
+priv fn run_route(e: Engine, plan: RoutePlan, index: u64, stop: Progress, done: std.sync.Channel<RouteTried>) needs { RouteAsker, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let answer = RouteAsker.ask(e, plan, index, stop)
+    let seconds = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+    let _ = done.try_send(RouteTried { index, answer, seconds })
+}
+
+/// Errors that say something about the route rather than the link, the user's settings or the
+/// disk. A private video fails every route equally.
+priv fn counts_against_route(e: PawketError) -> bool {
+    match e {
+        PawketError.InvalidUrl | PawketError.BlockedAddress | PawketError.ProxyUnsupported | PawketError.TooLarge { .. }
+            | PawketError.ConverterUnavailable | PawketError.ConversionFailed | PawketError.Storage { .. } | PawketError.CookiesUnavailable { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn error_of(errors: [(Route, PawketError)], wanted: Route) -> Option<PawketError> {
+    for (r, e) in errors { if r == wanted { return Option.Some(e.clone()) } }
+    Option.None
+}
+
+/// The error to show when every route failed: an X post reports its own reader's reason; otherwise
+/// yt-dlp's reason wins unless it simply didn't recognise the link.
+priv fn best_error(errors: [(Route, PawketError)]) -> PawketError {
+    if error_of(errors, Route.XNative) is .Some(e) { return e.clone() }
+    let ytdlp = error_of(errors, Route.Ytdlp)
+    if ytdlp is .Some(e) { if !(e is .Unsupported) { return e.clone() } }
+    if error_of(errors, Route.PageNative) is .Some(e) { return e.clone() }
+    if ytdlp is .Some(e) { return e.clone() }
+    if errors.len > 0 { errors[0].1.clone() } else { PawketError.Unsupported }
+}
+
+priv fn skips_direct_audio(format_id: str, direct_rate: f64) -> bool { format_id == "ytdlp-quick-mp3" && direct_rate < 0.25 }
+
+// Tests with made-up routes: "100:first 10:" is one that answers after 100 ms, then one that
+// gives up after 10.
+
+priv fn fake_route(site: str, index: u64) -> (i64, str) {
+    let at = 0u64
+    for one in site.split(" ") {
+        let colon = one.find(":") ?? 0
+        if at == index { return (std.text.parse_i64(one[0..colon]) ?? 0, one[colon + 1..one.len].clone()) }
+        at += 1
+    }
+    (0, "")
+}
+
+priv layer FakeRoutes: RouteAsker needs { std.sys.Clock } {
+    fn ask(_e: Engine, plan: RoutePlan, index: u64, stop: Progress) -> RouteAnswer {
+        let (delay, title) = fake_route(plan.site, index)
+        for _ in 0..delay / 5 { if stop.stopped() { return RouteAnswer.Declined }; std.sys.Clock.sleep(std.time.millis(5)) }
+        if title.len == 0 { RouteAnswer.Declined } else { RouteAnswer.Media { info: MediaInfo { source_url: "", title } } }
+    }
+}
+
+/// The title that won, the routes that finished in finishing order, and how long it took.
+priv fn fake_order(starts: [bool], site: str) -> (str, Vec<u64>, u64) needs { RouteAsker, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let plan = RoutePlan { source: std.url.parse("https://example.com/") ?? return ("", [], 0), site: site.clone(), routes: [] }
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let t0 = std.sys.Clock.now()
+    let (winner, tried) = in_preference_order(e, plan, starts, progress)
+    let took = (std.sys.Clock.now() - t0) / 1_000_000
+    let order: Vec<u64> = []
+    for t in tried { order.push(t.index) }
+    (match winner { .Some(i) => fake_route(site, i).1, .None => "" }, order, took)
+}
+
+test "without a head start later routes wait and may never run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeRoutes } {
+        let (a, ran, _) = fake_order([true, false], "100:first 10:second")
+        assert a == "first" && ran == [0]
+        let (b, both, _) = fake_order([true, false], "100: 10:second")
+        assert b == "second" && both == [0, 1]
+    }
+}
+
+test "a head start never changes which answer wins, and saves the wait when the first route fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeRoutes } {
+        let (a, ran, _) = fake_order([true, true], "200:first 10:second")
+        assert a == "first" && ran == [1, 0]
+        let (b, _, together) = fake_order([true, true], "400: 400:second")
+        assert b == "second" && together < 750
+        // An early route that isn't needed is stopped.
+        let (c, only, quick) = fake_order([true, true], "10:first 5000:second")
+        assert c == "first" && only == [0] && quick < 1_000
+    }
+}
+
+test "the error shown follows the old rules" {
+    let gone = PawketError.SourceUnavailable { why: "gone" }
+    assert best_error([(Route.Ytdlp, PawketError.Unsupported), (Route.XNative, gone)]) is .SourceUnavailable { .. }
+    assert best_error([(Route.Ytdlp, PawketError.RateLimited), (Route.PageNative, PawketError.Unsupported)]) is .RateLimited
+    assert best_error([(Route.Ytdlp, PawketError.Unsupported), (Route.PageNative, PawketError.Http { status: 404 })]) is .Http { .. }
+}
+
+test "link and setup problems do not count against a route" {
+    assert !counts_against_route(PawketError.BlockedAddress) && !counts_against_route(PawketError.Storage { why: "disk full" })
+    assert counts_against_route(PawketError.RateLimited) && counts_against_route(PawketError.Network { why: "timeout" })
+}
+
+test "only a quick MP3 skips a direct audio client that rarely works" {
+    assert skips_direct_audio("ytdlp-quick-mp3", 0.1) && !skips_direct_audio("ytdlp-quick-mp3", 0.8)
+    assert !skips_direct_audio("ytdlp-quick-original", 0.0)
+}

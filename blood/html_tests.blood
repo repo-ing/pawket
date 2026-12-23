@@ -1,0 +1,108 @@
+/// Tests for html.blood: how tags, text and broken markup are read, and that no page is slow or fatal.
+namespace pawket_blood
+
+/// What the scanner found, on one line: title, then each media, track, poster and meta tag.
+priv fn html_told(source: str) -> str {
+    let page = html_scan(source, false)
+    let out = page.title ?? "-"
+    for m in page.media {
+        let kind = match m.kind { .Some(MediaKind.Video) => "v", .Some(MediaKind.Audio) => "a", _ => "?" }
+        out.push("|$kind:${m.src}")
+        if m.mime.len > 0 { out.push(" ${m.mime}") }
+    }
+    for t in page.tracks { out.push("|t:${t.src}") }
+    for p in page.posters { out.push("|p:$p") }
+    for m in page.metas { out.push("|m:${m.property}=${m.content}") }
+    out
+}
+
+test "tags and attributes in every spelling" {
+    for pair in [
+        ("<VIDEO SRC=/a.mp4>", "-|v:/a.mp4"), ("<video src = '/a b.mp4' >", "-|v:/a b.mp4"), ("<video\n\tsrc\n=\n\"x\"/>", "-|v:x"),
+        ("<video/src=x>", "-|v:x"), ("<video src=x/>", "-|v:x/"), ("<video src=a src=b SRC=c>", "-|v:a"), ("<video src>", "-|v:"),
+        ("<video src= >", "-|v:"), ("<video =src=x src=y>", "-|v:y"), ("<video a='>' src=x>", "-|v:x"), ("<video src=\"a&amp;b&copy=1\">", "-|v:a&b&copy=1"),
+        ("<video src='x'poster=y>", "-|v:x|p:y"), ("<videos src=x>", "-"), ("<video src=x", "-"), ("<video src='x>", "-"), ("< video src=x>", "-"),
+        ("<audio src=x type='audio/webm; codecs=opus'>", "-|a:x audio/webm; codecs=opus"), ("<video poster=p>", "-|p:p"),
+        ("<meta property=a name=b content=c><meta name=d><meta content=e><meta property content=f>", "-|m:a=c|m:d=|m:=f"),
+        ("<video src=\"\0é\">", "-|v:\u{FFFD}é"), ("<video ${"x".repeat(50)}=1 src=x>", "-|v:x"),
+    ] {
+        let told = html_told(pair.0)
+        std.test.assert_msg(told == pair.1, "${pair.0} gave $told")
+    }
+}
+
+test "comments, scripts and other text hide what is in them" {
+    for pair in [
+        ("<!--<video src=x>--><video src=y>", "-|v:y"), ("<!--><video src=x>-->", "-|v:x"), ("<!---><video src=x>", "-|v:x"),
+        ("<!-- a -- b --!><video src=x>", "-|v:x"), ("<!-- --- --><video src=x>", "-|v:x"), ("<!-- <video src=x>", "-"), ("<!x <video src=x>", "-"), ("<?php > <video src=x>", "-|v:x"),
+        ("</ <video src=y><video src=x>", "-|v:x"), ("</><video src=x>", "-|v:x"), ("<!doctype html><title>t</title>", "t"),
+        ("<script>'<video src=x>'</script><video src=y>", "-|v:y"), ("<script><!-- <script> </script> <video src=x> --></script><video src=y>", "-|v:y"),
+        ("<script><!-- </script><video src=y>", "-|v:y"), ("<script></scripty><video src=x></script >", "-"), ("<style><video src=x></STYLE/><video src=y>", "-|v:y"),
+        ("<noscript><video src=x></noscript>", "-"), ("<textarea><video src=x></textarea>", "-"), ("<iframe><video src=x></iframe>", "-"),
+        ("<plaintext><video src=x></plaintext><video src=y>", "-"), ("<title>a <b>b</b> &amp; c</title><title>d</title>", "a <b>b</b> & c"),
+        ("<title>never closed <video src=x>", "never closed <video src=x>"), ("<title></title>", ""), ("a < b <video src=x> <", "-|v:x"), ("<script><!--></script><video src=x>", "-|v:x"),
+    ] {
+        let told = html_told(pair.0)
+        std.test.assert_msg(told == pair.1, "${pair.0} gave $told")
+    }
+}
+
+test "a source counts inside a video or audio, whatever is left open" {
+    for pair in [
+        ("<source src=x><track src=y>", "-"), ("<video><source src=x><track src=y></video><source src=z>", "-|v:x|t:y"),
+        ("<video><p><source src=x></p></video>", "-|?:x"), ("<audio><div><source src=x>", "-|?:x"), ("<audio><video><source src=x></video><source src=y></audio>", "-|v:x|a:y"),
+        // `</video>` doesn't reach over an open block; `</div>` closes the video in it.
+        ("<video><div></video><source src=x>", "-|?:x"), ("<div><video></div><source src=x>", "-"), ("<p><video><p><source src=x>", "-"),
+        ("<li><video><li><source src=x>", "-"), ("<ul><li><video><ul><li><source src=x>", "-|?:x"), ("<h1><video></h2><source src=x>", "-"),
+        ("<b><video></b><source src=x>", "-"), ("<b><video><div></b><source src=x>", "-"), ("<video><b><div></b><source src=x>", "-|?:x"), ("<a><video><a><source src=x>", "-"),
+        ("<form><video></form><source src=x>", "-|v:x"), ("<button><video><button><source src=x>", "-"), ("<video/><source src=x>", "-|v:x"),
+        ("<table><tr><td><video><td><source src=x>", "-"), ("<video><table><source src=x>", "-|v:x"), ("<video><table><tr><td><source src=x>", "-|?:x"), ("<table><video></table><source src=x>", "-"),
+        ("<video><template><source src=x></template><source src=y>", "-|v:y"), ("<select><video src=x></select><video src=y>", "-|v:y"),
+        ("<video><object></video><source src=x>", "-|?:x"), ("</video></p></div></table><video src=x>", "-|v:x"),
+    ] {
+        let told = html_told(pair.0)
+        std.test.assert_msg(told == pair.1, "${pair.0} gave $told")
+    }
+}
+
+test "drawings and formulas in a page keep their own rules" {
+    for pair in [
+        ("<svg><title>icon</title></svg><title>page</title>", "icon"), ("<title>page</title><svg><title>icon</title></svg>", "page"), ("<svg><title>a<g>b</g>&lt;</title></svg>c", "ab<"),
+        ("<svg><title/></svg><title>page</title>", ""), ("<svg><path/><div><title>page</title>", "page"), ("<svg><style><video src=x></style></svg>", "-|v:x"),
+        ("<svg><![CDATA[<video src=x>]]></svg><video src=y>", "-|v:y"), ("<![CDATA[<video src=x>]]>", "-"), ("<svg><video/><source src=x></svg>", "-"),
+        ("<svg><foreignObject><video><source src=x></video></foreignObject></svg>", "-|v:x"), ("<math><mi><video src=x></mi></math>", "-|v:x"),
+    ] {
+        let told = html_told(pair.0)
+        std.test.assert_msg(told == pair.1, "${pair.0} gave $told")
+    }
+}
+
+test "every start of a page, and every page with a piece missing, is read to its end" {
+    let page = "<!doctype html><title>T&eacute;</title><!-- c --><svg><title>i</title><![CDATA[x]]></svg><video src='/a.mp4' poster=\"p\"><source src=x type=y><track src=z default></video><script><!--<script></script>--></script><table><tr><td><b><p></b></table>&#x1F600;"
+    for end in 0..page.len + 1 {
+        if !page.is_char_boundary(end) { continue }
+        let _ = html_scan(page[0..end], true)
+        let _ = html_scan(page[end..page.len], true)
+        let _ = html_scan("${page[0..end]}<\"'>&${page[end..page.len]}", true)
+    }
+}
+
+test "hostile pages are read in a moment" {
+    // Two megabytes, the most Pawket reads of a page, of each thing that could make a careless reader slow.
+    let size = 2 * 1024 * 1024
+    for piece in ["<", "<a", "<a ", "<a>", "<div>", "<b>", "<b><p></b>", "</p>", "<table>", "<table><tr><td>", "<!--", "<!---", "--", "<!-- -->", "&", "&a", "&#1",
+        "&notit;", "<title>", "<script>", "<script><!--", "</script", "<svg>", "<svg><title>a", "<svg><title>a<g>", "<math><mi>", "]]>", "<![CDATA[", "<li>", "<select><option>", "\0",
+        "<template>", "<video src=a>", "<source src=x>", "<meta name=a>", "<x a=b c=d e='f'", "a='", "=", "/", "<form></form>", "é", "<a><b><i><u><div>", "</b></i>", "<svg></p>"] {
+        for before in ["", "<video ", "<video><svg><title>", "<title>", "<script><!--"] {
+            let page = "$before${piece.repeat(size / 8 / piece.len)}"
+            let _ = html_scan(page, true)
+        }
+    }
+}
+
+test "a page of nested blocks doesn't grow without end" {
+    let page = "<video>${"<div>".repeat(100_000)}<source src=x>"
+    assert html_told(page) == "-|?:x"
+    let scan = html_told("${"<div>".repeat(100_000)}${"</div>".repeat(100_000)}<video src=x>")
+    assert scan == "-|v:x"
+}

@@ -1,0 +1,115 @@
+/// Signed-in access: hand yt-dlp the operator's browser session or a cookies file, so private,
+/// members-only and login-gated media work. Pawket never reads or prints the cookies themselves.
+namespace pawket_blood
+
+/// Browsers yt-dlp can read cookies from.
+const YTDLP_BROWSERS: [str; 9] = ["brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale"]
+const YTDLP_MAX_SPEC_CHARS: u64 = 512
+
+/// Where yt-dlp gets login cookies from.
+@derive(Eq)
+pub enum CookieSource {
+    /// yt-dlp's `BROWSER[+KEYRING][:PROFILE][::CONTAINER]` form, e.g. `chrome` or
+    /// `firefox:default-release`.
+    Browser { spec: str },
+    /// A Netscape-format cookies file. yt-dlp writes refreshed cookies back.
+    File { path: str },
+}
+
+/// Where the browser's name ends in a spec.
+priv fn ytdlp_browser_end(spec: str) -> u64 {
+    let raw: [u8] = spec
+    let end = 0u64
+    while end < raw.len && raw[end] != 43 && raw[end] != 58 { end += 1 }
+    end
+}
+
+/// Check a `--cookies-from-browser` value before any run uses it.
+pub fn CookieSource.browser(spec: str) -> CookieSource fails { PawketError } {
+    let spec = spec.trim()
+    let end = ytdlp_browser_end(spec)
+    let name = std.text.ascii_lower_str(spec[0..end].clone())
+    let known = false
+    let names = ""
+    for i in 0..YTDLP_BROWSERS.len() {
+        if YTDLP_BROWSERS[i] == name { known = true }
+        if i > 0 { names.push(", ") }
+        names.push(YTDLP_BROWSERS[i])
+    }
+    let plain = true
+    for c: u32 in spec.chars() { if c < 32 || (c >= 127 && c <= 159) { plain = false } }
+    if !known || !plain || spec.len > YTDLP_MAX_SPEC_CHARS {
+        fail PawketError.CookiesUnavailable { why: "Use one of $names for --cookies-from-browser." }
+    }
+    CookieSource.Browser { spec: "$name${spec[end..]}" }
+}
+
+/// The absolute path of something that exists, without links. `Fs.resolve` alone also answers for
+/// what isn't there.
+priv fn ytdlp_real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.stat(real)?
+    real
+}
+
+/// Check a `--cookies` file exists and resolve it to an absolute path.
+pub fn CookieSource.file(path: str) -> CookieSource needs { std.sys.Fs } fails { PawketError } {
+    let real = ytdlp_real_path(path) ?? fail PawketError.CookiesUnavailable { why: "The cookies file wasn’t found." }
+    let about = try { std.sys.Fs.stat(real)? } catch { e => fail storage_error(e) }
+    if !(about.kind is .File) { fail PawketError.CookiesUnavailable { why: "The cookies path isn’t a file." } }
+    CookieSource.File { path: real }
+}
+
+/// Short description for capability reports: the browser name or "file".
+pub fn CookieSource.kind(c: CookieSource) -> str {
+    match c {
+        CookieSource.Browser { spec } => spec[0..ytdlp_browser_end(spec)].clone(),
+        CookieSource.File { .. } => "file",
+    }
+}
+
+/// What to add to yt-dlp's arguments. Names where the cookies are, never what they are.
+pub fn CookieSource.args(c: CookieSource) -> Vec<str> {
+    match c {
+        CookieSource.Browser { spec } => ["--cookies-from-browser", spec.clone()],
+        CookieSource.File { path } => ["--cookies", path.clone()],
+    }
+}
+
+test "known browsers with profiles are accepted and the rest refused" {
+    assert CookieSource.browser("Chrome")? == CookieSource.Browser { spec: "chrome" }
+    assert CookieSource.browser("firefox:default-release")? == CookieSource.Browser { spec: "firefox:default-release" }
+    assert CookieSource.browser("chromium+basictext:/tmp/Profile 1")? == CookieSource.Browser { spec: "chromium+basictext:/tmp/Profile 1" }
+    for bad in ["", "netscape", "--exec", "chrome\nx", "ego"] {
+        let passed = try { let _ = CookieSource.browser(bad)?; true } catch { _ => false }
+        std.test.assert_msg(!passed, bad)
+    }
+    let safari = CookieSource.browser("safari")?
+    assert safari.kind() == "safari"
+    assert ytdlp_joined_words(safari.args()) == "--cookies-from-browser safari"
+}
+
+/// Writes a file that must not exist yet, with exactly these rights.
+priv fn ytdlp_write_new(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn ytdlp_cookie_file_ok(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = CookieSource.file(path)?; true } catch { _ => false }
+}
+
+test "cookie files must exist and be files" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("pawket-cookies")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert !ytdlp_cookie_file_ok("${t.path()}/missing.txt")
+        assert !ytdlp_cookie_file_ok(t.path())
+        ytdlp_write_new("${t.path()}/cookies.txt", "# Netscape HTTP Cookie File\n", 0o600)?
+        let source = CookieSource.file("${t.path()}/cookies.txt")?
+        assert source.kind() == "file"
+        assert source.args()[0] == "--cookies"
+        assert source.args()[1].ends_with("/cookies.txt")
+    }
+}

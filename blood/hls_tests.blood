@@ -1,0 +1,859 @@
+/// Whole saves against a scripted site. Most run a small script in FFmpeg's place, which writes its
+/// inputs out as they came, so a test can tell exactly which bytes were saved. The ones about timing
+/// run the real FFmpeg, where there is one.
+///
+/// The site answers in `HlsLine`'s place, so no test opens a connection. Every link still goes
+/// through `hls_ask`, which checks it and each redirect as in a real save.
+namespace pawket_blood
+
+priv const HLS_HURRIED: HlsWaits = HlsWaits { idle_ms: 400, backoff_ms: 2, slow_ms: 200 }
+priv const HLS_TEST_SITE: str = "https://media.pawket-tests.com"
+
+/// How a site answers a request, including the ways real servers misbehave.
+priv struct HlsTestReply {
+    status: u16 = 200,
+    location: Option<str> = Option.None,
+    content_range: Option<str> = Option.None,
+    body: Vec<u8> = [],
+    /// Bytes at a time, and the pause before each.
+    chunk: Option<(u64, u64)> = Option.None,
+    /// Send this many bytes, then go quiet for so many milliseconds.
+    stall: Option<(u64, u64)> = Option.None,
+    /// Close the connection after this many bytes.
+    cut_after: Option<u64> = Option.None,
+    /// Say nothing for this many milliseconds.
+    silence_ms: u64 = 0,
+}
+
+priv fn hls_test_ok(move body: Vec<u8>) -> HlsTestReply { HlsTestReply { body: move body } }
+priv fn hls_test_says(text: str) -> HlsTestReply {
+    let body: Vec<u8> = []
+    body.push_str(text)
+    HlsTestReply { body }
+}
+priv fn hls_test_status(status: u16) -> HlsTestReply { HlsTestReply { status } }
+
+/// A file that honours ranges.
+priv fn hls_test_file(ask: HlsTestAsk, data: Vec<u8>) -> HlsTestReply {
+    let .Some(range) = ask.range else { return hls_test_ok(data.clone()) }
+    let last = if range.1 < data.len() { range.1 } else { data.len() - 1 }
+    let body: Vec<u8> = []
+    body.push_bytes(data.view_of()[range.0..last + 1])
+    HlsTestReply { status: 206, content_range: .Some("bytes ${range.0}-$last/${data.len()}"), body }
+}
+
+priv struct HlsTestAsk {
+    host: str,
+    path: str,
+    query: str,
+    range: Option<(u64, u64)>,
+    /// How many times this path was asked for before.
+    before: u64,
+}
+
+/// Which site a test is about; `hls_test_reply` has what each says.
+@derive(Copy, Eq)
+priv enum HlsTestPlan { Troubled, Crawling, Broken, Mixed, Expiring, Missing, Encrypted, Sound, Text, Moved, SoundCloud, Silent, Files }
+
+/// What a site knows, and how it answers.
+priv struct HlsTestState {
+    plan: HlsTestPlan,
+    count: u64 = 0,
+    /// A word for the test's own use, a switch and two counters.
+    word: str = "film",
+    broken: bool = false,
+    reads: u64 = 0,
+    used: u64 = 0,
+    uses: u64 = 0,
+    most_reads: u64 = 0,
+    files: Map<str, Vec<u8>> = Map.new(),
+    /// Every path asked for, without queries, in order.
+    log: Vec<str> = [],
+}
+
+priv shareable service HlsTestSite {
+    fn ask(host: str, path: str, query: str, range: Option<(u64, u64)>) -> HlsTestReply;
+    fn log() -> Vec<str>;
+    fn set(word: str, broken: bool);
+}
+
+priv layer HlsScriptedSite(move start: HlsTestState): HlsTestSite {
+    let site: Shared<Mutex<HlsTestState>> = Shared.new_mutex(move start)
+    fn ask(host: str, path: str, query: str, range: Option<(u64, u64)>) -> HlsTestReply {
+        site.with_mutex { mut s => hls_test_answer(mut s, host, path, query, range) }
+    }
+    fn log() -> Vec<str> { site.with_mutex { mut s => s.log.clone() } }
+    fn set(word: str, broken: bool) { site.with_mutex { mut s => { s.word = word.clone(); s.broken = broken } } }
+}
+
+priv fn hls_test_answer(mut s: HlsTestState, host: str, path: str, query: str, range: Option<(u64, u64)>) -> HlsTestReply {
+    let before = s.log.count({ p => p == path })
+    s.log.push(path.clone())
+    hls_test_reply(mut s, HlsTestAsk { host: host.clone(), path: path.clone(), query: query.clone(), range, before })
+}
+
+/// How many times a path was asked for.
+priv fn hls_test_asked(path: str) -> u64 needs { HlsTestSite } { HlsTestSite.log().count({ p => p == path }) }
+
+/// The answer one connection is in the middle of.
+priv struct HlsTestTurn { reply: HlsTestReply = HlsTestReply {}, given: u64 = 0, due: u64 = 0 }
+
+/// One worker's connection to the scripted site.
+priv layer HlsScriptedLine(): HlsLine needs { HlsTestSite, http.Tls, std.sys.Clock } {
+    let turn: Shared<Mutex<HlsTestTurn>> = Shared.new_mutex(HlsTestTurn {})
+    fn send(mut _p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) fails { PawketError } {
+        let reply = HlsTestSite.ask(url.host, url.path, url.query ?? "", range)
+        let due = std.sys.Clock.now() + reply.silence_ms * 1_000_000
+        turn.with_mutex { mut t => { t = HlsTestTurn { reply: reply.clone(), given: 0, due } } }
+    }
+    fn head(mut _p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError } {
+        let (due, silent) = turn.with_mutex { mut t => (t.due, t.reply.silence_ms > 0) }
+        if silent {
+            if !hls_test_until(due, wait_ns) { return .None }
+            fail hls_lost()
+        }
+        let now = std.sys.Clock.now()
+        turn.with_mutex { mut t => {
+            t.due = now + hls_test_pause(t.reply)
+            .Some(HlsHead {
+                status: t.reply.status, location: t.reply.location.clone(), content_range: t.reply.content_range.clone(),
+                length: .Some(t.reply.body.len()),
+            })
+        } }
+    }
+    fn more(mut _p: HlsPipe, wait_ns: u64) -> HlsBytes fails { PawketError } {
+        let due = turn.with_mutex { mut t => t.due }
+        if !hls_test_until(due, wait_ns) { return .Quiet }
+        let now = std.sys.Clock.now()
+        let next = turn.with_mutex { mut t => hls_test_next_bytes(mut t, now) }
+        let .Some(bytes) = move next else { fail hls_lost() }
+        move bytes
+    }
+    fn finish(mut _p: HlsPipe) {}
+    fn close(move p: HlsPipe) { hls_pipe_release(move p) }
+}
+
+priv fn hls_test_pause(r: HlsTestReply) -> u64 { if r.chunk is .Some(c) { c.1 * 1_000_000 } else { 0 } }
+
+/// Waits for `due`, but no longer than `wait_ns`. False when it isn't due yet.
+priv fn hls_test_until(due: u64, wait_ns: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= due { return true }
+    std.sys.Clock.sleep(std.time.nanos(if due - now < wait_ns { due - now } else { wait_ns }))
+    std.sys.Clock.now() >= due
+}
+
+/// None when the connection closes too early.
+priv fn hls_test_next_bytes(mut t: HlsTestTurn, now: u64) -> Option<HlsBytes> {
+    let length = t.reply.body.len()
+    let limit = t.reply.cut_after ?? length
+    if t.reply.stall is .Some(s) && t.given == s.0 {
+        // Quiet once, then gone.
+        t.reply.stall = .None
+        t.reply.cut_after = .Some(t.given)
+        t.due = now + s.1 * 1_000_000
+        return .Some(HlsBytes.Quiet)
+    }
+    if t.given == limit { return if limit == length { .Some(HlsBytes.End) } else { Option<HlsBytes>.None } }
+    let end = t.given + (if t.reply.chunk is .Some(c) { c.0 } else { 65_536 })
+    if end > limit { end = limit }
+    if t.reply.stall is .Some(s) && s.0 > t.given && s.0 < end { end = s.0 }
+    let data: Vec<u8> = []
+    data.push_bytes(t.reply.body.view_of()[t.given..end])
+    t.given = end
+    t.due = now + hls_test_pause(t.reply)
+    .Some(HlsBytes.Some { data })
+}
+
+priv layer HlsScriptedCrew: HlsCrew needs { HlsTestSite, HlsOutside } {
+    fn look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo fails { PawketError } { hls_test_look(origin, abilities, progress)? }
+    fn load(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource fails { PawketError } { hls_test_load(origin, wanted, progress)? }
+    fn work(desk: HlsDesk) { hls_test_work(desk) }
+}
+
+priv fn hls_test_look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo needs { HlsTestSite, HlsOutside } fails { PawketError } {
+    provide { http.tls.Live, HlsScriptedLine() } { hls_look(origin, abilities, progress)? }
+}
+priv fn hls_test_load(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource needs { HlsTestSite, HlsOutside } fails { PawketError } {
+    provide { http.tls.Live, HlsScriptedLine() } { hls_load_once(origin, wanted, progress)? }
+}
+priv fn hls_test_work(desk: HlsDesk) needs { HlsTestSite, HlsOutside } { provide { http.tls.Live, HlsScriptedLine() } { hls_work(desk) } }
+
+/// A complete playlist of `count` two-second segments, named by `link`.
+priv fn hls_test_list(count: u64, link: |u64| -> str) -> str {
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+    for n in 0..count { text.push("#EXTINF:2.0,\n${link(n)}\n") }
+    text.push("#EXT-X-ENDLIST\n")
+    text
+}
+
+/// Segment `n` of a stream, unlike any other's: `word` tells streams apart.
+priv fn hls_test_piece(word: str, n: u64) -> Vec<u8> {
+    let body = "$word ${if n < 10 { "00" } else { "0" }}$n"
+    let data: Vec<u8> = []
+    for at in 0..40 + n * 7 { data.append_move(hls_test_packet(256, 0xe0, (n * 180_000 + at * 3000).to_i64(), .None, body)) }
+    data
+}
+
+priv fn hls_test_pieces(word: str, count: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for n in 0..count { data.append_move(hls_test_piece(word, n)) }
+    data
+}
+
+/// The number in `/s/<n>.ts`.
+priv fn hls_test_number(path: str) -> Option<u64> {
+    if !path.starts_with("/s/") || !path.ends_with(".ts") { return .None }
+    let n = std.text.parse_u64(path[3..path.len() - 3]) ?? return .None
+    .Some(n)
+}
+
+/// What stands in for FFmpeg: the "joined" file is every input's bytes, one input after another.
+priv fn hls_test_stand_in(folder: str) -> str needs { std.sys.Fs } fails { PawketError } {
+    let path = "$folder/join.sh"
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)? } catch { e => fail storage_error(e) }
+    let wrote = try std.sys.Fs.write_all(fd, "#!/bin/sh\ncat\ncat <&2 2>/dev/null\nexit 0\n")
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail storage_error(e) }
+    path
+}
+
+priv fn hls_test_origin(path: str) -> HlsOrigin fails { std.Malformed } { HlsOrigin.Playlist { link: std.url.parse("$HLS_TEST_SITE$path")? } }
+
+/// Saves and reads the file back, after checking what was reported.
+priv fn hls_test_save(ffmpeg: str, folder: str, origin: HlsOrigin, id: str) -> Result<Vec<u8>, HlsFailure>
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let (path, bytes) = try { hls_save_with(HlsJob { ffmpeg: ffmpeg.clone(), directory: folder.clone() }, origin, id, "", HLS_HURRIED, progress)? } catch { e => return .Err(e) }
+    let data = std.sys.Fs.read(path) ?? []
+    if data.len() != bytes || progress.written() != bytes || progress.total() != .Some(bytes) {
+        return .Err(HlsFailure { error: PawketError.Storage { why: "counted ${progress.written()}, said $bytes, saved ${data.len()}" } })
+    }
+    .Ok(data)
+}
+
+/// Segments named `s/<n>.ts`.
+priv fn hls_test_numbered(count: u64) -> HlsTestReply { hls_test_says(hls_test_list(count, { n => "s/$n.ts" })) }
+
+priv fn hls_test_reply(mut s: HlsTestState, ask: HlsTestAsk) -> HlsTestReply {
+    let number = hls_test_number(ask.path)
+    match s.plan {
+        HlsTestPlan.Text => return hls_test_says(s.word),
+        HlsTestPlan.Moved => return hls_test_moved(s, ask),
+        HlsTestPlan.Encrypted => return hls_test_encrypted(s, ask),
+        HlsTestPlan.Expiring => return hls_test_expiring(mut s, ask, number),
+        HlsTestPlan.SoundCloud => return hls_test_soundcloud(mut s, ask),
+        HlsTestPlan.Files => {
+            let data = s.files.get(ask.path) ?? return hls_test_status(404)
+            return hls_test_file(ask, data)
+        },
+        _ => (),
+    }
+    if ask.path == "/v.m3u8" { return hls_test_numbered(s.count) }
+    let .Some(n) = number else { return hls_test_status(404) }
+    if n >= s.count { return hls_test_status(404) }
+    if s.plan is .Sound { return hls_test_ok(s.files.get("body") ?? []) }
+    let reply = hls_test_ok(hls_test_piece(s.word, n))
+    match s.plan {
+        HlsTestPlan.Troubled => {
+            if ask.before == 0 {
+                if n == 1 { return hls_test_status(503) }
+                if n == 2 { reply.cut_after = .Some(reply.body.len() / 2) }
+                if n == 3 { reply.stall = .Some((100, 5000)) }
+                if n == 4 { return hls_test_status(429) }
+            }
+            if n == 5 && ask.before < 2 { return hls_test_status(500) }
+        },
+        // Never quiet for long, so only its rate gives it away.
+        HlsTestPlan.Crawling => { if n == 6 && ask.before == 0 { reply.chunk = .Some((8, 100)) } },
+        HlsTestPlan.Broken => { if n == 6 && s.broken { return hls_test_status(502) } },
+        HlsTestPlan.Mixed => { if n == 8 && s.broken { return hls_test_status(500) } },
+        HlsTestPlan.Missing => { if n == 5 { return hls_test_status(404) } },
+        HlsTestPlan.Silent => { if n > 5 { reply.silence_ms = 30_000 } },
+        _ => (),
+    }
+    reply
+}
+
+/// Links that work for `uses` segments each time the playlist is read, up to `most_reads` times.
+priv fn hls_test_expiring(mut s: HlsTestState, ask: HlsTestAsk, number: Option<u64>) -> HlsTestReply {
+    let .Some(n) = number else {
+        if s.reads == s.most_reads && !ask.query.contains("fresh") { return hls_test_status(403) }
+        s.reads += 1
+        s.used = 0
+        let token = s.reads
+        return hls_test_says(hls_test_list(s.count, { n => "s/$n.ts?token=$token" }))
+    }
+    if ask.query != "token=${s.reads}" || s.used >= s.uses { return hls_test_status(403) }
+    s.used += 1
+    hls_test_ok(hls_test_piece("film", n))
+}
+
+priv const HLS_TEST_KEY: [u8; 16] = [7; 16]
+
+priv fn hls_test_encrypted(s: HlsTestState, ask: HlsTestAsk) -> HlsTestReply {
+    let whole = s.files.get(ask.path) ?? []
+    if whole.len() > 0 {
+        // Half the time the server ignores the range and sends it all.
+        if ask.range is .Some(r) && r.0 % 2 == 0 { return hls_test_ok(whole) }
+        return hls_test_file(ask, whole)
+    }
+    if ask.path == "/small.m3u8" { return hls_test_says(hls_test_list(6, { n => "small/$n" })) }
+    if ask.path == "/sound.m3u8" { return hls_test_says(hls_test_list(3, { n => "sound/$n" })) }
+    let parts = ask.path.split("/")
+    if parts.len() != 3 { return hls_test_status(404) }
+    hls_test_ok(hls_test_piece(parts[1], std.text.parse_u64(parts[2]) ?? return hls_test_status(404)))
+}
+
+priv fn hls_test_moved(s: HlsTestState, ask: HlsTestAsk) -> HlsTestReply {
+    if ask.path == "/v.m3u8" { return hls_test_says(s.word) }
+    if ask.path == "/moved.ts" { return HlsTestReply { status: 302, location: .Some("http://127.0.0.1:8080/0.ts") } }
+    let body: Vec<u8> = []
+    for _ in 0..1600 { body.push(0) }
+    hls_test_ok(body)
+}
+
+/// Each visit to the page gives links that work for five pieces.
+priv fn hls_test_soundcloud(mut s: HlsTestState, ask: HlsTestAsk) -> HlsTestReply {
+    if ask.path == "/artist/track" && ask.host == "soundcloud.com" {
+        s.reads += 1
+        s.used = 0
+        return hls_test_says(hls_test_page([hls_test_open_offer("aac_160k", "hls", HLS_TEST_SC_AAC, "https://api-v2.soundcloud.com/ask/${s.reads}")]))
+    }
+    if ask.path == "/ask/${s.reads}" && ask.query == "client_id=client&track_authorization=a.b-c" {
+        return hls_test_says("{\"url\":\"$HLS_TEST_SITE/${s.reads}/playlist.m3u8\"}")
+    }
+    if ask.path == "/${s.reads}/playlist.m3u8" { return hls_test_says(hls_test_list(12, { n => "$n.aac" })) }
+    if ask.path.starts_with("/${s.reads}/") && s.used < 5 {
+        s.used += 1
+        return hls_test_ok(hls_test_aac())
+    }
+    hls_test_status(403)
+}
+
+priv fn hls_test_aac() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for _ in 0..20 { data.push_bytes(HLS_TEST_AAC) }
+    data
+}
+
+priv fn hls_test_times(data: Vec<u8>, times: u64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for _ in 0..times { all.push_bytes(data) }
+    all
+}
+
+/// A test's folders, with the stand-in in one of them. Each test takes both back.
+priv fn hls_test_folders() -> (std.test.TempDir, std.test.TempDir) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out = std.test.TempDir.with_prefix("hls")?
+    let tools = try { std.test.TempDir.with_prefix("hls-tools")? } catch { e => { std.test.TempDir.close_quiet(move out); fail e } }
+    (move out, move tools)
+}
+
+/// The saved bytes, or the reason there are none.
+priv fn hls_test_why(saved: Result<Vec<u8>, HlsFailure>) -> str { if saved is .Err(why) { "${why.error.code()}: ${why.error.message()}" } else { "saved" } }
+
+priv fn hls_test_data(saved: Result<Vec<u8>, HlsFailure>) -> Vec<u8> { if saved is .Ok(data) { data.clone() } else { [] } }
+
+test "hls engine: pieces come out in order through failures, stalls and cuts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Troubled, count: 14 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("film", 14)
+        assert hls_test_asked("/s/5.ts") == 3
+        for n in 6..14 { assert hls_test_asked("/s/$n.ts") == 1 }
+        assert hls_test_files(out.path()) == ["v.mp4"]
+    }
+}
+
+test "hls engine: a crawling piece is asked for again beside the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Crawling, count: 10 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let started = std.sys.Clock.now()
+        let saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("film", 10)
+        assert hls_test_asked("/s/6.ts") == 2
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "hls engine: a save that stopped carries on with the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Broken, count: 12, broken: true }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let first = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        // yt-dlp must not start over.
+        assert first is .Err(HlsFailure { error: PawketError.Http { status: 502 }, kept: true, .. })
+        assert hls_test_files(out.path()).len() == 2
+        HlsTestSite.set("film", false)
+        let before = HlsTestSite.log()
+        // Signed links differ from one visit to the next.
+        let saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8?token=2")?, HLS_BEST)
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("film", 12)
+        for n in 0..5 { assert hls_test_asked("/s/$n.ts") == before.count({ p => p == "/s/$n.ts" }) }
+        // Checked once.
+        assert hls_test_asked("/s/5.ts") == before.count({ p => p == "/s/5.ts" }) + 1
+        assert hls_test_files(out.path()) == ["v.mp4"]
+    }
+}
+
+test "hls engine: old and new pieces never mix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Mixed, count: 12, word: "old", broken: true }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let origin = hls_test_origin("/v.m3u8")?
+        assert hls_test_save(ffmpeg, out.path(), origin, HLS_BEST) is .Err(HlsFailure { kept: true, .. })
+        // The same playlist to the letter, with other media behind it.
+        HlsTestSite.set("new", false)
+        let saved = hls_test_save(ffmpeg, out.path(), origin, HLS_BEST)
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("new", 12)
+        assert hls_test_files(out.path()) == ["v.mp4"]
+    }
+}
+
+test "hls engine: links that expire half-way are renewed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Expiring, count: 24, uses: 9, most_reads: 1000 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let saved = hls_test_save(hls_test_stand_in(tools.path())?, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("film", 24)
+        // 9 segments a reading: 24 take three.
+        assert hls_test_asked("/v.m3u8") == 3
+    }
+}
+
+test "hls engine: when the pasted link expires too, a fresh one carries on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Expiring, count: 24, uses: 12, most_reads: 1 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let first = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        assert first is .Err(HlsFailure { kept: true, .. })
+        assert hls_test_why(first).contains("fresh link")
+        let before = HlsTestSite.log().len()
+        let saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8?fresh=1")?, HLS_BEST)
+        if saved is .Err(_) {
+            // This site's links run out again before the rest is done.
+            saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/v.m3u8?fresh=2")?, HLS_BEST)
+        }
+        std.test.assert_eq_str("the save", hls_test_why(saved), "saved")
+        assert hls_test_data(saved) == hls_test_pieces("film", 24)
+        assert HlsTestSite.log().len() - before < 40
+    }
+}
+
+test "hls engine: a missing piece is an error, not a gap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Missing, count: 8 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let saved = hls_test_save(hls_test_stand_in(tools.path())?, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        assert hls_test_why(saved).contains("missing")
+        assert !hls_test_files(out.path()).contains("v.mp4")
+    }
+}
+
+/// The site for the next test: a master playlist, an encrypted film in one file, and its key.
+priv fn hls_test_encrypted_site() -> HlsTestState {
+    let whole: Vec<u8> = []
+    let video = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n"
+    for n in 0..6 {
+        let iv: [u8; 16] = [0; 16]
+        iv[15] = n.to_u8()
+        let data = hls_test_encrypt(HLS_TEST_KEY, iv, hls_test_piece("film", n))
+        // Only the first says where it starts; the rest follow on.
+        video.push("#EXTINF:2,\n#EXT-X-BYTERANGE:${data.len()}${if n == 0 { "@0" } else { "" }}\nfilm.bin\n")
+        whole.append_move(data)
+    }
+    video.push("#EXT-X-ENDLIST\n")
+    let s = HlsTestState { plan: HlsTestPlan.Encrypted }
+    hls_test_put(mut s, "/master.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=1920x1080,CODECS=\"avc1.64,mp4a.40.2\",AUDIO=\"a\"\nvideo.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720,CODECS=\"avc1.64,mp4a.40.2\",AUDIO=\"a\"\nsmall.m3u8\n")
+    hls_test_put(mut s, "/video.m3u8", video)
+    hls_test_put(mut s, "/key", HLS_TEST_KEY)
+    s.files.insert("/film.bin", move whole)
+    s
+}
+
+priv fn hls_test_put(mut s: HlsTestState, path: str, data: [u8]) {
+    let body: Vec<u8> = []
+    body.push_bytes(data)
+    s.files.insert(path.clone(), move body)
+}
+
+test "hls engine: encrypted ranges and separate sound are read as listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(hls_test_encrypted_site()), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let ffmpeg = hls_test_stand_in(tools.path())?
+        let origin = hls_test_origin("/master.m3u8")?
+        let both = hls_test_save(ffmpeg, out.path(), origin, "hls-1080p")
+        std.test.assert_eq_str("the save", hls_test_why(both), "saved")
+        let expected = hls_test_pieces("film", 6)
+        expected.append_move(hls_test_pieces("sound", 3))
+        assert hls_test_data(both) == expected
+        // The key is fetched once.
+        assert hls_test_asked("/key") == 1
+        // yt-dlp's name for a choice works too, and picks the same.
+        let small = hls_test_save(ffmpeg, out.path(), origin, "ytdlp-720p-mute")
+        std.test.assert_eq_str("the smaller one", hls_test_why(small), "saved")
+        assert hls_test_data(small) == hls_test_pieces("small", 6)
+        assert hls_test_files(out.path()) == ["master-1.mp4", "master.mp4"]
+    }
+}
+
+/// What a whole save against the scripted site may touch: no `LinkPolicy`, so the tests can't loosen it.
+priv bundle HlsTestMachine = { HlsOutside, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks }
+
+priv fn hls_test_sound_site(body: Vec<u8>) -> HlsTestState {
+    let s = HlsTestState { plan: HlsTestPlan.Sound, count: 3 }
+    s.files.insert("body", body.clone())
+    s
+}
+
+/// Saves three pieces of `body` and says whether they came out whole in one file called `name`.
+priv fn hls_test_sound_alone(body: Vec<u8>, name: str) -> bool needs { HlsTestMachine } fails { PawketError, std.sys.IoError, std.Malformed } {
+    provide { HlsScriptedSite(hls_test_sound_site(body)), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let saved = hls_test_save(hls_test_stand_in(tools.path())?, out.path(), hls_test_origin("/v.m3u8")?, HLS_BEST)
+        hls_test_data(saved) == hls_test_times(body, 3) && hls_test_files(out.path()) == [name.clone()]
+    }
+}
+
+test "hls engine: sound alone is saved as what it is" {
+    let mp3: Vec<u8> = []
+    for _ in 0..20 { mp3.push_bytes([0xffu8, 0xfbu8, 0x90u8, 0x00u8]) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        assert hls_test_sound_alone(hls_test_aac(), "v.m4a")?
+        assert hls_test_sound_alone(mp3, "v.mp3")?
+    }
+}
+
+/// What a save and a look each make of a playlist, how many paths they asked for, and whether the
+/// folder stayed empty.
+priv struct HlsTestTried { save: str, look: str, falls_back: bool, paths: u64, empty: bool }
+
+priv fn hls_test_try(plan: HlsTestPlan, text: str) -> HlsTestTried needs { HlsTestMachine } fails { PawketError, std.sys.IoError, std.Malformed } {
+    provide { HlsScriptedSite(HlsTestState { plan, word: text.clone() }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let origin = hls_test_origin("/v.m3u8")?
+        let saved = hls_test_save(hls_test_stand_in(tools.path())?, out.path(), origin, HLS_BEST)
+        let falls_back = if saved is .Err(why) { hls_falls_back(why.error) } else { true }
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let look = try { let _ = HlsCrew.look(origin, YtdlpAbilities { merge: false, opus: false }, progress)?; "listed" } catch { e => e.message() }
+        let paths: Vec<str> = []
+        for path in HlsTestSite.log() { if !paths.contains(path) { paths.push(path.clone()) } }
+        HlsTestTried { save: hls_test_why(saved), look, falls_back, paths: paths.len(), empty: hls_test_files(out.path()).len() == 0 }
+    }
+}
+
+test "hls engine: live and protected streams are refused before any media is fetched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        let live = "#EXTM3U\n#EXTINF:2,\ns/0.ts\n"
+        let locked = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://1\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:2,\ns/0.ts\n#EXT-X-ENDLIST\n"
+        for (text, reason) in [(live, "live"), (locked, "DRM")] {
+            let tried = hls_test_try(HlsTestPlan.Text, text)?
+            assert tried.save.contains(reason) && tried.look.contains(reason)
+            // yt-dlp doesn't get it either, and only the playlist was read.
+            assert !tried.falls_back && tried.paths == 1 && tried.empty
+        }
+    }
+}
+
+test "hls engine: pieces and keys elsewhere keep the address rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        for text in [
+            "#EXTM3U\n#EXTINF:2,\nhttp://127.0.0.1:8080/0.ts\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:8080/key\"\n#EXTINF:2,\n/s/0.ts\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXTINF:2,\n/moved.ts\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXTINF:2,\nhttps://192.168.1.1/0.ts\n#EXT-X-ENDLIST\n",
+        ] {
+            let tried = hls_test_try(HlsTestPlan.Moved, text)?
+            std.test.assert_msg(!tried.falls_back, tried.save)
+            // The playlist, and at most a piece or the redirect: never what they led to.
+            assert tried.empty && tried.paths <= 2
+        }
+    }
+}
+
+test "hls engine: a soundcloud track is saved from its page and asks again when links expire" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.SoundCloud }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let origin = HlsOrigin.SoundCloud { link: std.url.parse("https://soundcloud.com/artist/track?si=shared")? }
+        let info = HlsCrew.look(origin, YtdlpAbilities { merge: true, opus: false }, progress)?
+        assert info.provider == "soundcloud"
+        assert info.formats[0].id == "hls-audio-m4a" && info.formats[1].id == "hls-mp3-320"
+        assert info.formats[0].duration_ms == .Some(6000)
+        let job = HlsJob { ffmpeg: hls_test_stand_in(tools.path())?, directory: out.path() }
+        let saved: Result<(str, u64), HlsFailure> = try hls_save_with(job, origin, HLS_BEST, "", HLS_HURRIED, progress)
+        if saved is .Err(why) { std.test.fail_msg(why.error.message()) }
+        let files = hls_test_files(out.path())
+        assert files.len() == 1 && files[0].contains("Flickermood") && files[0].ends_with(".m4a")
+        assert std.sys.Fs.read("${out.path()}/${files[0]}")? == hls_test_times(hls_test_aac(), 12)
+        assert hls_test_asked("/artist/track") == 1 + 3
+    }
+}
+
+/// Stops a save after a moment.
+priv fn hls_test_stop_soon(progress: Progress) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(250))
+    progress.cancel()
+}
+
+test "hls engine: a cancelled save leaves nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(HlsTestState { plan: HlsTestPlan.Silent, count: 12 }), HlsScriptedCrew } {
+        let (out, tools) = hls_test_folders()?
+        defer std.test.TempDir.close_quiet(move out)
+        defer std.test.TempDir.close_quiet(move tools)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let job = HlsJob { ffmpeg: hls_test_stand_in(tools.path())?, directory: out.path() }
+        let origin = hls_test_origin("/v.m3u8")?
+        let started = std.sys.Clock.now()
+        let saved: Result<(str, u64), HlsFailure> = .Err(HlsFailure { error: PawketError.Unsupported })
+        scope {
+            let stop = fork { hls_test_stop_soon(progress) }
+            saved = try hls_save_with(job, origin, HLS_BEST, "", HLS_HURRIED, progress)
+            std.tasks.Task.join_ok(move stop)
+        }
+        assert saved is .Err(HlsFailure { error: PawketError.Storage { why: "the save was stopped" }, kept: false, .. })
+        assert std.sys.Clock.now() - started < 2_000_000_000
+        assert hls_test_files(out.path()).len() == 0
+    }
+}
+
+test "hls engine: a master playlist lists each quality and the sound" {
+    let site = HlsTestState { plan: HlsTestPlan.Files }
+    hls_test_put(mut site, "/show/film.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=1920x1080,CODECS=\"hvc1.2,mp4a.40.2\",AUDIO=\"a\"\nvideo.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720,CODECS=\"avc1.64,mp4a.40.2\",AUDIO=\"a\"\nsmall.m3u8\n")
+    hls_test_put(mut site, "/show/video.m3u8", hls_test_list(30, { n => "$n.ts" }))
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public, HlsScriptedSite(move site), HlsScriptedCrew } {
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let info = HlsCrew.look(hls_test_origin("/show/film.m3u8")?, YtdlpAbilities { merge: true, opus: false }, progress)?
+        assert info.title == "film" && info.provider == "hls"
+        let ids: Vec<str> = []
+        for format in info.formats { ids.push(format.id.clone()) }
+        assert ids == [
+            "hls-1080p", "hls-1080p-mute", "hls-1080p-h264", "hls-720p", "hls-720p-mute", "hls-audio-m4a", "hls-mp3-320", "hls-mp3",
+            "hls-mp3-128", "hls-wav", "hls-flac",
+        ]
+        for format in info.formats { assert format.duration_ms == .Some(60_000) && hls_names_selection(format.id) }
+    }
+}
+
+test "hls engine: an id says which tracks and what to make of them" {
+    let cases: Vec<(str, HlsTracks, Option<u32>, Option<(Conversion, Option<u32>)>)> = [
+        ("hls-best", HlsTracks.Both, .None, .None),
+        ("hls-1080p", HlsTracks.Both, .Some(1080), .None),
+        ("ytdlp-720p", HlsTracks.Both, .Some(720), .None),
+        ("hls-720p-mute", HlsTracks.VideoOnly, .Some(720), .None),
+        ("hls-best-mute", HlsTracks.VideoOnly, .None, .None),
+        ("hls-2160p-h264", HlsTracks.Both, .Some(2160), .Some((Conversion.Mp4, Option<u32>.None))),
+        ("hls-audio-m4a", HlsTracks.AudioOnly, .None, .None),
+        ("hls-mp3-320", HlsTracks.AudioOnly, .None, .Some((Conversion.Mp3, Option<u32>.Some(320)))),
+        (HLS_QUICK_MP3, HlsTracks.AudioOnly, .None, .Some((Conversion.Mp3, Option<u32>.Some(128)))),
+        ("hls-opus", HlsTracks.AudioOnly, .None, .Some((Conversion.Opus, Option<u32>.None))),
+    ]
+    for (id, tracks, cap, post) in cases {
+        std.test.assert_msg(hls_plan(id) == .Some(HlsPlan { wanted: HlsWanted { tracks, cap }, post }), id)
+    }
+    for other in ["original", "x-1-gif", "hls-", "ytdlp-item-2-best", "hls-0p"] { std.test.assert_msg(hls_plan(other) is .None, other) }
+}
+
+test "hls engine: what goes to yt-dlp is said in the note" {
+    assert hls_fallback_note(PawketError.Unsupported) == "Saved with yt-dlp, not Pawket’s own HLS engine: the stream uses an HLS feature it doesn’t have."
+    assert hls_fallback_note(PawketError.Http { status: 500 }).ends_with("the site answered it with an error (500).")
+    assert hls_fallback_note(PawketError.RateLimited).ends_with(": rate limited.")
+    assert hls_ytdlp_id("hls-mp3-128") == "ytdlp-mp3-128" && hls_ytdlp_id("original") == "original"
+    assert hls_is_provider("soundcloud") && hls_is_provider("hls") && !hls_is_provider("ytdlp")
+    assert hls_is_mime("application/vnd.apple.mpegurl") && hls_is_mime("text/plain") && !hls_is_mime("video/mp4")
+}
+
+// Timing, checked on real media with the real FFmpeg.
+
+priv fn hls_test_tool(name: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in ["/opt/homebrew/bin", "/usr/bin", "/usr/local/bin"] {
+        if std.sys.Fs.exists("$folder/$name") ?? false { return .Some("$folder/$name") }
+    }
+    .None
+}
+
+/// Runs a tool and gives back what it printed and what it complained about.
+priv fn hls_test_run(program: str, cwd: str, args: Vec<str>) -> (str, str) needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let done = run_tool(ToolRun { program: program.clone(), args: args.clone(), cwd: cwd.clone(), timeout_ms: 60_000 }, progress)?
+    if !done.ok { fail ToolError.Broke }
+    (std.sys.decode_utf8_lossy(done.out), std.sys.decode_utf8_lossy(done.err))
+}
+
+/// Cuts a clip made by FFmpeg into HLS in `directory/name`: `extra` says which tracks and what
+/// segments. The clip's counter runs on from `starts_at`, as a broadcast's clock would.
+priv fn hls_test_cut(directory: str, name: str, seconds: u64, starts_at: u64, extra: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ToolError, std.sys.IoError } {
+    let folder = "$directory/$name"
+    std.sys.Fs.make_dir_all(folder)?
+    let args: Vec<str> = [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=$seconds", "-f", "lavfi", "-i",
+        "sine=frequency=440:sample_rate=48000:duration=$seconds", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-output_ts_offset", "$starts_at",
+    ]
+    args.append_cloned(extra)
+    args.append_move(["-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "index.m3u8"])
+    let _ = hls_test_run(hls_test_tool("ffmpeg") ?? "ffmpeg", folder, args)?
+}
+
+/// The segment and init lines of a playlist, with links from the folder above it.
+priv fn hls_test_body(directory: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = ""
+    for line in std.text.lines(std.sys.Fs.read_text("$directory/$name/index.m3u8")?) {
+        if line.starts_with("#EXTINF") || line.starts_with("#EXT-X-MAP") {
+            text.push("${line.replace("URI=\"", "URI=\"$name/")}\n")
+        } else if !line.starts_with("#") && line.len() > 0 { text.push("$name/$line\n") }
+    }
+    text
+}
+
+/// A site made of every file in `directory` and the folders in it.
+priv fn hls_test_folder_site(directory: str) -> HlsTestState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = HlsTestState { plan: HlsTestPlan.Files }
+    for entry in std.sys.Fs.list(directory)? {
+        if std.sys.Fs.lstat("$directory/${entry.name}")?.kind is .Dir {
+            for inner in std.sys.Fs.list("$directory/${entry.name}")? {
+                s.files.insert("/${entry.name}/${inner.name}", std.sys.Fs.read("$directory/${entry.name}/${inner.name}")?)
+            }
+        } else { s.files.insert("/${entry.name}", std.sys.Fs.read("$directory/${entry.name}")?) }
+    }
+    s
+}
+
+priv struct HlsTestSpan { packets: u64 = 0, start: f64 = 1000000.0, end: f64 = 0.0 }
+
+/// Each stream's packet count, start and end, from ffprobe; and what FFmpeg complains about when it
+/// decodes the whole file.
+priv fn hls_test_measure(file: str) -> (Vec<HlsTestSpan>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ToolError, std.Malformed } {
+    let probe = hls_test_tool("ffprobe") ?? "ffprobe"
+    let (listed, _) = hls_test_run(probe, "", ["-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", file.clone()])?
+    let streams: Vec<HlsTestSpan> = []
+    for line in std.text.lines(listed) {
+        let fields = line.trim().split(",")
+        if fields.len() < 3 { continue }
+        let index = std.text.parse_u64(fields[0]) ?? continue
+        let start = std.num.parse_f64(fields[1])?
+        let end = start + std.num.parse_f64(fields[2])?
+        while streams.len() <= index { streams.push(HlsTestSpan {}) }
+        streams[index].packets += 1
+        if start < streams[index].start { streams[index].start = start }
+        if end > streams[index].end { streams[index].end = end }
+    }
+    let (_, complaints) = hls_test_run(hls_test_tool("ffmpeg") ?? "ffmpeg", "", ["-v", "warning", "-i", file.clone(), "-f", "null", "-"])?
+    (streams, complaints)
+}
+
+priv fn hls_test_near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() < by }
+
+/// Two seconds of programme, two of an ad on its own clock, then the programme's next two: 180
+/// pictures over six seconds, without a gap. Gives what is wrong, if anything.
+priv fn hls_test_spliced(ad: Vec<str>, programme: Vec<str>) -> str needs { HlsTestMachine }
+    fails { ToolError, PawketError, std.sys.IoError, std.Malformed } {
+    let (source, out) = hls_test_folders()?
+    defer std.test.TempDir.close_quiet(move source)
+    defer std.test.TempDir.close_quiet(move out)
+    let folder = source.path()
+    hls_test_cut(folder, "a", 2, 100, programme)?
+    hls_test_cut(folder, "ad", 2, 0, ad)?
+    hls_test_cut(folder, "b", 2, 102, programme)?
+    let gap = "#EXT-X-DISCONTINUITY\n"
+    let show: Vec<u8> = []
+    show.push_str("#EXTM3U\n#EXT-X-VERSION:7\n${hls_test_body(folder, "a")?}$gap${hls_test_body(folder, "ad")?}$gap${hls_test_body(folder, "b")?}#EXT-X-ENDLIST\n")
+    std.sys.Fs.write("$folder/show.m3u8", show)?
+    provide { HlsScriptedSite(hls_test_folder_site(folder)?), HlsScriptedCrew } {
+        let saved = hls_test_save(hls_test_tool("ffmpeg") ?? "", out.path(), hls_test_origin("/show.m3u8")?, HLS_BEST)
+        if saved is .Err(why) { return why.error.message() }
+        let (streams, complaints) = hls_test_measure("${out.path()}/show.mp4")?
+        if complaints.len() > 0 { return complaints }
+        if streams.len() != 2 { return "${streams.len()} streams" }
+        let (picture, sound) = (streams[0].clone(), streams[1].clone())
+        if picture.packets != 180 { return "${picture.packets} pictures" }
+        if !hls_test_near(picture.start, 0.0, 0.1) || !hls_test_near(picture.end, 6.0, 0.1) { return "pictures from ${picture.start} to ${picture.end}" }
+        if !hls_test_near(sound.start, 0.0, 0.1) || !hls_test_near(sound.end, 6.0, 0.15) { return "sound from ${sound.start} to ${sound.end}" }
+    }
+    "in step"
+}
+
+priv fn hls_test_has_ffmpeg() -> bool needs { std.sys.Fs } { hls_test_tool("ffmpeg") is .Some(_) && hls_test_tool("ffprobe") is .Some(_) }
+
+test "hls engine: an ad in a transport stream keeps length and sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        // Its streams are numbered differently too.
+        if hls_test_has_ffmpeg() { std.test.assert_eq_str("the show", hls_test_spliced(["-mpegts_start_pid", "0x200"], [])?, "in step") }
+    }
+}
+
+test "hls engine: an ad in an fmp4 stream keeps length and sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        let fmp4: Vec<str> = ["-hls_segment_type", "fmp4"]
+        if hls_test_has_ffmpeg() { std.test.assert_eq_str("the show", hls_test_spliced(fmp4, fmp4)?, "in step") }
+    }
+}
+
+/// Saves a stream whose sound is separate, as video and as sound alone. Gives what is wrong.
+priv fn hls_test_separate() -> str needs { HlsTestMachine } fails { ToolError, PawketError, std.sys.IoError, std.Malformed } {
+    let (source, out) = hls_test_folders()?
+    defer std.test.TempDir.close_quiet(move source)
+    defer std.test.TempDir.close_quiet(move out)
+    let folder = source.path()
+    hls_test_cut(folder, "video", 6, 10, ["-map", "0"])?
+    hls_test_cut(folder, "sound", 6, 10, ["-map", "1"])?
+    let show: Vec<u8> = []
+    show.push_str("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES,URI=\"sound/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=320x180,CODECS=\"avc1.64,mp4a.40.2\",AUDIO=\"a\"\nvideo/index.m3u8\n")
+    std.sys.Fs.write("$folder/show.m3u8", show)?
+    provide { HlsScriptedSite(hls_test_folder_site(folder)?), HlsScriptedCrew } {
+        let ffmpeg = hls_test_tool("ffmpeg") ?? ""
+        for id in ["hls-180p", "hls-mp3-128", "hls-audio-m4a"] {
+            let saved = hls_test_save(ffmpeg, out.path(), hls_test_origin("/show.m3u8")?, id)
+            if saved is .Err(why) { return "$id: ${why.error.message()}" }
+        }
+        let (streams, complaints) = hls_test_measure("${out.path()}/show.mp4")?
+        if complaints.len() > 0 || streams.len() != 2 || streams[0].packets != 180 { return "$complaints ${streams.len()} ${streams[0].packets}" }
+        for s in streams { if !hls_test_near(s.start, 0.0, 0.1) || !hls_test_near(s.end, 6.0, 0.1) { return "from ${s.start} to ${s.end}" } }
+        for name in ["show.mp3", "show.m4a"] {
+            let (streams, complaints) = hls_test_measure("${out.path()}/$name")?
+            if complaints.len() > 0 || streams.len() != 1 { return "$name: $complaints ${streams.len()}" }
+            if !hls_test_near(streams[0].end, 6.0, 0.15) { return "$name ends at ${streams[0].end}" }
+        }
+    }
+    "in step"
+}
+
+test "hls engine: separate sound and picture stay in step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, LinkPolicy.Public } {
+        if hls_test_has_ffmpeg() { std.test.assert_eq_str("the show", hls_test_separate()?, "in step") }
+    }
+}

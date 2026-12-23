@@ -1,0 +1,239 @@
+/// A yt-dlp that stays running for quick public YouTube audio, so a save needn't wait for Python to
+/// start. It takes one request at a time as a line of JSON, and answers with lines of JSON.
+namespace pawket_blood
+
+/// The extractor that reads those requests, the only plugin this yt-dlp may load.
+const YTDLP_WORKER_PLUGIN: str = r#""""Pawket's private, pipe-driven extractor for public YouTube audio tracks."""
+import json
+import re
+import sys
+
+from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.utils import DownloadError
+
+
+class PawketAudioIE(InfoExtractor):
+    _VALID_URL = r"pawket-audio:worker$"
+
+    def _real_extract(self, url):
+        engine = self._downloader
+
+        def reply(message):
+            print(json.dumps(message), file=sys.stdout, flush=True)
+
+        def progress(update):
+            if update.get("status") == "downloading":
+                reply({"written": update.get("downloaded_bytes", 0),
+                       "total": update.get("total_bytes")})
+
+        # Initialize the extractor while the worker is idle before its first link.
+        engine.get_info_extractor("Youtube").initialize()
+        engine.add_progress_hook(progress)
+        for line in sys.stdin:
+            request = json.loads(line)
+            video_id = request["id"]
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+                reply({"done": False})
+                continue
+            engine.params["paths"] = {"home": request["directory"]}
+            try:
+                info = engine.extract_info("https://www.youtube.com/watch?v=" + video_id,
+                                           ie_key="Youtube", download=True)
+                reply({"done": bool(info and info.get("requested_downloads"))})
+            except DownloadError as error:
+                # Avoid repeating this same client when it has no usable track.
+                unavailable = any(reason in str(error) for reason in (
+                    "Requested format is not available", "No video formats found", "HTTP Error 403"))
+                reply({"done": False, "unavailable": unavailable})
+            except Exception:
+                reply({"done": False})
+        return self.playlist_result([])
+"#
+
+const YTDLP_PLUGIN_DIR: str = "pawket/yt_dlp_plugins/extractor"
+
+struct YtdlpSession {
+    child: std.sys.IoChild,
+    proxy: YtdlpProxy,
+    /// The folder that holds the plugin.
+    plugin: str,
+    replies: YtdlpLines,
+}
+
+struct YtdlpWarm {
+    session: Option<YtdlpSession>,
+    /// A download has the session, or is starting one.
+    busy: bool,
+}
+
+/// One helper, shared by the copies of a backend.
+struct YtdlpWorker { warm: Shared<Mutex<YtdlpWarm>> }
+
+fn YtdlpWorker.new() -> YtdlpWorker {
+    YtdlpWorker { warm: Shared.new_mutex(YtdlpWarm { session: Option<YtdlpSession>.None, busy: false }) }
+}
+
+fn YtdlpWorker.share(w: YtdlpWorker) -> YtdlpWorker { YtdlpWorker { warm: w.warm.share() } }
+
+/// The last copy to go ends the helper.
+fn YtdlpWorker.release(move w: YtdlpWorker) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let YtdlpWorker { warm } = move w
+    Shared.release_mutex_with(move warm) { move left =>
+        let YtdlpWarm { session, busy: _ } = move left
+        ytdlp_end_session(move session)
+    }
+}
+
+priv fn ytdlp_end_session(move session: Option<YtdlpSession>) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    match move session {
+        .Some(s) => {
+            let YtdlpSession { child, proxy, plugin, replies: _ } = move s
+            std.sys.IoChild.abort(move child)
+            YtdlpProxy.close(move proxy)
+            std.sys.Fs.remove_tree(plugin) ?? ()
+        },
+        .None => {},
+    }
+}
+
+priv fn ytdlp_start_session(backend: YtdlpBackend) -> YtdlpSession
+    needs { std.sys.Process, std.sys.Net, std.sys.Fs } fails { PawketError } {
+    let plugin = ytdlp_private_folder("/tmp", "pawket-worker")?
+    let proxy = try { YtdlpProxy.start()? } catch { e => { std.sys.Fs.remove_tree(plugin) ?? (); fail e } }
+    let started: Option<std.sys.IoChild> = try {
+        std.sys.Fs.make_dir_all("$plugin/$YTDLP_PLUGIN_DIR")?
+        ytdlp_write_new("$plugin/$YTDLP_PLUGIN_DIR/audio.py", YTDLP_WORKER_PLUGIN, 0o600)?
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = std.sys.StdinMode.Pipe
+        options.stderr = std.sys.Stream.Null
+        Option.Some(ytdlp_start(ytdlp_guarded_args(YTDLP_START_HELPER, backend, proxy, ytdlp_worker_args(plugin)), options)?)
+    } catch { _ => Option.None }
+    match move started {
+        .Some(child) => YtdlpSession { child: move child, proxy: move proxy, plugin, replies: YtdlpLines { waiting: std.bytes.Bytes.new() } },
+        .None => {
+            YtdlpProxy.close(move proxy)
+            std.sys.Fs.remove_tree(plugin) ?? ()
+            fail PawketError.BackendUnavailable
+        },
+    }
+}
+
+priv fn ytdlp_worker_args(plugin: str) -> Vec<str> {
+    [
+        "--plugin-dirs", plugin.clone(), "--quiet", "--no-progress", "--no-simulate", "--no-mtime", "-f", "ba",
+        "--match-filter", YTDLP_NOT_LIVE,
+        // Public audio jobs use title and live status from the player. Skip the watch-page
+        // recommendations and their separate API fallback.
+        "--extractor-args", "youtube:player_client=tv_samsung;skip=hls,dash;webpage_skip=initial_data;player_skip=initial_data,configs",
+        "-o", YTDLP_OUTPUT_TEMPLATE, "--", "pawket-audio:worker",
+    ]
+}
+
+/// Starts the helper before it is needed.
+fn YtdlpWorker.warm(w: YtdlpWorker, backend: YtdlpBackend) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let idle = Shared.with_mutex(w.warm) { mut slot => if slot.busy || slot.session is .Some(_) { false } else { slot.busy = true; true } }
+    if !idle { return }
+    let made: Option<YtdlpSession> = try { Option.Some(ytdlp_start_session(backend)?) } catch { _ => Option.None }
+    ytdlp_put_session(w, move made)
+}
+
+priv fn ytdlp_put_session(w: YtdlpWorker, move session: Option<YtdlpSession>) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let old = Shared.with_mutex(w.warm) { mut slot => { slot.busy = false; std.mem.replace(mut slot.session, move session) } }
+    ytdlp_end_session(move old)
+}
+
+@derive(std.Json)
+struct YtdlpAsk { id: str, directory: str }
+
+struct YtdlpReply { done: Option<bool>, unavailable: bool, written: Option<u64>, total: Option<u64> }
+
+priv fn ytdlp_read_reply(line: str) -> YtdlpReply fails { YtdlpOdd } {
+    let doc = std.json.Doc.parse_bytes(line) ?? fail YtdlpOdd {}
+    let root = doc.root()
+    if !root.is_object() { fail YtdlpOdd {} }
+    let unavailable = ytdlp_json_bool(root, "unavailable")?
+    YtdlpReply {
+        done: ytdlp_json_bool(root, "done")?,
+        unavailable: unavailable == Option.Some(true),
+        written: ytdlp_json_u64(root, "written")?,
+        total: ytdlp_json_u64(root, "total")?,
+    }
+}
+
+/// Saves one video's audio into `directory`. False when an ordinary run should do it instead.
+fn YtdlpWorker.download(w: YtdlpWorker, backend: YtdlpBackend, id: str, directory: str, progress: Progress) -> bool
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { PawketError } {
+    // A second download at the same time can use an ordinary run.
+    let free = Shared.with_mutex(w.warm) { mut slot => if slot.busy { false } else { slot.busy = true; true } }
+    if !free { return false }
+    let waiting: Option<YtdlpSession> = Shared.with_mutex(w.warm) { mut slot => std.mem.replace(mut slot.session, Option<YtdlpSession>.None) }
+    let session = ytdlp_running_session(move waiting, backend)
+    match move session {
+        .Some(s) => {
+            let answer: Result<bool, PawketError> = try { Result.Ok(ytdlp_ask_session(s.proxy, mut s.child, mut s.replies, id, directory, progress)?) } catch { e => Result.Err(e) }
+            // These two answers leave it ready for the next request. After anything else, a stop
+            // included, the whole group goes.
+            let ready = match answer { .Ok(_) => true, .Err(e) => e is .FormatUnavailable }
+            if ready { ytdlp_put_session(w, Option.Some(move s)); return answer? }
+            ytdlp_end_session(Option.Some(move s))
+            ytdlp_put_session(w, Option<YtdlpSession>.None)
+            if progress.stopped() { fail PawketError.Network { why: "stopped" } }
+            false
+        },
+        .None => { ytdlp_put_session(w, Option<YtdlpSession>.None); false },
+    }
+}
+
+/// The waiting session while its program still runs, or else a new one. None when that won't start.
+priv fn ytdlp_running_session(move waiting: Option<YtdlpSession>, backend: YtdlpBackend) -> Option<YtdlpSession>
+    needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    match move waiting {
+        .Some(s) => {
+            if try { s.child.try_wait()? is .None } catch { _ => false } { return Option.Some(move s) }
+            ytdlp_end_session(Option.Some(move s))
+        },
+        .None => {},
+    }
+    try { Option.Some(ytdlp_start_session(backend)?) } catch { _ => Option<YtdlpSession>.None }
+}
+
+/// The helper only has its connections while it works on a request.
+priv fn ytdlp_ask_session(proxy: YtdlpProxy, mut child: std.sys.IoChild, mut replies: YtdlpLines, id: str, directory: str, progress: Progress) -> bool
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { PawketError } {
+    let stop = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop)
+    scope {
+        let served = fork { proxy.serve(stop) }
+        let answer: Result<bool, PawketError> = try { Result.Ok(ytdlp_converse(mut child, mut replies, id, directory, progress)?) } catch { e => Result.Err(e) }
+        stop.with { a => a.store(true, .Release) }
+        std.tasks.Task.join_ok(move served)
+        answer?
+    }
+}
+
+priv fn ytdlp_converse(mut child: std.sys.IoChild, mut replies: YtdlpLines, id: str, directory: str, progress: Progress) -> bool
+    needs { std.sys.Clock } fails { PawketError } {
+    let line = std.json.encode(YtdlpAsk { id: id.clone(), directory: directory.clone() })
+    line.push("\n")
+    child.write_all(line) ?? fail PawketError.BackendUnavailable
+    let end = std.sys.Clock.now() + YTDLP_DOWNLOAD_MS * 1_000_000
+    loop {
+        while ytdlp_next_line(mut replies) is .Some(said) {
+            let reply = try { ytdlp_read_reply(said)? } catch { _ => fail PawketError.BackendUnavailable }
+            if reply.done is .Some(ok) {
+                if reply.unavailable { fail PawketError.FormatUnavailable }
+                return ok
+            }
+            if reply.written is .Some(written) {
+                progress.set_written(written)
+                progress.set_total(reply.total)
+            }
+        }
+        if progress.stopped() || std.sys.Clock.now() > end || replies.waiting.len() > YTDLP_MAX_LINE_BYTES { fail PawketError.BackendUnavailable }
+        let got: Option<u64> = try { Option.Some(child.read_stdout_within(mut replies.waiting, YTDLP_LOOK_NS)?) } catch {
+            e => { if !(e.kind is .TimedOut || e.kind is .WouldBlock) { fail PawketError.BackendUnavailable }; Option.None }
+        }
+        if got == Option.Some(0u64) { fail PawketError.BackendUnavailable }
+    }
+}

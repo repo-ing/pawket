@@ -1,0 +1,264 @@
+/// One timeline for a track cut into runs by discontinuities.
+///
+/// After a discontinuity a playlist's timestamps may start anywhere: an inserted ad counts from its
+/// own zero, and what follows it goes back to the programme's clock. Joined as they are, players and
+/// FFmpeg guess at the gaps. So every run after the first is moved to start where the pictures before
+/// it end. Separate sound moves by exactly as much as the pictures of the same run, because both
+/// count on the same clock, which keeps them in step however uneven the runs' ends are.
+///
+/// A track in one run passes through untouched.
+namespace pawket_blood
+
+/// A run that starts this close to the end of the last one, in seconds, is already on the same
+/// timeline and stays where it is.
+priv const HLS_CONTINUES_WITHIN: f64 = 0.5
+/// Times past this many ticks aren't a clock's.
+priv const HLS_MOST_TICKS: f64 = 9007199254740992.0
+
+/// How far each run of the pictures has moved, for the sound to follow. One task adds to both
+/// tracks, so sound that is ahead waits in its queue until `settled` says the shift is known.
+priv struct HlsShifts {
+    /// Seconds by run.
+    known: Vec<f64> = [],
+    /// No more will come.
+    closed: bool = false,
+}
+
+priv fn hls_shifts_settled(s: HlsShifts, run: u64) -> bool { s.closed || run < s.known.len() }
+
+/// Where a track's clock stands, kept with its resume record.
+@derive(Eq, Show, std.Json)
+priv struct HlsMark {
+    /// Seconds each run so far has moved.
+    shifts: Vec<f64> = [],
+    /// When the media so far ends, on the joined timeline.
+    end: Option<f64> = Option.None,
+}
+
+priv struct HlsClock {
+    /// More than one run or init section: timestamps need looking at.
+    active: bool,
+    /// The pictures lead; separate sound follows them.
+    follows: bool,
+    mark: HlsMark = HlsMark {},
+    tracks: Option<Vec<HlsMp4Track>> = Option.None,
+}
+
+/// Goes back to `mark`, for a file that starts with init section `init`.
+priv fn hls_clock_restore(mut c: HlsClock, mark: HlsMark, init: Option<Vec<u8>>) {
+    c.tracks = if init is .Some(section) { hls_mp4_tracks(section) } else { Option.None }
+    c.mark = mark.clone()
+}
+
+/// Takes an init section. Says whether to write it: only the first is needed, and later ones must
+/// describe the same tracks.
+priv fn hls_clock_init(mut c: HlsClock, data: [u8]) -> bool fails { PawketError } {
+    if !c.active { return true }
+    let tracks = hls_mp4_tracks(data) ?? fail PawketError.Unsupported
+    if c.tracks is .Some(known) {
+        // An ad in another size or codec: no one track can hold both.
+        if known != tracks { fail PawketError.Unsupported }
+        return false
+    }
+    c.tracks = .Some(tracks)
+    true
+}
+
+/// Puts a segment of `run` on the joined timeline.
+priv fn hls_clock_place(mut c: HlsClock, mut shifts: HlsShifts, run: u64, mut data: Vec<u8>) fails { PawketError } {
+    if !c.active { return }
+    if c.tracks is .Some(tracks) {
+        let own = tracks.clone()
+        c.place_mp4(mut shifts, run, own, mut data)?
+    } else if hls_ts_is(data) {
+        c.place_ts(mut shifts, run, mut data)?
+    }
+    // Bare AAC or MP3 has no timestamps to move.
+}
+
+priv fn hls_ticks(seconds: f64, rate: f64) -> i64 fails { PawketError } {
+    let ticks = (seconds * rate).round()
+    if !(ticks.abs() <= HLS_MOST_TICKS) { fail PawketError.Unsupported }
+    ticks.to_i64()
+}
+
+priv fn HlsClock.near(c: HlsClock, value: i64) -> i64 fails { PawketError } {
+    let .Some(end) = c.mark.end else { return value }
+    hls_ts_unwrap_near(value, hls_ticks(end, HLS_TS_RATE)?)
+}
+
+/// How far the last run moved.
+priv fn HlsClock.before(c: HlsClock) -> f64 {
+    if c.mark.shifts.len() > 0 { c.mark.shifts[c.mark.shifts.len() - 1] } else { 0.0 }
+}
+
+priv fn HlsClock.place_ts(mut c: HlsClock, mut shifts: HlsShifts, run: u64, mut data: Vec<u8>) fails { PawketError } {
+    let spans = hls_ts_spans(data)
+    let span = spans.video ?? spans.audio ?? return
+    let as_it_is = c.near(span.start + hls_ticks(c.before(), HLS_TS_RATE)?)?.to_f64() / HLS_TS_RATE
+    let shift = c.shift(mut shifts, run, span.start.to_f64() / HLS_TS_RATE, as_it_is)?
+    let ticks = hls_ticks(shift, HLS_TS_RATE)?
+    let end = c.near(span.end + ticks)?.to_f64() / HLS_TS_RATE
+    if shift != 0.0 { hls_ts_shift(mut data, ticks) }
+    c.reach(end)
+}
+
+priv fn HlsClock.place_mp4(mut c: HlsClock, mut shifts: HlsShifts, run: u64, tracks: Vec<HlsMp4Track>, mut data: Vec<u8>) fails { PawketError } {
+    let fragments = hls_mp4_fragments(data, tracks) ?? fail PawketError.Unsupported
+    if fragments.len() == 0 { return }
+    let lead = fragments[0].track
+    for f in fragments {
+        if tracks[f.track].is_video { lead = f.track; break }
+    }
+    let rate = tracks[lead].timescale.to_f64()
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for f in fragments {
+        if f.track != lead { continue }
+        if f.ticks > std.u64.MAX - f.start { fail PawketError.Unsupported }
+        if f.start < first { first = f.start }
+        if f.start + f.ticks > last { last = f.start + f.ticks }
+    }
+    let start = first.to_f64() / rate
+    let as_it_is = start + c.before()
+    let shift = c.shift(mut shifts, run, start, as_it_is)?
+    if shift != 0.0 {
+        let ticks: Vec<i64> = []
+        for track in tracks { ticks.push(hls_ticks(shift, track.timescale.to_f64())?) }
+        if !hls_mp4_shift(mut data, fragments, ticks) { fail PawketError.Unsupported }
+    }
+    c.reach(last.to_f64() / rate + shift)
+}
+
+/// Seconds to move a segment of `run` by. `start` is when it starts on its own clock, `as_it_is`
+/// when it would start with the last run's shift.
+priv fn HlsClock.shift(mut c: HlsClock, mut shifts: HlsShifts, run: u64, start: f64, as_it_is: f64) -> f64 fails { PawketError } {
+    if c.follows {
+        // Pictures and sound that don't change clocks together are beyond this engine.
+        if run >= shifts.known.len() { fail PawketError.Unsupported }
+        let shift = shifts.known[run]
+        c.mark.shifts = [shift]
+        return shift
+    }
+    while c.mark.shifts.len() <= run {
+        let next = 0.0
+        if c.mark.shifts.len() > 0 && c.mark.end is .Some(end) {
+            next = if (as_it_is - end).abs() <= HLS_CONTINUES_WITHIN { c.before() } else { end - start }
+        }
+        c.mark.shifts.push(next)
+    }
+    if c.mark.shifts.len() > shifts.known.len() { shifts.known = c.mark.shifts.clone() }
+    c.mark.shifts[run]
+}
+
+priv fn HlsClock.reach(mut c: HlsClock, end: f64) {
+    let known = c.mark.end ?? end
+    c.mark.end = .Some(if known > end { known } else { end })
+}
+
+priv fn hls_test_picture(at: i64) -> Vec<u8> {
+    hls_test_joined([
+        hls_test_packet(256, 0xe0, at, .None, "picture"),
+        hls_test_packet(256, 0xe0, at + 3_000, .None, "picture"),
+    ])
+}
+
+priv fn hls_test_start(data: [u8]) -> i64 {
+    let spans = hls_ts_spans(data)
+    let span = spans.video ?? spans.audio ?? return -1
+    span.start
+}
+
+test "hls clock: an ad between two halves plays without a gap" {
+    let shifts = HlsShifts {}
+    let clock = HlsClock { active: true, follows: false }
+    // Two pictures last 6000 ticks. The ad counts from its own start and the second half goes on
+    // where the first left off.
+    let starts: Vec<i64> = []
+    let runs: Vec<(u64, i64)> = [(0, 126_000), (1, 900_000), (1, 906_000), (2, 132_000)]
+    for (run, at) in runs {
+        let data = hls_test_picture(at)
+        hls_clock_place(mut clock, mut shifts, run, mut data)?
+        starts.push(hls_test_start(data))
+    }
+    assert starts == [126_000, 132_000, 138_000, 144_000]
+    // Sound 1000 ticks behind the pictures in every run stays so.
+    let sound = HlsClock { active: true, follows: true }
+    let heard: Vec<i64> = []
+    let sounds: Vec<(u64, i64)> = [(0, 127_000), (1, 901_000), (1, 907_000), (2, 133_000)]
+    for (run, at) in sounds {
+        let data = hls_test_packet(257, 0xc0, at, .None, "sound")
+        hls_clock_place(mut sound, mut shifts, run, mut data)?
+        heard.push(hls_test_start(data))
+    }
+    assert heard == [127_000, 133_000, 139_000, 145_000]
+}
+
+test "hls clock: a run that carries on is left alone even across a wrap" {
+    let shifts = HlsShifts {}
+    let clock = HlsClock { active: true, follows: false }
+    let runs: Vec<(u64, i64)> = [(0, HLS_TS_WRAP - 6_000), (1, 900), (2, 6_900)]
+    for (run, at) in runs {
+        let original = hls_test_picture(at)
+        let data = original.clone()
+        hls_clock_place(mut clock, mut shifts, run, mut data)?
+        assert data == original
+    }
+}
+
+test "hls clock: mp4 runs move each track by its own timescale" {
+    let shifts = HlsShifts {}
+    let clock = HlsClock { active: true, follows: false }
+    let section = hls_test_init(hls_test_both_tracks(), 0, "avc1")
+    assert hls_clock_init(mut clock, section)?
+    // Written once.
+    assert !hls_clock_init(mut clock, section)?
+    let refused = try { let _ = hls_clock_init(mut clock, hls_test_init(hls_test_both_tracks(), 0, "hvc1"))?; false } catch { e => e is PawketError.Unsupported }
+    assert refused
+    let first = hls_test_both(0, 0)
+    hls_clock_place(mut clock, mut shifts, 0, mut first)?
+    assert first == hls_test_both(0, 0)
+    // Ten minutes later on its own clock, it follows the first second.
+    let second = hls_test_both(600 * 90_000, 600 * 48_000)
+    hls_clock_place(mut clock, mut shifts, 1, mut second)?
+    assert second == hls_test_both(90_000, 48_000)
+}
+
+priv fn hls_test_both(video: u64, sound: u64) -> Vec<u8> {
+    hls_test_joined([hls_test_segment(1, video, true, [90_000]), hls_test_segment(2, sound, true, [48_000])])
+}
+
+priv fn hls_test_play(stop: u64) -> Vec<i64> fails { PawketError, std.json.Bad } {
+    let shifts = HlsShifts {}
+    let clock = HlsClock { active: true, follows: false }
+    let starts: Vec<i64> = []
+    let runs: Vec<(u64, i64)> = [(0, 9_000), (1, 900_000), (1, 906_000), (2, 15_000)]
+    for at in 0..runs.len() {
+        let (run, pts) = runs[at]
+        if at == stop {
+            let saved = std.json.encode(clock.mark)
+            clock = HlsClock { active: true, follows: false }
+            shifts = HlsShifts {}
+            hls_clock_restore(mut clock, std.json.decode<HlsMark>(saved)?, .None)
+        }
+        let data = hls_test_picture(pts)
+        hls_clock_place(mut clock, mut shifts, run, mut data)?
+        starts.push(hls_test_start(data))
+    }
+    starts
+}
+
+test "hls clock: a restored clock carries on the same" {
+    for stop in 1u64..4u64 { assert hls_test_play(stop)? == hls_test_play(99)? }
+}
+
+test "hls clock: sound stops waiting when the pictures stop" {
+    let shifts = HlsShifts {}
+    let sound = HlsClock { active: true, follows: true }
+    assert !hls_shifts_settled(shifts, 0)
+    shifts.closed = true
+    assert hls_shifts_settled(shifts, 0)
+    let data = hls_test_packet(257, 0xc0, 0, .None, "sound")
+    let refused = try { hls_clock_place(mut sound, mut shifts, 0, mut data)?; false } catch { e => e is PawketError.Unsupported }
+    assert refused
+}

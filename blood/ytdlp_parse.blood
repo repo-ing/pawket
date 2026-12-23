@@ -1,0 +1,752 @@
+/// Pure translation between yt-dlp's JSON and Pawket's format model.
+///
+/// Nothing here runs a process or touches the network, so every rule is covered by fixture tests.
+namespace pawket_blood
+
+pub const YTDLP_PROVIDER: str = "ytdlp"
+/// Playlist entries listed per inspection.
+pub const YTDLP_MAX_ENTRIES: u64 = 50
+/// Said when a link is a live stream or one that hasn't started.
+pub const YTDLP_LIVE: str = "This is a live or upcoming stream. Pawket can save it once it has ended."
+const YTDLP_MAX_TITLE_CHARS: u64 = 200
+const YTDLP_MAX_MESSAGE_CHARS: u64 = 200
+/// The most caption tracks listed for one link.
+const YTDLP_MAX_CAPTION_TRACKS: u64 = 40
+/// The language taken as spoken when a site doesn't say. Tracks arrive sorted by name, and any
+/// guess is better than whichever comes first.
+const YTDLP_LIKELY_LANGUAGE: str = "en"
+/// More automatic tracks than this, with no original marked, are machine translations.
+const YTDLP_MAX_PLAIN_AUTOMATIC: u64 = 10
+
+/// What Pawket reads from yt-dlp's `-J` output.
+pub struct YtdlpInfo {
+    priv kind: Option<str>,
+    priv title: Option<str>,
+    priv webpage_url: Option<str>,
+    priv thumbnail: Option<str>,
+    priv language: Option<str>,
+    priv subtitles: Vec<YtdlpCaptions>,
+    priv automatic: Vec<YtdlpCaptions>,
+    priv is_live: Option<bool>,
+    priv live_status: Option<str>,
+    priv duration: Option<f64>,
+    priv playlist_count: Option<u64>,
+    priv extractor_key: Option<str>,
+    priv formats: Vec<YtdlpFormat>,
+    /// None in the list is an entry yt-dlp couldn't read.
+    priv entries: Option<Vec<Option<YtdlpListed>>>,
+    /// Single-file results put their only format at the top level.
+    priv top: YtdlpFormat,
+}
+
+struct YtdlpFormat {
+    ext: Option<str>,
+    vcodec: Option<str>,
+    acodec: Option<str>,
+    height: Option<f64>,
+    filesize: Option<f64>,
+    filesize_approx: Option<f64>,
+    abr: Option<f64>,
+    tbr: Option<f64>,
+}
+
+struct YtdlpListed { url: Option<str>, webpage_url: Option<str>, title: Option<str>, duration: Option<f64> }
+
+/// One language with a plain name and a WebVTT or SRT version.
+struct YtdlpCaptions { lang: str, name: Option<str> }
+
+/// JSON whose fields have another type than yt-dlp gives them.
+pub struct YtdlpOdd {}
+
+// ---- Reading fields: missing and null are none, another type is refused ----
+
+priv fn ytdlp_json_field(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let found = n.get(key)?
+    if found.is_null() { Option.None } else { Option.Some(found) }
+}
+
+priv fn ytdlp_json_str(n: std.json.DocNode, key: str) -> Option<str> fails { YtdlpOdd } {
+    let .Some(v) = ytdlp_json_field(n, key) else { return Option.None }
+    let .Some(text) = v.as_str() else { fail YtdlpOdd {} }
+    Option.Some(text)
+}
+
+priv fn ytdlp_json_f64(n: std.json.DocNode, key: str) -> Option<f64> fails { YtdlpOdd } {
+    let .Some(v) = ytdlp_json_field(n, key) else { return Option.None }
+    let .Some(x) = v.as_f64() else { fail YtdlpOdd {} }
+    Option.Some(x)
+}
+
+priv fn ytdlp_json_u64(n: std.json.DocNode, key: str) -> Option<u64> fails { YtdlpOdd } {
+    let .Some(v) = ytdlp_json_field(n, key) else { return Option.None }
+    let .Some(x) = v.as_u64() else { fail YtdlpOdd {} }
+    Option.Some(x)
+}
+
+priv fn ytdlp_json_bool(n: std.json.DocNode, key: str) -> Option<bool> fails { YtdlpOdd } {
+    let .Some(v) = ytdlp_json_field(n, key) else { return Option.None }
+    let .Some(x) = v.as_bool() else { fail YtdlpOdd {} }
+    Option.Some(x)
+}
+
+/// Extras that an odd extractor may give in another shape: a bad one is dropped rather than failing
+/// the whole inspection.
+priv fn ytdlp_json_lenient(n: std.json.DocNode, key: str) -> Option<str> { n.get(key)?.as_str() }
+
+priv fn ytdlp_read_format(n: std.json.DocNode) -> YtdlpFormat fails { YtdlpOdd } {
+    if !n.is_object() { fail YtdlpOdd {} }
+    YtdlpFormat {
+        ext: ytdlp_json_str(n, "ext")?,
+        vcodec: ytdlp_json_str(n, "vcodec")?,
+        acodec: ytdlp_json_str(n, "acodec")?,
+        height: ytdlp_json_f64(n, "height")?,
+        filesize: ytdlp_json_f64(n, "filesize")?,
+        filesize_approx: ytdlp_json_f64(n, "filesize_approx")?,
+        abr: ytdlp_json_f64(n, "abr")?,
+        tbr: ytdlp_json_f64(n, "tbr")?,
+    }
+}
+
+priv fn ytdlp_read_listed(n: std.json.DocNode) -> YtdlpListed fails { YtdlpOdd } {
+    if !n.is_object() { fail YtdlpOdd {} }
+    YtdlpListed {
+        url: ytdlp_json_str(n, "url")?,
+        webpage_url: ytdlp_json_str(n, "webpage_url")?,
+        title: ytdlp_json_str(n, "title")?,
+        duration: ytdlp_json_f64(n, "duration")?,
+    }
+}
+
+/// Caption tracks, read leniently: an extractor that gives them in an odd shape loses its captions,
+/// not its inspection. Kept are those with a plain name and a WebVTT or SRT version, sorted by name.
+priv fn ytdlp_read_captions(n: std.json.DocNode, key: str) -> Vec<YtdlpCaptions> {
+    let found: Vec<YtdlpCaptions> = []
+    let .Some(map) = n.get(key) else { return found }
+    if !map.is_object() { return found }
+    let fields = map.fields()
+    while fields.next(map) is .Some(field) {
+        let lang = field.key_str()
+        // A repeated name: the last one counts, and only one of them does.
+        let list = map.get(lang) ?? continue
+        if !list.is_array() || !captions_is_plain_language(lang) { continue }
+        let readable = false
+        let name: Option<str> = Option.None
+        let elems = list.elems()
+        while elems.next(list) is .Some(format) {
+            if !format.is_object() { continue }
+            let ext = ytdlp_json_lenient(format, "ext") ?? ""
+            if ext == "vtt" || ext == "srt" { readable = true }
+            if name is .None { name = ytdlp_json_lenient(format, "name") }
+        }
+        if readable { found.push(YtdlpCaptions { lang, name }) }
+    }
+    found.sort_by({ a, b => a.lang.cmp(b.lang) })
+    let all: Vec<YtdlpCaptions> = []
+    for t in found {
+        if all.len() > 0 && all[all.len() - 1].lang == t.lang { continue }
+        all.push(t.clone())
+    }
+    all
+}
+
+priv fn ytdlp_read_root(n: std.json.DocNode) -> YtdlpInfo fails { YtdlpOdd } {
+    if !n.is_object() { fail YtdlpOdd {} }
+    let formats: Vec<YtdlpFormat> = []
+    if ytdlp_json_field(n, "formats") is .Some(list) {
+        if !list.is_array() { fail YtdlpOdd {} }
+        let elems = list.elems()
+        while elems.next(list) is .Some(f) { formats.push(ytdlp_read_format(f)?) }
+    }
+    let entries: Option<Vec<Option<YtdlpListed>>> = Option.None
+    if ytdlp_json_field(n, "entries") is .Some(list) {
+        if !list.is_array() { fail YtdlpOdd {} }
+        let read: Vec<Option<YtdlpListed>> = []
+        let elems = list.elems()
+        while elems.next(list) is .Some(e) {
+            if e.is_null() { read.push(Option.None) } else { read.push(Option.Some(ytdlp_read_listed(e)?)) }
+        }
+        entries = Option.Some(read)
+    }
+    YtdlpInfo {
+        kind: ytdlp_json_str(n, "_type")?,
+        title: ytdlp_json_str(n, "title")?,
+        webpage_url: ytdlp_json_str(n, "webpage_url")?,
+        thumbnail: ytdlp_json_lenient(n, "thumbnail"),
+        language: ytdlp_json_lenient(n, "language"),
+        subtitles: ytdlp_read_captions(n, "subtitles"),
+        automatic: ytdlp_read_captions(n, "automatic_captions"),
+        is_live: ytdlp_json_bool(n, "is_live")?,
+        live_status: ytdlp_json_str(n, "live_status")?,
+        duration: ytdlp_json_f64(n, "duration")?,
+        playlist_count: ytdlp_json_u64(n, "playlist_count")?,
+        extractor_key: ytdlp_json_str(n, "extractor_key")?,
+        formats,
+        entries,
+        top: ytdlp_read_format(n)?,
+    }
+}
+
+/// Reads yt-dlp's `-J` output.
+pub fn ytdlp_read_info(json: [u8]) -> YtdlpInfo fails { PawketError } {
+    try {
+        let doc = std.json.Doc.parse_bytes(json)?
+        ytdlp_read_root(doc.root())?
+    } catch { _ => fail PawketError.SourceUnavailable { why: "yt-dlp returned unreadable details." } }
+}
+
+/// True when no site-specific extractor matched, only yt-dlp's generic page scan. Pawket's own
+/// providers are preferred for those links.
+pub fn YtdlpInfo.is_generic(info: YtdlpInfo) -> bool { info.extractor_key == Option.Some("Generic") }
+
+// ---- One format ----
+
+/// Containers that hold sound only. Ogg can hold video, but Ogg video is published as `.ogv`.
+const YTDLP_AUDIO_CONTAINERS: [str; 9] = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "wav", "weba"]
+
+priv fn ytdlp_codec_present(codec: Option<str>) -> Option<bool> {
+    match codec { .Some(name) => Option.Some(name != "none"), .None => Option.None }
+}
+
+/// Some extractors report `height: 0` for audio; only a real height suggests a picture when no codec
+/// is stated.
+priv fn YtdlpFormat.picture_height(f: YtdlpFormat) -> Option<u32> {
+    let h = f.height?
+    if h >= 1.0 && h <= 10000.0 { Option.Some(h.to_u32()) } else { Option.None }
+}
+
+/// True when the source states there is no video track, or states no codec and no height for a file
+/// in an audio-only container.
+priv fn YtdlpFormat.is_audio_only(f: YtdlpFormat) -> bool {
+    if f.vcodec is .Some(codec) { return codec == "none" }
+    if f.picture_height() is .Some(_) { return false }
+    let ext = ytdlp_clean_extension(f.ext) ?? return false
+    for i in 0..YTDLP_AUDIO_CONTAINERS.len() { if YTDLP_AUDIO_CONTAINERS[i] == ext { return true } }
+    false
+}
+
+priv fn YtdlpFormat.is_h264(f: YtdlpFormat) -> bool {
+    let .Some(stated) = f.vcodec else { return false }
+    let codec = std.text.ascii_lower_str(stated)
+    codec.starts_with("avc1") || codec.starts_with("avc3") || codec == "h264"
+}
+
+priv fn YtdlpFormat.track(f: YtdlpFormat) -> YtdlpTrack {
+    let size: Option<u64> = Option.None
+    let stated: Option<f64> = if f.filesize is .Some(_) { f.filesize } else { f.filesize_approx }
+    if stated is .Some(bytes) && bytes > 0.0 { size = Option.Some(bytes.to_u64()) }
+    let audio_only = f.is_audio_only()
+    let height = f.picture_height()
+    YtdlpTrack {
+        height,
+        has_video: (ytdlp_codec_present(f.vcodec) ?? height is .Some(_)) && !audio_only,
+        audio_only,
+        has_audio: ytdlp_codec_present(f.acodec),
+        h264: f.is_h264(),
+        extension: ytdlp_clean_extension(f.ext),
+        size,
+        audio_rate: f.abr ?? f.tbr ?? 0.0,
+    }
+}
+
+priv fn ytdlp_clean_extension(ext: Option<str>) -> Option<str> {
+    let .Some(stated) = ext else { return Option.None }
+    let ext = std.text.ascii_lower_str(stated.trim())
+    if ytdlp_alphanumeric(ext, 5) { Option.Some(ext) } else { Option.None }
+}
+
+/// `title` without control characters or space around it, at most 200 characters long; `fallback`
+/// when nothing is left.
+pub fn ytdlp_clean_title(title: Option<str>, fallback: str) -> str {
+    let .Some(stated) = title else { return fallback.clone() }
+    let clean = ""
+    let taken = 0u64
+    let begun = false
+    // Space is held back until something follows it, which trims the end.
+    let held = ""
+    let held_count = 0u64
+    for c: u32 in stated.chars() {
+        let space = std.text.is_whitespace(std.text.Char(c))
+        if space && !begun { continue }
+        let control = c < 32 || (c >= 127 && c <= 159)
+        if space {
+            if !control { held.push_scalar(c); held_count += 1 }
+            if taken + held_count >= YTDLP_MAX_TITLE_CHARS { break }
+            continue
+        }
+        begun = true
+        if control { continue }
+        if taken + held_count >= YTDLP_MAX_TITLE_CHARS { break }
+        clean.push(held)
+        taken += held_count
+        held = ""
+        held_count = 0
+        clean.push_scalar(c)
+        taken += 1
+        if taken == YTDLP_MAX_TITLE_CHARS { break }
+    }
+    if clean.len == 0 { fallback.clone() } else { clean }
+}
+
+priv fn ytdlp_duration_ms(seconds: Option<f64>) -> Option<u64> {
+    let s = seconds?
+    if std.f64.is_finite(s) && s > 0.0 { Option.Some((s * 1000.0).to_u64()) } else { Option.None }
+}
+
+// ---- The whole answer ----
+
+/// Pawket's URL rules for a link from outside, without the part after `#`.
+priv fn ytdlp_valid_url(link: str) -> std.url.Url fails { PawketError } {
+    let url = validate_url(link)?
+    if url.fragment is .None { return url }
+    let end = url.text.find("#") ?? url.text.len
+    validate_url(url.text[0..end])?
+}
+
+priv fn ytdlp_valid_link(link: Option<str>) -> Option<std.url.Url> {
+    let .Some(text) = link else { return Option.None }
+    try { Option.Some(ytdlp_valid_url(text)?) } catch { _ => Option.None }
+}
+
+/// Turn yt-dlp's `-J` output for `source` into Pawket's inspection result.
+pub fn ytdlp_to_media_info(source: std.url.Url, info: YtdlpInfo, abilities: YtdlpAbilities) -> MediaInfo fails { PawketError } {
+    let status = info.live_status.clone() ?? ""
+    if info.is_live == Option.Some(true) || status == "is_live" || status == "is_upcoming" {
+        fail PawketError.SourceUnavailable { why: YTDLP_LIVE }
+    }
+    let page = match ytdlp_valid_link(info.webpage_url) { .Some(url) => url.text.clone(), .None => source.text.clone() }
+    let kind = info.kind.clone() ?? ""
+    let unsupported: Vec<UnsupportedStream> = []
+    let formats = if kind == "playlist" || kind == "multi_video" {
+        ytdlp_playlist_formats(info, abilities, mut unsupported)
+    } else {
+        ytdlp_video_formats(page, info, abilities)
+    }
+    if formats.len() == 0 { fail PawketError.Unsupported }
+    MediaInfo {
+        source_url: page,
+        title: ytdlp_clean_title(info.title, "media"),
+        formats,
+        provider: YTDLP_PROVIDER,
+        unsupported,
+        thumbnail_url: match ytdlp_valid_link(info.thumbnail) { .Some(url) => Option.Some(url.text.clone()), .None => Option.None },
+        captions: ytdlp_caption_tracks(info.subtitles, info.automatic, info.language),
+    }
+}
+
+priv fn ytdlp_video_formats(page: str, info: YtdlpInfo, abilities: YtdlpAbilities) -> Vec<MediaFormat> {
+    let tracks: Vec<YtdlpTrack> = []
+    if info.formats.len() == 0 { tracks.push(info.top.track()) }
+    for f in info.formats { tracks.push(f.track()) }
+    let base = ytdlp_blank_format()
+    base.url = page.clone()
+    base.duration_ms = ytdlp_duration_ms(info.duration)
+    ytdlp_single(base, tracks, abilities)
+}
+
+priv fn ytdlp_playlist_formats(info: YtdlpInfo, abilities: YtdlpAbilities, mut unsupported: Vec<UnsupportedStream>) -> Vec<MediaFormat> {
+    let formats: Vec<MediaFormat> = []
+    let listed = 0u64
+    let skipped = false
+    if info.entries is .Some(entries) {
+        listed = entries.len()
+        let item = 0u32
+        for i in 0..std.num.min(listed, YTDLP_MAX_ENTRIES) {
+            let .Some(entry) = entries[i] else { skipped = true; continue }
+            let link = if entry.webpage_url is .Some(_) { entry.webpage_url.clone() } else { entry.url.clone() }
+            let .Some(url) = ytdlp_valid_link(link) else { skipped = true; continue }
+            item += 1
+            let one = YtdlpEntry {
+                url: url.text.clone(),
+                title: ytdlp_clean_title(entry.title, "Item $item"),
+                duration_ms: ytdlp_duration_ms(entry.duration),
+            }
+            formats.append_move(ytdlp_playlist_item(item, one, abilities))
+        }
+    }
+    if skipped {
+        unsupported.push(UnsupportedStream { kind: "playlist_entry", reason: "Some entries are private, removed or have no public link." })
+    }
+    if (info.playlist_count ?? listed) > YTDLP_MAX_ENTRIES {
+        unsupported.push(UnsupportedStream { kind: "playlist", reason: "Only the first $YTDLP_MAX_ENTRIES entries are listed." })
+    }
+    formats
+}
+
+/// Caption tracks worth offering: every uploaded track, and the automatic track in the video's own
+/// language rather than its many translations.
+priv fn ytdlp_caption_tracks(uploaded: Vec<YtdlpCaptions>, listed: Vec<YtdlpCaptions>, language: Option<str>) -> Vec<CaptionTrack> {
+    let automatic: Vec<YtdlpCaptions> = []
+    for t in listed { if t.lang.ends_with("-orig") { automatic.push(t.clone()) } }
+    if automatic.len() == 0 {
+        for t in listed {
+            if listed.len() <= YTDLP_MAX_PLAIN_AUTOMATIC || Option.Some(t.lang.clone()) == language { automatic.push(t.clone()) }
+        }
+    }
+    // Tracks in the spoken language come first, so the default is the one that matches what is said
+    // rather than whichever sorts first. Speech recognition writes down what is said, so a lone
+    // automatic track tells.
+    let spoken = YTDLP_LIKELY_LANGUAGE
+    if language is .Some(stated) {
+        spoken = captions_main_language(stated)
+    } else if automatic.len() > 0 && automatic[0].lang.ends_with("-orig") {
+        let lang = automatic[0].lang
+        spoken = captions_main_language(lang[0..lang.len - 5])
+    } else if automatic.len() == 1 {
+        spoken = captions_main_language(automatic[0].lang)
+    }
+    let tracks: Vec<CaptionTrack> = []
+    ytdlp_add_tracks(mut tracks, uploaded, spoken, false, YTDLP_MAX_CAPTION_TRACKS)
+    // The cap on uploaded tracks never pushes out the automatic ones.
+    ytdlp_add_tracks(mut tracks, automatic, spoken, true, YTDLP_MAX_PLAIN_AUTOMATIC)
+    tracks
+}
+
+priv fn ytdlp_add_tracks(mut into: Vec<CaptionTrack>, from: Vec<YtdlpCaptions>, spoken: str, automatic: bool, most: u64) {
+    let added = 0u64
+    for first in [true, false] {
+        for t in from {
+            if (captions_main_language(t.lang) == spoken) != first { continue }
+            if added == most { return }
+            added += 1
+            let label: Option<str> = if t.name is .Some(_) { Option.Some(ytdlp_clean_title(t.name, t.lang)) } else { Option.None }
+            into.push(CaptionTrack { lang: t.lang.clone(), label, automatic })
+        }
+    }
+}
+
+// ---- Lines yt-dlp prints ----
+
+@derive(Copy, Eq, Show)
+pub struct YtdlpProgress { pub downloaded: u64, pub total: Option<u64> = Option.None }
+
+priv fn ytdlp_progress_number(words: Vec<str>, at: u64) -> Option<u64> {
+    if at >= words.len() { return Option.None }
+    let n = std.num.parse_f64(words[at]) ?? return Option.None
+    if n >= 0.0 { Option.Some(n.to_u64()) } else { Option.None }
+}
+
+/// Bytes reported by one `PAWKET <downloaded> <total> <estimate>` line.
+pub fn ytdlp_progress_line(line: str) -> Option<YtdlpProgress> {
+    if !line.starts_with("PAWKET ") { return Option.None }
+    let words = line[7..].split_whitespace()
+    let downloaded = ytdlp_progress_number(words, 0)?
+    let total = ytdlp_progress_number(words, 1)
+    if total is .None { total = ytdlp_progress_number(words, 2) }
+    if total == Option.Some(0) { total = Option.None }
+    Option.Some(YtdlpProgress { downloaded, total })
+}
+
+/// Map yt-dlp's stderr to the error users see. `has_cookies` says whether a login was configured,
+/// which changes the advice for sign-in errors.
+pub fn ytdlp_error_from(stderr: str, has_cookies: bool) -> PawketError {
+    let last_error: Option<str> = Option.None
+    let last_said = ""
+    for line in stderr.lines() {
+        let text = line.trim()
+        if text.starts_with("ERROR:") { last_error = Option.Some(text.clone()) }
+        if text.len > 0 { last_said = text.clone() }
+    }
+    let message = last_error ?? last_said
+    while message.starts_with("ERROR:") { message = message[6..].clone() }
+    let reason = ytdlp_strip_extractor_prefix(message.trim())
+    // Match on yt-dlp's wording only: links it echoes (hosts like drmusic.com, paths like /login)
+    // must not change the category.
+    let lower = ""
+    for word in reason.split_whitespace() {
+        if word.contains("://") { continue }
+        if lower.len > 0 { lower.push(" ") }
+        lower.push(word)
+    }
+    lower = std.text.lower(lower).replace("’", "'")
+    if lower.contains("unsupported url") { return PawketError.Unsupported }
+    if ytdlp_says(lower, ["http error 429", "too many requests", "not a bot"]) { return PawketError.RateLimited }
+    if ytdlp_says(lower, ["drm protected", "drm-protected", "drm protection"]) {
+        return PawketError.SourceUnavailable { why: "This video is DRM-protected, so it can't be saved." }
+    }
+    if ytdlp_says(lower, ["sign in to", "log in to", "logged-in", "logged in", "login required", "requires login",
+        "authentication is required", "http error 401", "account credentials", "private video", "video is private",
+        "members-only", "members only", "confirm your age", "age-restricted", "age restricted"]) {
+        return PawketError.SourceUnavailable { why: if has_cookies {
+            "That one needs a signed-in account, and the configured login didn’t work for it. Sign in to the site in that browser (or refresh the cookies file) and try again."
+        } else {
+            "That one needs a signed-in account. Start Pawket with --cookies-from-browser <browser> to use your logins."
+        } }
+    }
+    if ytdlp_says(lower, ["http error 404", "video unavailable", "does not exist"]) || lower == "not found." {
+        return PawketError.Http { status: 404 }
+    }
+    let short = ytdlp_first_chars(reason, YTDLP_MAX_MESSAGE_CHARS)
+    if short.len == 0 { return PawketError.SourceUnavailable { why: "Couldn’t read that link." } }
+    PawketError.SourceUnavailable { why: "Couldn’t read that link: $short" }
+}
+
+priv fn ytdlp_says(text: str, needles: [str]) -> bool {
+    for needle in needles { if text.contains(needle) { return true } }
+    false
+}
+
+priv fn ytdlp_first_chars(text: str, most: u64) -> str {
+    let out = ""
+    let taken = 0u64
+    for c: u32 in text.chars() {
+        if taken == most { break }
+        out.push_scalar(c)
+        taken += 1
+    }
+    out
+}
+
+/// Drop yt-dlp's `[extractor] id: ` prefix from a message.
+priv fn ytdlp_strip_extractor_prefix(message: str) -> str {
+    if !message.starts_with("[") { return message.clone() }
+    let named = message.split_once("] ") ?? return message.clone()
+    let rest = named.after.clone()
+    let cut = rest.split_once(": ") ?? return rest
+    cut.after.clone()
+}
+
+// ---- Tests ----
+
+const YTDLP_TEST_BASE: str = r#""title":"a","url":"https://cdn.example.com/a.mp4","ext":"mp4","vcodec":"h264","acodec":"aac","height":360"#
+
+priv fn ytdlp_test_source() -> std.url.Url fails { std.Malformed } { std.url.parse("https://www.youtube.com/watch?v=jNQXAC9IVRw")? }
+
+priv fn ytdlp_test_media(json: str, abilities: YtdlpAbilities) -> MediaInfo fails { PawketError } {
+    let source = try { ytdlp_test_source()? } catch { _ => fail PawketError.InvalidUrl }
+    ytdlp_to_media_info(source, ytdlp_read_info(json)?, abilities)?
+}
+
+priv fn ytdlp_test_captions(extra: str) -> Vec<CaptionTrack> fails { PawketError } {
+    ytdlp_test_media("{$YTDLP_TEST_BASE,$extra}", YTDLP_BOTH)?.captions
+}
+
+priv fn ytdlp_langs(tracks: Vec<CaptionTrack>) -> str {
+    let words: Vec<str> = []
+    for t in tracks { words.push(if t.automatic { "${t.lang}*" } else { t.lang.clone() }) }
+    ytdlp_joined_words(words)
+}
+
+test "odd caption data never fails the inspection" {
+    let plain = ytdlp_test_media("{$YTDLP_TEST_BASE,\"extra\":1}", YTDLP_BOTH)?.formats.len()
+    for odd in [
+        r#""language":5,"thumbnail":["x"]"#,
+        r#""subtitles":"none""#,
+        r#""subtitles":{"en":null,"de":[{"ext":7},{"ext":"vtt","name":{"x":1}}]}"#,
+        r#""automatic_captions":[1,2]"#,
+    ] {
+        let media = ytdlp_test_media("{$YTDLP_TEST_BASE,$odd}", YTDLP_BOTH)?
+        std.test.assert_msg(media.formats.len() == plain, odd)
+    }
+    let kept = ytdlp_test_captions(r#""subtitles":{"en":null,"de":[{"ext":7},{"ext":"vtt","name":{"x":1}}]}"#)?
+    assert ytdlp_langs(kept) == "de"
+}
+
+priv fn ytdlp_numbered_tracks(count: u64) -> str {
+    let all = ""
+    for n in 0..count {
+        if n > 0 { all.push(",") }
+        all.push("\"l$n\":[{\"ext\":\"vtt\"}]")
+    }
+    all
+}
+
+test "many uploaded tracks leave room for the automatic one" {
+    let uploaded = ytdlp_numbered_tracks(60)
+    let tracks = ytdlp_test_captions("\"subtitles\":{$uploaded},\"automatic_captions\":{\"en-orig\":[{\"ext\":\"vtt\"}]}")?
+    assert tracks.len() == YTDLP_MAX_CAPTION_TRACKS + 1
+    assert tracks[tracks.len() - 1].automatic
+}
+
+test "lists uploaded tracks and only the original automatic one" {
+    let tracks = ytdlp_test_captions(r#""subtitles":{"en":[{"ext":"json3"},{"ext":"vtt","name":"English"}],"de":[{"ext":"srt"}],"x.*":[{"ext":"vtt"}],"ja":[{"ext":"ttml"}],"live_chat":[{"ext":"vtt"}]},
+        "automatic_captions":{"en-orig":[{"ext":"vtt","name":"English (Original)"}],"fr":[{"ext":"vtt"}],"es":[{"ext":"vtt"}]}"#)?
+    // English is spoken (its automatic original), so it comes first.
+    assert ytdlp_langs(tracks) == "en de en-orig*"
+    assert tracks[0].label == Option.Some("English")
+    let stated = ytdlp_test_captions(r#""language":"ja","subtitles":{"ar":[{"ext":"vtt"}],"ja-x1":[{"ext":"vtt"}]}"#)?
+    assert stated[0].lang == "ja-x1"
+    // Without a marked original, a short automatic list is kept and a long one (translations)
+    // narrows to the video's language.
+    assert ytdlp_test_captions(r#""automatic_captions":{"en":[{"ext":"vtt"}],"de":[{"ext":"vtt"}]}"#)?.len() == 2
+    let many = ytdlp_numbered_tracks(30)
+    assert ytdlp_langs(ytdlp_test_captions("\"language\":\"l7\",\"automatic_captions\":{$many}")?) == "l7*"
+    assert ytdlp_test_captions(r#""subtitles":{}"#)?.len() == 0
+}
+
+priv fn ytdlp_default_track(tracks: str) -> str fails { PawketError } {
+    let captions = ytdlp_test_captions("\"language\":null,$tracks")?
+    let .Some(t) = captions_choose_caption(captions, Option.None) else { return "none" }
+    if t.automatic { "${t.lang}*" } else { t.lang.clone() }
+}
+
+test "a site that does not say what is spoken gets a sensible default" {
+    // As YouTube answers for "Me at the zoo": both uploaded, both listed as automatic too, and
+    // nothing says that English is spoken.
+    let both = r#"{"en":[{"ext":"vtt"}],"de":[{"ext":"vtt"}]}"#
+    assert ytdlp_default_track("\"subtitles\":$both,\"automatic_captions\":$both")? == "en"
+    assert ytdlp_default_track("\"automatic_captions\":$both")? == "en*"
+    // One automatic track is the speech written down, so it tells.
+    assert ytdlp_default_track(r#""subtitles":{"en":[{"ext":"vtt"}],"sv":[{"ext":"vtt"}]},"automatic_captions":{"sv":[{"ext":"vtt"}]}"#)? == "sv"
+    // Without English, there is only the order they come in.
+    assert ytdlp_default_track(r#""subtitles":{"sv":[{"ext":"vtt"}],"fi":[{"ext":"vtt"}]}"#)? == "fi"
+}
+
+test "keeps a public thumbnail and drops a private one" {
+    let kept = ytdlp_test_media("{$YTDLP_TEST_BASE,\"thumbnail\":\"https://i.ytimg.com/vi/a/hq.jpg\"}", YTDLP_BOTH)?
+    assert kept.thumbnail_url == Option.Some("https://i.ytimg.com/vi/a/hq.jpg")
+    let dropped = ytdlp_test_media("{$YTDLP_TEST_BASE,\"thumbnail\":\"https://10.0.0.1/a.jpg\"}", YTDLP_BOTH)?
+    assert dropped.thumbnail_url is .None
+}
+
+const YTDLP_TEST_VIDEO: str = r#"{
+    "_type":"video","title":"Me at the zoo","duration":19,
+    "webpage_url":"https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "formats":[
+        {"format_id":"233","ext":"mp4","vcodec":"none","acodec":null},
+        {"format_id":"139","ext":"m4a","vcodec":"none","acodec":"mp4a.40.5","abr":49.1,"filesize":117526},
+        {"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","abr":129.8,"filesize":309288},
+        {"format_id":"251","ext":"webm","vcodec":"none","acodec":"opus","abr":106.0},
+        {"format_id":"18","ext":"mp4","vcodec":"avc1","acodec":"mp4a.40.2","height":360},
+        {"format_id":"160","ext":"mp4","vcodec":"avc1","acodec":"none","height":144},
+        {"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080},
+        {"format_id":"248","ext":"webm","vcodec":"vp9","acodec":"none","height":1080}
+    ]}"#
+
+test "reads codecs, heights and titles from yt-dlp JSON" {
+    let media = ytdlp_test_media(YTDLP_TEST_VIDEO, YTDLP_BOTH)?
+    assert media.provider == "ytdlp" && media.title == "Me at the zoo"
+    let ids = ytdlp_ids(media.formats)
+    assert ids.starts_with("ytdlp-1080p ytdlp-1080p-mute ytdlp-360p ytdlp-360p-mute ytdlp-144p ")
+    // H.264 exists at every height here, so nothing needs re-encoding.
+    assert !ids.contains("-h264")
+    let top = media.formats[0]
+    assert top.url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    assert top.duration_ms == Option.Some(19000)
+    assert ytdlp_choice_of(media.formats, "ytdlp-1080p").compatible
+    let size: Option<u64> = Option.None
+    for f in media.formats { if f.id == "ytdlp-audio-m4a" { size = f.size_bytes } }
+    assert size == Option.Some(309288)
+    assert ids.contains("ytdlp-flac")
+}
+
+test "without ffmpeg only files that already have sound are offered" {
+    assert ytdlp_ids(ytdlp_test_media(YTDLP_TEST_VIDEO, YtdlpAbilities {})?.formats) == "ytdlp-360p ytdlp-audio-m4a"
+}
+
+test "single file results without a format list get one best choice" {
+    let media = ytdlp_test_media(r#"{"title":"clip","ext":"webm","url":"https://cdn.example.org/a.webm"}"#, YtdlpAbilities {})?
+    assert ytdlp_ids(media.formats) == "ytdlp-best"
+    assert media.formats[0].extension == "webm"
+}
+
+test "audio only sources offer audio formats but no video" {
+    let media = ytdlp_test_media(r#"{"title":"song","formats":[
+        {"format_id":"hls_opus","ext":"opus","vcodec":"none","acodec":"opus","abr":64},
+        {"format_id":"http_mp3","ext":"mp3","vcodec":"none","acodec":"mp3","abr":128}]}"#, YTDLP_BOTH)?
+    assert media.formats[0].id == "ytdlp-audio-mp3"
+    for f in media.formats { assert f.kind is .Audio }
+}
+
+test "audio files with unstated codecs and zero height are audio" {
+    // yt-dlp's Wikimedia extractor for File:Example.ogg (2026.12.12).
+    let media = ytdlp_test_media(r#"{"title":"Example","extractor_key":"WikimediaCommons","formats":[
+        {"format_id":"0","ext":"mp3","vcodec":null,"acodec":"mp3","width":0,"height":0},
+        {"format_id":"source","ext":"ogg","vcodec":null,"acodec":null,"width":0,"height":0}]}"#, YTDLP_BOTH)?
+    assert media.formats.len() > 0
+    for f in media.formats {
+        std.test.assert_msg(f.kind is .Audio, f.id)
+        assert f.conversion != Option.Some(Conversion.Mute)
+    }
+}
+
+test "an unstated codec with a real height is still video" {
+    let media = ytdlp_test_media(r#"{"title":"clip","formats":[{"format_id":"a","ext":"mp4","vcodec":null,"acodec":null,"height":360}]}"#, YTDLP_BOTH)?
+    assert media.formats[0].kind is .Video
+}
+
+priv fn ytdlp_test_code(json: str) -> str {
+    try { let _ = ytdlp_test_media(json, YTDLP_BOTH)?; "read" } catch { e => e.code() }
+}
+
+test "refuses live and upcoming streams" {
+    assert ytdlp_test_code(r#"{"is_live":true}"#) == "source_unavailable"
+    assert ytdlp_test_code(r#"{"live_status":"is_upcoming"}"#) == "source_unavailable"
+}
+
+const YTDLP_TEST_PLAYLIST: str = r#"{"_type":"playlist","title":"Set","playlist_count":60,"entries":[
+    {"url":"https://www.youtube.com/watch?v=MMxFDaIOHsE","title":"First","duration":775},
+    null,
+    {"url":"http://insecure.example.org/v","title":"Plain HTTP"},
+    {"url":"https://127.0.0.1/v","title":"Local"},
+    {"url":"https://www.youtube.com/watch?v=ps55secj7iU","title":"Second"}]}"#
+
+test "playlists become numbered items and skip unsafe links" {
+    let media = ytdlp_test_media(YTDLP_TEST_PLAYLIST, YtdlpAbilities {})?
+    assert ytdlp_ids(media.formats) == "ytdlp-item-1-best ytdlp-item-2-best"
+    assert media.formats[1].label == Option.Some("2. Second")
+    assert media.formats[1].url == "https://www.youtube.com/watch?v=ps55secj7iU"
+    assert media.unsupported.len() == 2
+    assert media.unsupported[0].kind == "playlist_entry"
+    assert media.unsupported[1].kind == "playlist"
+    let second = 0u64
+    for f in ytdlp_test_media(YTDLP_TEST_PLAYLIST, YTDLP_BOTH)?.formats { if f.item == Option.Some(2) { second += 1 } }
+    assert second == 9
+}
+
+test "an empty playlist is unsupported" {
+    assert ytdlp_test_code(r#"{"_type":"playlist","entries":[]}"#) == "unsupported_source"
+}
+
+test "details of another type or broken JSON are refused" {
+    for json in ["", "[]", "nope", r#"{"title":5}"#, r#"{"formats":{}}"#, r#"{"formats":[null]}"#, r#"{"formats":[{"height":"360"}]}"#,
+        r#"{"entries":[7]}"#, r#"{"is_live":"no"}"#, r#"{"title":"a"} x"#] {
+        std.test.assert_msg(ytdlp_test_code(json) == "source_unavailable", json)
+    }
+}
+
+test "titles are trimmed, cut and free of control characters" {
+    assert ytdlp_clean_title(Option.Some("  a\u{0} b\u{85} \n"), "x") == "a b"
+    assert ytdlp_clean_title(Option.Some(" \n "), "x") == "x"
+    assert ytdlp_clean_title(Option.None, "x") == "x"
+    let long = ""
+    for _ in 0..300 { long.push("é") }
+    assert ytdlp_clean_title(Option.Some(long), "x").len == 400
+}
+
+test "reads progress lines with missing totals" {
+    assert ytdlp_progress_line("PAWKET 1024 4096 NA") == Option.Some(YtdlpProgress { downloaded: 1024, total: Option.Some(4096) })
+    assert ytdlp_progress_line("PAWKET 10.0 NA 2048.5") == Option.Some(YtdlpProgress { downloaded: 10, total: Option.Some(2048) })
+    assert ytdlp_progress_line("PAWKET 10 NA NA") == Option.Some(YtdlpProgress { downloaded: 10 })
+    assert ytdlp_progress_line("[download] 10%") is .None
+    assert ytdlp_progress_line("PAWKET NA NA NA") is .None
+}
+
+test "maps yt-dlp errors to clear reasons" {
+    for (stderr, code) in [
+        ("ERROR: Unsupported URL: https://example.com/", "unsupported_source"),
+        ("ERROR: [youtube] x: Sign in to confirm your age", "source_unavailable"),
+        ("WARNING: a\nERROR: HTTP Error 429: Too Many Requests", "rate_limited"),
+        ("ERROR: [x] 1: HTTP Error 404: Not Found", "http_error"),
+        ("ERROR: This video is DRM protected", "source_unavailable"),
+        ("ERROR: [dailymotion] x8j2s4e: Not found.", "http_error"),
+        ("ERROR: [Reddit] 6rrwyj: Account authentication is required. Use --cookies-from-browser", "source_unavailable"),
+        ("ERROR: [youtube] x: Sign in to confirm you’re not a bot", "rate_limited"),
+    ] {
+        std.test.assert_msg(ytdlp_error_from(stderr, false).code() == code, stderr)
+    }
+    // Hosts and paths in echoed links don't pick a category.
+    for stderr in [
+        "ERROR: [generic] a: Unable to download https://drmusic.example/login/private",
+        "ERROR: [youtube] a: ffprobe and ffmpeg not found",
+    ] {
+        std.test.assert_msg(ytdlp_error_from(stderr, false).message().starts_with("Couldn’t read that link:"), stderr)
+    }
+    // Vimeo's player, for a video it shows only to people with a login.
+    let refused = "ERROR: [vimeo] 1: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)"
+    assert ytdlp_error_from(refused, false).message().contains("needs a signed-in account")
+    let login = "ERROR: [vimeo] 1: The web client only works when logged-in."
+    assert ytdlp_error_from(login, false).message().contains("--cookies-from-browser")
+    assert ytdlp_error_from(login, true).message().contains("configured login")
+    assert ytdlp_error_from("ERROR: [vimeo] 123: Something odd happened", false).message() == "Couldn’t read that link: Something odd happened"
+    assert ytdlp_error_from("", false).message() == "Couldn’t read that link."
+}

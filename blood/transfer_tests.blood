@@ -1,0 +1,459 @@
+/// The downloader against a server that misbehaves.
+namespace pawket_blood
+
+const PART: u64 = 65_536
+
+/// Always in parts: no stream is fast enough to carry the whole file.
+priv fn small_plan() -> TransferPlan {
+    TransferPlan { part_size: PART, parallel: 4, retries: 3, backoff_ms: 5, probe_ms: 1000, probe_bytes: 16_384, one_stream_rate: 18_446_744_073_709_551_615, checkpoint_ms: 3_600_000 }
+}
+
+/// Always one stream, unless it breaks.
+priv fn fast_plan() -> TransferPlan { let p = small_plan(); p.one_stream_rate = 0; p }
+
+/// One stream when the first 100 ms come at 5 MB/s or more.
+priv fn rated_plan() -> TransferPlan {
+    let p = small_plan()
+    p.probe_ms = 100
+    p.probe_bytes = 18_446_744_073_709_551_615
+    p.one_stream_rate = 5_000_000
+    p
+}
+
+priv fn site(move data: Vec<u8>, failures: i64) -> TestSite {
+    TestSite { data, failures: test_failures(failures), hits: Atomic.new(0u64), connections: Atomic.new(0u64), stop: Atomic.new(false), log: Mutex.new([]) }
+}
+
+/// One save from the site: the saved bytes, with the temporary file removed again.
+priv fn save_once(url: str, folder: str, plan: TransferPlan) -> Vec<u8> needs { Machine } fails { PawketError } {
+    provide { http.tls.Live } {
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let saved = transfer_save(fetch(LinkPolicy.check(url)?, Option.None)?, LinkRule.Anyone, folder, plan, progress)?
+        let data = try { std.sys.Fs.read(saved.path)? } catch { e => fail storage_error(e) }
+        std.sys.Fs.remove(saved.path) ?? ()
+        if data.len() != saved.bytes || progress.written() != saved.bytes { fail PawketError.Storage { why: "counted ${progress.written()}, said ${saved.bytes}, saved ${data.len()}" } }
+        data
+    }
+}
+
+priv struct Tried { saves: Vec<Result<Vec<u8>, PawketError>> }
+
+/// Runs the site while saving `/clip.mp4` from it `times` times, `at_once` or one after another.
+/// Failures the site still had are used up between saves.
+priv fn try_saves(s: TestSite, folder: str, plan: TransferPlan, times: u64, at_once: bool) -> Vec<Result<Vec<u8>, PawketError>> needs { Machine } {
+    let listener = test_listen() ?? return []
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? return []
+    let url = "http://127.0.0.1:$port/clip.mp4"
+    scope {
+        let server = fork { test_serve(s, listener) }
+        let out: Vec<Result<Vec<u8>, PawketError>> = []
+        if at_once {
+            let both = std.tasks.par_map([0u64, 1u64], { _ => try_save(url, folder, plan) })
+            for one in both { out.push(one.clone()) }
+        } else {
+            for n in 0..times {
+                if n > 0 { s.failures.store(0, .Release) }
+                out.push(try_save(url, folder, plan))
+            }
+        }
+        test_stop(s, listener)
+        std.tasks.Task.join_ok(move server)
+        out
+    }
+}
+
+priv fn try_save(url: str, folder: str, plan: TransferPlan) -> Result<Vec<u8>, PawketError> needs { Machine } {
+    try { Result.Ok(save_once(url, folder, plan)?) } catch { e => Result.Err(e) }
+}
+
+priv fn ranges_of(s: TestSite) -> Vec<str> {
+    let out: Vec<str> = []
+    let log = s.log.with { mut l => l.clone() }
+    for r in log { if r.header("range") is .Some(x) { out.push(x.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn range_text(first: u64, last: u64) -> str { "bytes=$first-$last" }
+
+priv fn transfer_leftovers(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// Parts the resume record in `folder` lists, in order.
+priv fn done_parts(folder: str) -> Vec<u64> needs { std.sys.Fs } {
+    for name in transfer_leftovers(folder) {
+        if !name.ends_with(".json") { continue }
+        let record = try { std.json.decode<TransferRecord>(std.sys.Fs.read_text("$folder/$name")?)? } catch { _ => return [999] }
+        let done = record.done.clone()
+        done.sort()
+        return done
+    }
+    [998]
+}
+
+/// Every save gave exactly `data`.
+priv fn saved_all(got: Vec<Result<Vec<u8>, PawketError>>, data: Vec<u8>) -> bool {
+    got.len() > 0 && got.all { one => match one { .Ok(bytes) => bytes == data, .Err(_) => false } }
+}
+
+priv fn close_site(move s: TestSite) { let _ = Mutex.into_inner(move s.log) }
+
+test "a large file comes in parts, each written at its offset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 5 + 1234)
+        let s = site(data.clone(), 0)
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 1, false)
+        assert saved_all(got, data)
+        let want: Vec<str> = []
+        for i in 1..6 { want.push(range_text(i * PART, (if (i + 1) * PART < data.len() { (i + 1) * PART } else { data.len() }) - 1)) }
+        want.sort()
+        assert ranges_of(s) == want
+        assert s.log.with { mut l => l[0].header("range") is .None && l[1..l.len()].all { r => r.header("if-range") == Option.Some("\"v1\"") } }
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a file of one part or less is one stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART)
+        let s = site(data.clone(), 0)
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), data)
+        assert ranges_of(s).len() == 0 && s.connections.load(.Acquire) == 1
+    }
+}
+
+test "no offer of ranges means one stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 3)
+        let s = site(data.clone(), 0)
+        s.ranges = false
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), data)
+        assert ranges_of(s).len() == 0
+    }
+}
+
+test "an unknown length means one stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 3)
+        let s = site(data.clone(), 0)
+        s.unstated = true
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), data)
+        assert ranges_of(s).len() == 0
+    }
+}
+
+test "a part answered with the whole file falls back to one stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 4)
+        let s = site(data.clone(), 0)
+        s.liar = true
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), data)
+        assert s.log.with { mut l => l[l.len() - 1].header("range") is .None }
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a file that changes mid download is fetched again whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let old = test_pattern(PART * 4)
+        let new: Vec<u8> = []
+        for b in old { new.push(b ^ 90) }
+        let s = site(old, 0)
+        s.later = new.clone()
+        s.later_etag = "\"v2\""
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), new)
+    }
+}
+
+test "a redirect to a private address during a range request is blocked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        for target in ["http://127.0.0.1:9/secret", "https://127.0.0.1:9/secret", "https://10.0.0.1/secret", "https://169.254.169.254/latest/meta-data"] {
+            let s = site(test_pattern(PART * 4), 0)
+            s.redirect = target.clone()
+            defer close_site(move s)
+            let got = try_saves(s, folder, small_plan(), 1, false)
+            assert got[0] is .Err(PawketError.BlockedAddress) || got[0] is .Err(PawketError.InvalidUrl)
+            assert transfer_leftovers(folder).len() == 0
+        }
+    }
+}
+
+test "a stated length longer than the body fails one stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(50_000)
+        let s = site(data.clone(), 0)
+        s.extra = 5_000
+        s.ranges = false
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 1, false)
+        assert got[0] is .Err(PawketError.Network { .. })
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a stated length the parts contradict never leaves a padded file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 4)
+        let s = site(data.clone(), 0)
+        s.extra = 1_048_576
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 1, false)
+        assert got[0] is .Err(PawketError.Network { .. })
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a part that keeps failing gives up after three retries and leaves no hole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 4)
+        let s = site(data.clone(), 9_000_000)
+        s.broken_from = PART * 2
+        s.broken_to = PART * 3
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 1, false)
+        assert got[0] is .Err(PawketError.Network { .. })
+        // Only the record and its unfinished file stay, and the record doesn't count the lost part.
+        assert transfer_leftovers(folder).len() == 2 && !done_parts(folder).contains(2)
+        let tries = 0u64
+        for r in ranges_of(s) {
+            let first = std.text.parse_u64(r[6..r.find("-")?])?
+            if first >= PART * 2 && first < PART * 3 { tries += 1 }
+        }
+        assert tries == 4
+    }
+}
+
+test "a failed part is tried again alone from where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 5)
+        let s = site(data.clone(), 1)
+        s.broken_from = PART * 2
+        s.broken_to = PART * 3
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, small_plan(), 1, false), data)
+        let ranges = ranges_of(s)
+        assert ranges.len() == 5
+        assert ranges.contains(range_text(PART * 2, PART * 3 - 1)) && ranges.contains(range_text(PART * 2 + 1000, PART * 3 - 1))
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "server errors are tried again and a missing part is not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        for (status, again) in [(503u16, true), (404u16, false)] {
+            let data = test_pattern(PART * 4)
+            let s = site(data.clone(), 1)
+            s.status = status
+            s.status_from = PART * 3
+            defer close_site(move s)
+            let got = try_saves(s, folder, small_plan(), 1, false)
+            if again {
+                assert saved_all(got, data) && s.hits.load(.Acquire) == 2
+            } else {
+                assert got[0] is .Err(PawketError.Http { status: 404 }) && s.hits.load(.Acquire) == 1
+            }
+            assert transfer_leftovers(folder).len() == 0
+        }
+    }
+}
+
+test "an interrupted download resumes with only the missing part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 6)
+        let s = site(data.clone(), 9_000_000)
+        s.broken_from = PART * 4
+        s.broken_to = PART * 5
+        defer close_site(move s)
+        let first = try_saves(s, folder, small_plan(), 1, false)
+        assert first[0] is .Err(_)
+        assert done_parts(folder) == [0, 1, 2, 3, 5]
+    }
+}
+
+test "a save resumed later asks for the missing part alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 6)
+        let s = site(data.clone(), 9_000_000)
+        s.broken_from = PART * 4
+        s.broken_to = PART * 5
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 2, false)
+        assert got[0] is .Err(_) && saved_all([got[1].clone()], data)
+        let log = s.log.with { mut l => l.clone() }
+        assert log[log.len() - 2].header("range") is .None
+        assert log[log.len() - 1].header("range") == Option.Some(range_text(PART * 4, PART * 5 - 1))
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "without a version nothing is kept for resuming" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 4)
+        let s = site(data.clone(), 9_000_000)
+        s.broken_from = PART * 2
+        s.broken_to = PART * 3
+        s.etag = ""
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 1, false)
+        assert got[0] is .Err(_)
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "two saves of one file at once both finish" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 6)
+        let s = site(data.clone(), 0)
+        s.pace_bytes = 16_384
+        s.pace_ms = 2
+        defer close_site(move s)
+        let got = try_saves(s, folder, small_plan(), 2, true)
+        assert got.len() == 2 && saved_all(got, data)
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a fast stream carries the whole file on one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 5 + 99)
+        let s = site(data.clone(), 0)
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, fast_plan(), 1, false), data)
+        assert ranges_of(s).len() == 0 && s.connections.load(.Acquire) == 1
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "the first bytes choose between one stream and parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        for paced in [false, true] {
+            let data = test_pattern(PART * 4)
+            let s = site(data.clone(), 0)
+            // 16 KiB every 20 ms: under 1 MB/s.
+            if paced { s.pace_bytes = 16_384; s.pace_ms = 20 }
+            defer close_site(move s)
+            assert saved_all(try_saves(s, folder, rated_plan(), 1, false), data)
+            assert (ranges_of(s).len() > 0) == paced
+        }
+    }
+}
+
+test "a stream that breaks hands the rest to parts from where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 5)
+        let s = site(data.clone(), 9_000_000)
+        s.cut_opening = PART * 2 + 1000
+        defer close_site(move s)
+        assert saved_all(try_saves(s, folder, fast_plan(), 1, false), data)
+        let want = [range_text(PART * 2 + 1000, PART * 3 - 1), range_text(PART * 3, PART * 4 - 1), range_text(PART * 4, PART * 5 - 1)].to_vec()
+        want.sort()
+        assert ranges_of(s) == want
+    }
+}
+
+test "an interrupted single stream resumes from the parts it finished" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let data = test_pattern(PART * 5)
+        let s = site(data.clone(), 9_000_000)
+        s.cut_opening = PART * 2 + 1000
+        s.status = 503
+        defer close_site(move s)
+        let first = try_saves(s, folder, fast_plan(), 1, false)
+        assert first[0] is .Err(_)
+        assert done_parts(folder) == [0, 1]
+    }
+}
+
+test "finished parts are recorded once a round of them is waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let offer = TransferOffer { length: PART * 10, etag: Option.Some("\"v1\""), last_modified: Option.None }
+        let store = open_store(folder, "https://example.com/round.mp4", offer, small_plan())?
+        for index in [2u64, 0, 1] { part_finished(store, index); assert done_parts(folder).len() == 0 }
+        part_finished(store, 5)
+        assert done_parts(folder) == [0, 1, 2, 5]
+        part_finished(store, 3)
+        assert done_parts(folder) == [0, 1, 2, 5]
+        checkpoint(store) ?? ()
+        assert done_parts(folder) == [0, 1, 2, 3, 5]
+        let _ = close_store(move store, false, false)
+        assert transfer_leftovers(folder).len() == 0
+    }
+}
+
+test "a record about another version or a file of the wrong size is not used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, TestLinks } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let plan = small_plan()
+        let offer = TransferOffer { length: PART * 4, etag: Option.Some("\"v1\""), last_modified: Option.None }
+        let url = "https://example.com/edited.mp4"
+        let store = open_store(folder, url, offer, plan)?
+        for index in 0..4 { part_finished(store, index) }
+        let part = close_store(move store, true, false)
+        let same = open_store(folder, url, offer, plan)?
+        assert same.state.with { mut st => st.record.done.len() } == 4
+        let _ = close_store(move same, true, false)
+        let edited = open_store(folder, url, TransferOffer { length: PART * 4, etag: Option.Some("\"v2\""), last_modified: Option.None }, plan)?
+        assert edited.state.with { mut st => st.record.done.len() } == 0
+        for index in 0..4 { part_finished(edited, index) }
+        let _ = close_store(move edited, true, false)
+        std.sys.Fs.write_atomic(part, "short")?
+        let short = open_store(folder, url, TransferOffer { length: PART * 4, etag: Option.Some("\"v2\""), last_modified: Option.None }, plan)?
+        assert short.state.with { mut st => st.record.done.len() } == 0
+        let _ = close_store(move short, false, false)
+    }
+}

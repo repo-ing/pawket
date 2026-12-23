@@ -1,0 +1,119 @@
+/// The person's own folder for saved files: remembered, chosen with the system's folder window, and
+/// opened in Finder. A path never arrives over HTTP.
+namespace pawket_blood
+
+/// Why the folder can't be used, in words for the page.
+pub struct FolderProblem { pub message: str }
+
+@derive(Eq)
+pub struct Folder {
+    priv setting: str,
+    /// Where files go until a folder is chosen. Empty when the system names no home folder.
+    priv usual: str,
+}
+
+/// The setting is kept in `output`. Reads the home folder now: tasks can't see the environment.
+pub fn Folder.new(output: str) -> Folder needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    Folder {
+        setting: std.path.join(output, "save-folder.json"),
+        usual: if home.len == 0 { "" } else { std.path.join(std.path.join(home, "Downloads"), "Pawket") },
+    }
+}
+
+priv fn folder_problem(e: std.sys.IoError) -> FolderProblem { FolderProblem { message: e.kind.message() } }
+
+pub fn Folder.path(f: Folder) -> str needs { std.sys.Fs } fails { FolderProblem } {
+    let bytes = try { std.sys.Fs.read(f.setting)? } catch { e => {
+        if !(e.kind is .NotFound) { fail folder_problem(e) }
+        if f.usual.len == 0 { fail FolderProblem { message: "Choose a folder to save your files." } }
+        return f.usual.clone()
+    } }
+    try { std.json.decode_bytes<str>(bytes)? } catch { e => fail FolderProblem { message: std.json.Bad.format(e) } }
+}
+
+priv fn folder_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false }
+}
+
+/// The folder to save into. The usual one is made when it is missing; a chosen one is not, since it
+/// may be on a disk that is unplugged.
+pub fn Folder.destination(f: Folder) -> str needs { std.sys.Fs } fails { FolderProblem } {
+    let path = f.path()?
+    try {
+        if !std.sys.Fs.exists(f.setting)? { std.sys.Fs.make_dir_all(path)? }
+    } catch { e => fail folder_problem(e) }
+    if !folder_exists(path) {
+        fail FolderProblem { message: "Your Pawket folder is unavailable. Reconnect it or choose another folder." }
+    }
+    path
+}
+
+/// Asks with the system's folder window. Closing the window changes nothing.
+pub fn Folder.choose(f: Folder, progress: Progress) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    let run = if std.os.target() is .MacOs {
+        ToolRun { program: "osascript", args: ["-e", "POSIX path of (choose folder with prompt \"Choose your Pawket save folder\")"] }
+    } else {
+        ToolRun { program: "zenity", args: ["--file-selection", "--directory", "--title=Choose your Pawket save folder"] }
+    }
+    // The person may take a while.
+    run.timeout_ms = 3_600_000
+    let done = try { run_tool(run, progress)? } catch { _ => fail FolderProblem { message: "Could not open the system folder chooser." } }
+    if !done.ok {
+        let said = std.text.from_utf8_lossy(done.err)
+        if done.code == Option.Some(1u8) && (said.len == 0 || said.contains("(-128)")) { return }
+        fail FolderProblem { message: "Could not open the system folder chooser." }
+    }
+    let name = try { std.text.from_utf8_slice(done.out)? } catch { std.Malformed { .. } => fail FolderProblem { message: "That folder’s name can’t be read." } }
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) == '\n' || name.byte(end - 1) == '\r') { end -= 1 }
+    if end == 0 { return }
+    f.remember(name[0..end])?
+}
+
+priv fn Folder.remember(f: Folder, path: str) needs { std.sys.Fs } fails { FolderProblem } {
+    if !std.path.is_abs(path) || !folder_exists(path) { fail FolderProblem { message: "Select an available folder." } }
+    try { server_write_private(f.setting, server_bytes(std.json.encode(path.clone())))? } catch { e => fail folder_problem(e) }
+}
+
+/// Shows the folder in the system's file manager.
+pub fn Folder.open(f: Folder, progress: Progress) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    let path = f.destination()?
+    let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    // Whatever it answers, the window is its own business: only a missing program is our problem.
+    let _ = try { run_tool(ToolRun { program, args: [path], timeout_ms: 30_000 }, progress)?.ok } catch {
+        ToolError.DidNotStart => fail FolderProblem { message: "Could not open the folder." },
+        _ => false,
+    }
+}
+
+test "a chosen folder survives a restart and reports unavailable storage" {
+    provide { std.sys.Host } {
+        let config = std.r#test.TempDir.with_prefix("pawket-config")?
+        defer std.r#test.TempDir.close_quiet(move config)
+        let library = std.r#test.TempDir.with_prefix("pawket-library")?
+        let chosen = library.path()
+        Folder.new(config.path()).remember(chosen) ?? {}
+        let path = Folder.new(config.path()).destination() ?? "none"
+        std.r#test.TempDir.close_quiet(move library)
+        assert path == chosen
+        let gone = try { Folder.new(config.path()).destination()? } catch { FolderProblem { message } => message }
+        assert gone == "Your Pawket folder is unavailable. Reconnect it or choose another folder."
+    }
+}
+
+test "only an existing folder with a full path can be chosen, and the usual one is under the home folder" {
+    provide { std.sys.Host } {
+        let config = std.r#test.TempDir.with_prefix("pawket-config")?
+        defer std.r#test.TempDir.close_quiet(move config)
+        let folder = Folder { setting: config.join("save-folder.json")?, usual: config.join("Downloads/Pawket")? }
+        for bad in ["relative", "", "/nowhere/at/all"] {
+            let why = try { folder.remember(bad)?; "accepted" } catch { FolderProblem { message } => message }
+            assert why == "Select an available folder."
+        }
+        assert (folder.destination() ?? "") == config.join("Downloads/Pawket")?
+        std.sys.Fs.write(config.join("save-folder.json")?, b"{broken")?
+        let read = try { let _ = folder.path()?; true } catch { FolderProblem { .. } => false }
+        assert !read
+    }
+}

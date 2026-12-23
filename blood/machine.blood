@@ -1,0 +1,13 @@
+/// Everything the engine may touch: the network, files, programs, the clock, chance and tasks.
+namespace pawket_blood
+
+/// All of it works inside parallel tasks. The environment doesn't, so only `main` reads that.
+/// List `Machine` in `needs`. Functions that touch less should list less.
+pub bundle Machine = {
+    LinkPolicy, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process,
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+/// What opening a link needs. HTTPS can't cross into a task, so each task starts its own with
+/// `provide { http.tls.Live } { .. }` around everything that uses the connection.
+pub bundle Online = { http.Tls, LinkPolicy, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }

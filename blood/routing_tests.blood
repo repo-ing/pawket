@@ -1,0 +1,122 @@
+namespace pawket_blood
+
+const ROUTE_DAY: u64 = 86_400
+const ROUTE_T0: u64 = 1_800_000_000
+
+priv fn route_key(site: str) -> RouteKey { RouteKey { network: "n1", site: site.clone(), task: RouteTask.Inspect } }
+
+priv fn record_n(mut b: RouteBook, key: RouteKey, r: Route, outcome: RouteOutcome, n: u64) {
+    for _ in 0..n { b.record(key, r, outcome, 1.0, ROUTE_T0) }
+}
+
+test "without evidence routes run one at a time" {
+    let b = RouteBook.empty()
+    let key = route_key("site")
+    assert b.head_starts(key, [Route.XNative, Route.Ytdlp], ROUTE_T0) == [true, false]
+    assert b.head_starts(key, [Route.YoutubeCatalog, Route.Ytdlp, Route.PageNative], ROUTE_T0) == [true, false, false]
+    assert b.head_starts(key, [Route.DirectNative, Route.Ytdlp, Route.PageNative], ROUTE_T0) == [true, false, false]
+    assert b.head_starts(key, [Route.Ytdlp, Route.PageNative], ROUTE_T0) == [true, false]
+    assert b.head_starts(key, [Route.DirectAudio, Route.FullAudio], ROUTE_T0) == [true, false]
+}
+
+test "a failing first route gives the next a head start, and one failure is not enough" {
+    let b = RouteBook.empty()
+    let x = route_key("x")
+    let routes = [Route.XNative, Route.Ytdlp]
+    record_n(mut b, x, Route.XNative, RouteOutcome.Failed, 1)
+    assert b.head_starts(x, routes, ROUTE_T0) == [true, false]
+    record_n(mut b, x, Route.XNative, RouteOutcome.Failed, 1)
+    assert b.head_starts(x, routes, ROUTE_T0) == [true, true]
+    record_n(mut b, x, Route.XNative, RouteOutcome.Good, 10)
+    record_n(mut b, x, Route.XNative, RouteOutcome.Failed, 1)
+    assert b.head_starts(x, routes, ROUTE_T0) == [true, false]
+}
+
+test "a late route starts early only when everything ahead usually fails" {
+    let b = RouteBook.empty()
+    let blog = route_key("blog.example")
+    record_n(mut b, blog, Route.DirectNative, RouteOutcome.Failed, 4)
+    record_n(mut b, blog, Route.Ytdlp, RouteOutcome.Good, 4)
+    assert b.head_starts(blog, [Route.DirectNative, Route.Ytdlp, Route.PageNative], ROUTE_T0) == [true, true, false]
+    let page = route_key("shop.example")
+    record_n(mut b, page, Route.Ytdlp, RouteOutcome.Weak, 3)
+    assert b.head_starts(page, [Route.Ytdlp, Route.PageNative], ROUTE_T0) == [true, true]
+}
+
+test "evidence fades, and networks and sites learn separately" {
+    let b = RouteBook.empty()
+    let x = route_key("x")
+    record_n(mut b, x, Route.XNative, RouteOutcome.Failed, 4)
+    let routes = [Route.XNative, Route.Ytdlp]
+    assert b.head_starts(x, routes, ROUTE_T0 + ROUTE_DAY) == [true, true]
+    assert b.head_starts(x, routes, ROUTE_T0 + ROUTE_DAY * 14) == [true, false]
+    assert b.head_starts(RouteKey { network: "n2", site: "x", task: RouteTask.Inspect }, routes, ROUTE_T0) == [true, false]
+    assert b.head_starts(route_key("vimeo"), routes, ROUTE_T0) == [true, false]
+}
+
+test "the book stays bounded and drops the least recent key" {
+    let b = RouteBook.empty()
+    for n in 0..MAX_ROUTE_KEYS + 5 { b.record(route_key("site$n"), Route.Ytdlp, RouteOutcome.Good, 1.0, ROUTE_T0 + n) }
+    assert b.entries.len() == MAX_ROUTE_KEYS
+    assert !b.entries.contains(route_key("site0").text())
+    assert b.entries.contains(route_key("site${MAX_ROUTE_KEYS + 4}").text())
+}
+
+test "the book survives a round trip and reports rates" {
+    let b = RouteBook.empty()
+    record_n(mut b, route_key("x"), Route.XNative, RouteOutcome.Failed, 3)
+    let again = std.json.decode<RouteBook>(std.json.encode(b))?
+    let report = again.report(ROUTE_T0)
+    assert report.len() == 1 && report[0].key == "n1|x|inspect"
+    let native = report[0].routes[0].clone()
+    assert native.route == "x_native" && native.failures == 3.0 && native.mean_seconds == Option.Some(1.0) && native.success_rate == 0.38
+}
+
+test "bad numbers from a file or a clock cannot poison the book" {
+    let b = RouteBook.empty()
+    let x = route_key("x")
+    let nothing: f64 = 0.0
+    let odd: Vec<f64> = [nothing / nothing, 1.0e308, 0.0 - 5.0]
+    for seconds in odd { b.record(x, Route.XNative, RouteOutcome.Good, seconds, ROUTE_T0) }
+    let s = book_stats(b, x, Route.XNative, ROUTE_T0)
+    assert s.seconds >= 0.0 && s.seconds <= MAX_ATTEMPT_SECS
+    // Written by the Rust version, and edited since.
+    let edited = std.json.decode<RouteBook>("{\"entries\":{\"n1|x|inspect\":{\"x_native\":{\"ok\":-50,\"failed\":-1,\"seconds\":-3,\"at\":0},\"new_route\":{\"ok\":1,\"failed\":0,\"seconds\":1,\"at\":5}}}}")?.sanitized()
+    let rate = edited.success_rate(x, Route.XNative, ROUTE_T0)
+    assert rate >= 0.0 && rate <= 1.0
+    // A stamp from the future decays from now on instead of never.
+    assert stats_now(RouteStats { ok: 4.0, failed: 0.0, seconds: 4.0, at: ROUTE_T0 + ROUTE_DAY * 100 }, ROUTE_T0).at == ROUTE_T0
+}
+
+test "learning survives a restart in a private file, and a bad file starts empty" {
+    provide { std.sys.Host } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let path = "$folder/routes.json"
+        let m = RouteMemory.load(path)
+        for _ in 0..3 { m.record(route_key("x"), Route.XNative, RouteOutcome.Failed, 1.0) }
+        RouteMemory.release(move m)
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384 && std.sys.Fs.list(folder)?.len() == 1
+        let again = RouteMemory.load(path)
+        let starts = again.head_starts(route_key("x"), [Route.XNative, Route.Ytdlp])
+        RouteMemory.release(move again)
+        assert starts == [true, true]
+        let blank = ""
+        for _ in 0..MAX_ROUTE_FILE / 1024 + 1 { blank.push(std.text.repeat(" ", 1024)) }
+        for bad in ["{not json", blank] {
+            std.sys.Fs.write_atomic(path, bad)?
+            let m2 = RouteMemory.load(path)
+            let entries = m2.summary().entries.len()
+            RouteMemory.release(move m2)
+            assert entries == 0
+        }
+    }
+}
+
+test "the network key is a short stable hash" {
+    provide { std.sys.Host } {
+        let first = network_key()
+        assert first == network_key() && (first == "offline" || first.len == 8)
+        assert fnv1a("a") == 0xaf63_dc4c_8601_ec8c
+    }
+}
