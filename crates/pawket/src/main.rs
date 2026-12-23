@@ -223,14 +223,22 @@ async fn run(
     match command {
         Command::Inspect { url } => println!(
             "{}",
-            serde_json::to_string_pretty(&engine.inspect(&url).await?)?
+            serde_json::to_string_pretty(
+                &ytdlp_update::with_newer_if_needed(&engine, updater.as_ref(), || {
+                    engine.inspect(&url)
+                })
+                .await?
+            )?
         ),
         Command::Get {
             url,
             output,
             format,
         } => {
-            let result = engine.download(&url, &output, format.as_deref()).await?;
+            let result = ytdlp_update::with_newer_if_needed(&engine, updater.as_ref(), || {
+                engine.download(&url, &output, format.as_deref())
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Serve {

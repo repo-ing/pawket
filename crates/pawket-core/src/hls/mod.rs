@@ -378,7 +378,7 @@ fn listed(master: &playlist::Master) -> Vec<ytdlp::Track> {
 
 /// A playlist's file name without its extension, as yt-dlp names it.
 fn title(url: &Url) -> String {
-    let name = parse::title_from_url(url);
+    let name = parse::name_from_url(url);
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
         _ => name,
