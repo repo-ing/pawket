@@ -1543,6 +1543,11 @@ fn clear_result(state: &Shared) {
 
 fn busy(value: bool, inspect_label: &str) {
     if let Ok(field) = input("url-input") {
+        // A focused field shows the end of a long link, and stays there when
+        // it is disabled: show the start again.
+        if value {
+            field.set_scroll_left(0);
+        }
         field.set_disabled(value);
     }
     for id in [

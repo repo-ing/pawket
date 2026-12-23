@@ -543,6 +543,9 @@ function __wbg_get_imports() {
         __wbg_set_name_8f7257fff6d4785b: function(arg0, arg1, arg2) {
             arg0.name = getStringFromWasm0(arg1, arg2);
         },
+        __wbg_set_scrollLeft_e19ceb8a71841d6f: function(arg0, arg1) {
+            arg0.scrollLeft = arg1;
+        },
         __wbg_set_scrollTop_a01ea28563affafe: function(arg0, arg1) {
             arg0.scrollTop = arg1;
         },
