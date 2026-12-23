@@ -117,7 +117,7 @@ impl Engine {
         file.write_all(&image).await?;
         file.sync_all().await?;
         drop(file);
-        let title = format!("{} thumbnail", info.title);
+        let title = storage::with_ending(&info.title, "thumbnail");
         let path = storage::commit_temporary(&temporary, directory, &title, extension).await?;
         Ok(DownloadResult::new(
             &path,
@@ -145,7 +145,8 @@ impl Engine {
             "-t".to_string(),
             seconds(length),
         ];
-        let name = format!("{} clip {start_ms}ms-{end_ms}ms", stem(source));
+        let ending = format!("clip {start_ms}ms-{end_ms}ms");
+        let name = storage::with_ending(&stem(source), &ending);
         let encode: Vec<String> = output
             .encode_args()
             .iter()
@@ -191,7 +192,7 @@ impl Engine {
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-        let name = format!("{title} frame {at_ms}ms");
+        let name = storage::with_ending(title, &format!("frame {at_ms}ms"));
         self.make(source, directory, &seek, &encode, &name, "jpg")
             .await
     }

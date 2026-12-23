@@ -51,6 +51,9 @@ pub(super) struct SubtitleFormat {
 
 /// The most caption tracks listed for one link.
 pub(super) const MAX_CAPTION_TRACKS: usize = 40;
+/// The language taken as spoken when a site doesn't say. Tracks arrive sorted
+/// by name, and any guess is better than whichever comes first.
+const LIKELY_LANGUAGE: &str = "en";
 /// More automatic tracks than this, with no original marked, are machine
 /// translations.
 const MAX_PLAIN_AUTOMATIC: usize = 10;
@@ -86,14 +89,14 @@ pub(super) fn caption_tracks(
         automatic,
         url: None,
     };
-    let uploaded = usable(subtitles);
+    let mut uploaded = usable(subtitles);
     let automatic = usable(automatic_captions);
     let originals: Vec<_> = automatic
         .iter()
         .filter(|(lang, _)| lang.ends_with("-orig"))
         .copied()
         .collect();
-    let automatic = if !originals.is_empty() {
+    let mut automatic = if !originals.is_empty() {
         originals
     } else if automatic.len() <= MAX_PLAIN_AUTOMATIC {
         automatic
@@ -105,7 +108,8 @@ pub(super) fn caption_tracks(
             .collect()
     };
     // Tracks in the spoken language come first, so the default is the one
-    // that matches what is said rather than whichever sorts first.
+    // that matches what is said rather than whichever sorts first. Speech
+    // recognition writes down what is said, so a lone automatic track tells.
     let spoken = language
         .map(String::from)
         .or_else(|| {
@@ -113,13 +117,16 @@ pub(super) fn caption_tracks(
                 .iter()
                 .find_map(|(lang, _)| lang.strip_suffix("-orig").map(String::from))
         })
-        .map(|lang| main_language(&lang));
-    let (spoken_first, rest): (Vec<_>, Vec<_>) = uploaded
+        .or_else(|| match automatic.as_slice() {
+            [(lang, _)] => Some(lang.to_string()),
+            _ => None,
+        })
+        .map_or(LIKELY_LANGUAGE.into(), |lang| main_language(&lang));
+    for tracks in [&mut uploaded, &mut automatic] {
+        tracks.sort_by_key(|(lang, _)| main_language(lang) != spoken);
+    }
+    uploaded
         .into_iter()
-        .partition(|(lang, _)| Some(main_language(lang)) == spoken);
-    spoken_first
-        .into_iter()
-        .chain(rest)
         .take(MAX_CAPTION_TRACKS)
         .map(|entry| track(entry, false))
         // The cap on uploaded tracks never pushes out the automatic ones.

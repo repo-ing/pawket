@@ -35,7 +35,7 @@ pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
 pub use scenes::{Scenes, SCENE_GAP_MS};
 pub use speech::Speech;
-pub use storage::save_document;
+pub use storage::{save_document, temporary_folder, Locked};
 pub use subtitle::{MAX_SEGMENTS, MAX_TRANSCRIPT_BYTES};
 pub use ytdlp::CookieSource;
 
@@ -381,6 +381,12 @@ impl Engine {
     /// example so the application can look for a newer yt-dlp.
     pub fn ytdlp_failures(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.ytdlp.failures()
+    }
+
+    /// How many yt-dlp runs have exited with an error so far, so the
+    /// application can tell whether yt-dlp is what failed.
+    pub fn ytdlp_failure_count(&self) -> u64 {
+        self.ytdlp.failure_count()
     }
 
     /// Sign yt-dlp runs in with a browser session or cookies file, so
