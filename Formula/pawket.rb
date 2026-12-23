@@ -9,23 +9,23 @@ class Pawket < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/repo-ing/pawket/releases/download/v0.3.8/pawket-macos-arm64.zip"
-      sha256 "a57a891bcdfa30d1eafcba4a8e497ecbda0f195e643b60c84633da9a24a43313"
+      url "https://github.com/repo-ing/pawket/releases/download/v0.4.0/pawket-macos-arm64.zip"
+      sha256 "7cc73cc38ffbcc9e34ac2dc2c7593304a340f0cf81faccbe22703325cf03c1c2"
     end
     on_intel do
-      url "https://github.com/repo-ing/pawket/releases/download/v0.3.8/pawket-macos-x64.zip"
-      sha256 "53540ea6a5b33b85c93ac04e0308d984ef49bfea15ae7ea8c66ab0e16a9a1fdd"
+      url "https://github.com/repo-ing/pawket/releases/download/v0.4.0/pawket-macos-x64.zip"
+      sha256 "c6879ba557b5d463052acd2d87783b63c720017c4f29d527dad18442240ee148"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/repo-ing/pawket/releases/download/v0.3.8/pawket-linux-arm64.zip"
-      sha256 "49c4c09248657bc278a12e4224c060020073f68ba23aa21a475973aeac80488a"
+      url "https://github.com/repo-ing/pawket/releases/download/v0.4.0/pawket-linux-arm64.zip"
+      sha256 "34d2e5dc118fb2d1a9324100048f731abbd8b06f3482ccc093bc625d185167a7"
     end
     on_intel do
-      url "https://github.com/repo-ing/pawket/releases/download/v0.3.8/pawket-linux-x64.zip"
-      sha256 "a71dfaf6ed7f586ac5c57f4650d035a934abbf6e964cea40a7e96f142100afae"
+      url "https://github.com/repo-ing/pawket/releases/download/v0.4.0/pawket-linux-x64.zip"
+      sha256 "8d1ef92157a6c3d82bb88db711a9fcce5121fc8ca4db43a3e0cbf8a341d249b7"
     end
   end
 
