@@ -338,7 +338,7 @@ From the command line, the same: `pawket ingest URL --output DIR`.
 
 Links without captions need [whisper.cpp](https://github.com/ggml-org/whisper.cpp), a model file and FFmpeg. Pawket doesn't download either of the first two.
 
-1. Install whisper.cpp: `brew install whisper-cpp` on a Mac, or build it as its README says. Pawket finds `whisper-cli` on PATH, or give its path with `--whisper` or `PAWKET_WHISPER`.
+1. Install whisper.cpp: `brew install whisper.cpp` on a Mac, or build it as its README says. Pawket finds `whisper-cli` on PATH, or give its path with `--whisper` or `PAWKET_WHISPER`.
 2. Download a model from [its model list](https://huggingface.co/ggerganov/whisper.cpp/tree/main). `ggml-base.bin` (142 MiB) is a good start. Larger ones are slower and make fewer mistakes. Models with `.en` in their name know only English and turn other languages into nonsense.
 3. Give Pawket the file with `--whisper-model /path/to/ggml-base.bin` or `PAWKET_WHISPER_MODEL`. For an agent, add it to the MCP arguments: `"args": ["--whisper-model", "/path/to/ggml-base.bin", "mcp", "--output", "…"]`.
 

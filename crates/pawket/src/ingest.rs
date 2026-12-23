@@ -193,7 +193,9 @@ impl Agent {
             .prefix(WORK_FOLDER)
             .tempdir_in(&self.output)
             .map_err(PawketError::from)?;
-        let media = self.fetch(&info, listen, places > 0, work.path()).await?;
+        let media = self
+            .fetch(&info, listen, places > 0, work.path(), &mut warnings)
+            .await?;
         // Whisper and the look for scene changes both read files that are
         // already here, so they can work at the same time.
         let (heard, seen) = tokio::join!(
@@ -416,19 +418,33 @@ impl Agent {
     }
 
     /// Download what will be listened to and looked at, which is one file
-    /// when the video has sound.
+    /// when the video has sound. Without the video there are no pictures,
+    /// but the text may still come from captions or a separate sound file.
     async fn fetch(
         &self,
         info: &MediaInfo,
         listen: bool,
         look: bool,
         work: &Path,
+        warnings: &mut Warnings,
     ) -> Result<Media, ToolError> {
         let looked_at = look.then(|| video_to_look_at(info, listen)).flatten();
-        let picture = match looked_at {
-            Some(format) => Some(self.fetch_file(info, format, work).await?),
-            None => None,
-        };
+        let mut picture = None;
+        if let Some(format) = looked_at {
+            let other_sound = sound_to_hear(info).is_some_and(|sound| sound.id != format.id);
+            match self.fetch_file(info, format, work).await {
+                Ok(file) => picture = Some(file),
+                Err(error) if listen && !other_sound => return Err(error),
+                Err(error) => {
+                    let code = match error.code.as_str() {
+                        "budget_exhausted" => "budget_exhausted",
+                        _ => "frames_unavailable",
+                    };
+                    let why = format!("No pictures: {}", error.message);
+                    warnings.add(code, why);
+                }
+            }
+        }
         let sounds = picture.as_ref().is_some_and(|file| file.may_have_sound);
         let sound = match sound_to_hear(info).filter(|_| listen) {
             // A separate sound file, unless the video is all there is.
@@ -521,8 +537,8 @@ impl Agent {
             warnings.add(
                 "speech_truncated",
                 format!(
-                    "Only the first {minutes} minutes of speech were written down. The person \
-                     running Pawket can raise --max-speech-minutes."
+                    "Speech was written down only up to minute {minutes}. The person running \
+                     Pawket can raise --max-speech-minutes."
                 ),
             );
         }

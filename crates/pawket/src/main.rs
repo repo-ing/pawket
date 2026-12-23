@@ -236,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => engine,
     };
     let whisper = cli.whisper.or_else(|| detect("whisper-cli"));
-    let engine = engine.with_whisper(whisper, cli.whisper_model).await?;
+    let engine = engine.with_whisper(whisper, cli.whisper_model)?;
     let outcome = run(cli.command, engine.clone(), setup, updater).await;
     if outcome.is_err() && one_shot {
         // The failure may be yt-dlp's or FFmpeg's: ask them again next time.

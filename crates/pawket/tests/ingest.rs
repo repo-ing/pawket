@@ -342,6 +342,31 @@ fn a_playlist_gives_its_first_video_at_720p_or_less() {
 }
 
 #[test]
+fn a_video_that_cannot_be_downloaded_still_gives_its_captions() {
+    let site = Setup::new(&[
+        ("/talk", page(CAPTIONED)),
+        ("/de.vtt", vtt(3, |n| format!("Zeile {n}."))),
+        ("/bare", page(VIDEO)),
+    ]);
+    let result = site.ingest([site.link("/talk")]);
+    assert_eq!(words(&result), "Zeile 0. Zeile 1. Zeile 2.");
+    assert_eq!(
+        (times(&result).len(), codes(&result)),
+        (0, vec!["frames_unavailable"])
+    );
+    assert_eq!(site.saved(), ["My-talk-ingest.json"]);
+    // Without captions there is nothing to give, with or without Whisper.
+    let mut mcp = site.mcp(&[]);
+    let refused = mcp.refused(json!({"url": site.link("/bare")}));
+    let mut without = vec![site.link("/bare")];
+    assert!(site.fails(&without).contains("No pictures"));
+    without.extend(site.whisper());
+    assert!(!site.fails(&without).is_empty());
+    assert_ne!(refused, "speech_unavailable");
+    assert_eq!(mcp.used()["saves"], 0);
+}
+
+#[test]
 fn an_agent_stays_on_the_allowed_sites_and_saves_nothing_when_read_only() {
     let site = captioned();
     let link = site.link("/talk");

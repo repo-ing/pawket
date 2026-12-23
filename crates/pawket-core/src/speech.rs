@@ -99,13 +99,13 @@ impl Engine {
     /// Transcribe speech with this whisper.cpp program (`whisper-cli`) and
     /// model file. It takes both; one that is given must exist. Whether they
     /// work shows on first use, because loading a model is slow.
-    pub async fn with_whisper(
+    pub fn with_whisper(
         mut self,
         executable: Option<PathBuf>,
         model: Option<PathBuf>,
     ) -> Result<Self> {
-        let executable = existing_file(executable, "whisper-cli").await?;
-        let model = existing_file(model, "Whisper model").await?;
+        let executable = existing_file(executable, "whisper-cli")?;
+        let model = existing_file(model, "Whisper model")?;
         self.whisper = executable.zip(model).map(|(executable, model)| Whisper {
             executable,
             model,
@@ -186,9 +186,12 @@ impl Engine {
     }
 }
 
-async fn existing_file(path: Option<PathBuf>, what: &str) -> Result<Option<PathBuf>> {
+/// The file's full path, since Whisper runs in another folder. Links are not
+/// followed: a model in a download cache is often a link to a file without
+/// a telling name, and the name says what the model knows.
+fn existing_file(path: Option<PathBuf>, what: &str) -> Result<Option<PathBuf>> {
     let Some(path) = path else { return Ok(None) };
-    let found = tokio::fs::canonicalize(&path).await.ok();
+    let found = std::path::absolute(&path).ok();
     match found.filter(|found| found.is_file()) {
         Some(found) => Ok(Some(found)),
         None => Err(PawketError::SpeechUnavailable(format!(
@@ -416,26 +419,42 @@ mod tests {
         assert_eq!(reason(&"x".repeat(900)).len(), MAX_REASON_CHARS);
     }
 
-    #[tokio::test]
-    async fn missing_files_are_named() {
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_model_keeps_its_own_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let (blob, link) = (
+            folder.path().join("a03779c86df3"),
+            folder.path().join("ggml-base.en.bin"),
+        );
+        std::fs::write(&blob, "model").unwrap();
+        std::os::unix::fs::symlink(&blob, &link).unwrap();
+        let engine = Engine::new()
+            .unwrap()
+            .with_whisper(std::env::current_exe().ok(), Some(link))
+            .unwrap();
+        assert_eq!(engine.speech_model().as_deref(), Some("ggml-base.en"));
+        assert!(!engine.transcribes("fr"));
+    }
+
+    #[test]
+    fn missing_files_are_named() {
         let here = std::env::current_exe().unwrap();
         let error = Engine::new()
             .unwrap()
             .with_whisper(None, Some("/nowhere/ggml-base.bin".into()))
-            .await
             .unwrap_err();
         assert_eq!(error.code(), "speech_unavailable");
         assert!(error.to_string().contains("ggml-base.bin"), "{error}");
         let engine = Engine::new()
             .unwrap()
             .with_whisper(Some(here.clone()), Some(here.clone()))
-            .await
             .unwrap();
         assert!(engine.speech_model().is_some());
         // Without FFmpeg there is no sound to give it.
         assert!(!engine.can_transcribe());
         // The program alone can't transcribe, but isn't a mistake.
-        let engine = engine.with_whisper(Some(here), None).await.unwrap();
+        let engine = engine.with_whisper(Some(here), None).unwrap();
         assert_eq!(engine.speech_model(), None);
     }
 }
