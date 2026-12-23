@@ -22,7 +22,7 @@ function openShortcut(url) {
 
 field.addEventListener("input", () => {
   pending = undefined;
-  ready.textContent = "I’ve added the shortcut";
+  ready.textContent = "I’ve added it";
   error.textContent = "";
   field.removeAttribute("aria-invalid");
 });
@@ -45,7 +45,7 @@ form.addEventListener("submit", event => {
   let url;
   try { url = new URL(field.value.trim()); } catch {}
   if (!url || url.protocol !== "https:" || url.username || url.password) {
-    error.textContent = "Paste a link that starts with https:// and contains no sign-in details.";
+    error.textContent = "Use a plain https:// link.";
     field.setAttribute("aria-invalid", "true");
     field.focus();
     return;
