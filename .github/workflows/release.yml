@@ -49,7 +49,13 @@ jobs:
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
             binary: target/aarch64-unknown-linux-musl/release/pawket
+          # Pawket in Blood (blood/), which needs macOS 15. Older Macs with an
+          # M chip get the Rust program, like every other system.
           - platform: macos-arm64
+            runner: macos-15
+            engine: blood
+            binary: blood/.blood/pawket
+          - platform: macos-arm64-older
             runner: macos-15
             binary: target/release/pawket
           - platform: macos-x64
@@ -70,8 +76,17 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - name: Install Blood
+        if: matrix.engine == 'blood'
+        uses: ./.github/actions/blood
+      - name: Build Pawket in Blood
+        if: matrix.engine == 'blood'
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood build --lto=full -o .blood/pawket
       - name: Build Pawket
-        if: matrix.target == ''
+        if: matrix.target == '' && matrix.engine == ''
         run: cargo +stable build --release --locked -p pawket
       - name: Build Pawket as a static Linux program
         if: matrix.target != ''

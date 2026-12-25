@@ -72,7 +72,7 @@ priv fn mcp_welcome(params: std.json.Value) -> Option<str> {
     let _ = mcp_text(client, "version")?
     let version = MCP_VERSIONS[MCP_VERSIONS.len - 1].clone()
     for known in MCP_VERSIONS { if known == asked { version = known.clone() } }
-    let about = "\"serverInfo\":{\"name\":\"pawket\",\"version\":\"0.5.0\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}"
+    let about = "\"serverInfo\":{\"name\":\"pawket\",\"version\":\"0.6.0\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}"
     Option.Some("{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},$about}")
 }
 

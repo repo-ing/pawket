@@ -29,6 +29,8 @@ HOMEBREW = [
     ("on_linux", "on_arm", "pawket-linux-arm64.zip"),
     ("on_linux", "on_intel", "pawket-linux-x64.zip"),
 ]
+# The M chip build needs macOS 15, so earlier versions get this one.
+OLDER_MAC = "pawket-macos-arm64-older.zip"
 WINDOWS = "pawket-windows-x64.zip"
 TAG = re.compile(r"v(\d+\.\d+\.\d+)")
 SUM = re.compile(r"([0-9a-f]{64}) [ *]?(\S+)")
@@ -48,6 +50,10 @@ def parse_sums(text: str) -> dict[str, str]:
 
 def download_url(tag: str, name: str) -> str:
     return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
+
+
+def pinned(tag: str, name: str, sums: dict[str, str], indent: str) -> list[str]:
+    return [f'{indent}url "{download_url(tag, name)}"', f'{indent}sha256 "{sums[name]}"']
 
 
 def formula(tag: str, sums: dict[str, str]) -> str:
@@ -72,12 +78,13 @@ def formula(tag: str, sums: dict[str, str]) -> str:
             continue
         lines.append(f"  {system} do")
         for cpu, name in blocks:
-            lines += [
-                f"    {cpu} do",
-                f'      url "{download_url(tag, name)}"',
-                f'      sha256 "{sums[name]}"',
-                "    end",
-            ]
+            lines.append(f"    {cpu} do")
+            if (system, cpu) == ("on_macos", "on_arm") and OLDER_MAC in sums:
+                lines += ["      on_sequoia :or_newer do", *pinned(tag, name, sums, " " * 8), "      end"]
+                lines += ["      on_sonoma :or_older do", *pinned(tag, OLDER_MAC, sums, " " * 8), "      end"]
+            else:
+                lines += pinned(tag, name, sums, " " * 6)
+            lines.append("    end")
         lines += ["  end", ""]
     lines += [
         "  def install",

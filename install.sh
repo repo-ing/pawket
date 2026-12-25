@@ -60,6 +60,15 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64 | Linux-arm64) platform=linux-arm64 ;;
   *) fail "there's no ready-made build for $(uname -s) $(uname -m) yet. Build from source: https://github.com/$repo#build-from-source" ;;
 esac
+# The program for M chips needs macOS 15. Older systems get their own build.
+if [ "$platform" = macos-arm64 ]; then
+  system=$(sw_vers -productVersion 2>/dev/null) || system=''
+  system=${system%%.*}
+  case "$system" in
+    '' | *[!0-9]*) ;;
+    *) [ "$system" -ge 15 ] || platform=macos-arm64-older ;;
+  esac
+fi
 need unzip
 need readlink
 

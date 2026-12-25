@@ -30,7 +30,7 @@ def info_plist(version):
         CFBundleName="Pawket", CFBundleDisplayName="Pawket", CFBundleExecutable="Pawket",
         CFBundleIdentifier="app.repoing.pawket.launcher", CFBundlePackageType="APPL",
         CFBundleIconFile="Pawket", CFBundleShortVersionString=version, CFBundleVersion="1",
-        LSMinimumSystemVersion="14.0", NSHighResolutionCapable=True,
+        LSMinimumSystemVersion="15.0", NSHighResolutionCapable=True,
         CFBundleURLTypes=[dict(CFBundleURLName="Pawket link", CFBundleURLSchemes=["pawket"])],
         NSServices=[dict(
             NSMenuItem=dict(default="Save with Pawket"),
@@ -47,7 +47,7 @@ def share_info_plist(version):
     return dict(
         CFBundleName="Pawket", CFBundleDisplayName="Save with Pawket", CFBundleExecutable="PawketShare",
         CFBundleIdentifier="app.repoing.pawket.launcher.share", CFBundlePackageType="XPC!",
-        CFBundleShortVersionString=version, CFBundleVersion="1", LSMinimumSystemVersion="14.0",
+        CFBundleShortVersionString=version, CFBundleVersion="1", LSMinimumSystemVersion="15.0",
         NSExtension=dict(
             NSExtensionPointIdentifier="com.apple.share-services",
             NSExtensionPrincipalClass="ShareViewController",

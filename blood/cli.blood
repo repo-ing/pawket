@@ -3,7 +3,7 @@ namespace pawket_blood
 
 /// Everything `pawket` takes. Options may stand before or after the command.
 @derive(cli.Command)
-@cli.Command(name: "pawket", about: "One media engine. Web, browser, terminal, and agents.", version: "pawket 0.5.0")
+@cli.Command(name: "pawket", about: "One media engine. Web, browser, terminal, and agents.", version: "pawket 0.6.0")
 pub struct Cli {
     @cli.Command(env: "PAWKET_FFMPEG", help: "Enable conversion of supported media using this local FFmpeg executable. Found on PATH automatically when not given")
     ffmpeg: Option<str>,

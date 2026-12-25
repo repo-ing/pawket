@@ -1,7 +1,7 @@
 /// Opening links safely: every address a name has must be public, on every redirect.
 namespace pawket_blood
 
-pub const USER_AGENT: str = "Pawket/0.5.0 (Blood media client)"
+pub const USER_AGENT: str = "Pawket/0.6.0 (Blood media client)"
 const MAX_REDIRECTS: u64 = 5
 
 /// Refuses a name when any of its addresses is private, and prefers IPv4, the only kind Blood dials.

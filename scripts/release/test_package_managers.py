@@ -45,6 +45,14 @@ class PackageManagerTests(unittest.TestCase):
         self.assertNotIn("Setup", text)
         self.assertIn('bin.install "pawket"', text)
 
+    def test_macs_before_macos_15_get_their_own_zip(self):
+        sums = fake_sums([*NAMES, "pawket-macos-arm64-older.zip"])
+        text = package_managers.formula("v1.2.3", sums)
+        for system, name in (("on_sequoia :or_newer", "pawket-macos-arm64.zip"),
+                             ("on_sonoma :or_older", "pawket-macos-arm64-older.zip")):
+            self.assertRegex(text, rf'{system} do\n\s+url "[^"]+/v1\.2\.3/{re.escape(name)}"\n\s+sha256 "{sums[name]}"')
+        self.assertNotIn("on_sequoia", package_managers.formula("v1.2.3", fake_sums()))
+
     def test_platforms_without_a_zip_are_left_out(self):
         text = package_managers.formula("v1.2.3", fake_sums(NAMES[1:]))
         self.assertNotIn("linux-arm64", text)

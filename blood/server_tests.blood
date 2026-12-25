@@ -865,7 +865,7 @@ test "what Pawket can do is written like the Rust version" {
         let engine = Engine.new()
         defer Engine.release(move engine)
         let text = server_capability_text(engine)
-        assert text.starts_with("{\"name\":\"pawket\",\"version\":\"0.5.0\",\"providers\":[\"direct_https\",\"html_media\",\"x\"],\"ytdlp_version\":null,\"playlists\":false,\"accounts\":null,\"streaming_formats\":false,\"unsupported_providers\":[\"youtube\",\"tiktok\"],\"preview_providers\":[],")
+        assert text.starts_with("{\"name\":\"pawket\",\"version\":\"0.6.0\",\"providers\":[\"direct_https\",\"html_media\",\"x\"],\"ytdlp_version\":null,\"playlists\":false,\"accounts\":null,\"streaming_formats\":false,\"unsupported_providers\":[\"youtube\",\"tiktok\"],\"preview_providers\":[],")
         assert text.contains("\"speech\":{\"available\":false,\"model\":null},\"conversion_outputs\":[],\"max_media_bytes\":null,\"inspection_ttl_seconds\":600,\"file_ttl_seconds\":1800,\"max_retained_files\":20,\"max_retained_bytes\":null,")
         engine.ffmpeg = Option.Some("/usr/bin/ffmpeg")
         engine.youtube_preview = true
