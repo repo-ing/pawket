@@ -1,6 +1,6 @@
 # Pawket in Blood
 
-An experiment: Pawket 0.5.0 (Rust) rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.19.
+Pawket rewritten from Rust in [Blood](https://github.com/anomalyco/blood) 0.0.19.
 It's the version for Macs with an M chip on macOS 15 or newer. Everyone else gets the Rust one.
 
 ## Blood next to Rust

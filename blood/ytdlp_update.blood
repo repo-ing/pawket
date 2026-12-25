@@ -195,7 +195,7 @@ priv fn release_open(link: str) -> http.HttpStream needs { http.Tls, http.HostLo
     let url = try { validate_url(link)? } catch { e => fail release_error(e) }
     let req = try {
         http.ClientRequest.get(url.text)
-            .with_header("User-Agent", "pawket/0.5.0")?
+            .with_header("User-Agent", "pawket/0.6.0")?
             .with_header("Accept-Encoding", "identity")?
             .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 600_000, idle_ms: 60_000 })
     } catch { _ => fail UpdateError.Network { why: "not a usable link" } }

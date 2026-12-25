@@ -17,7 +17,7 @@ priv fn from_env(mut option: Option<str>, name: str) needs { std.sys.Env } {
 }
 
 priv fn read_command_line() -> Cli needs { std.sys.Env } fails { cli.Usage } {
-    let c = cli.parse_versioned<Cli>("pawket", "pawket 0.5.0", cli_globals_first(std.os.args()))?
+    let c = cli.parse_versioned<Cli>("pawket", "pawket 0.6.0", cli_globals_first(std.os.args()))?
     from_env(mut c.ffmpeg, "PAWKET_FFMPEG")
     from_env(mut c.ytdlp, "PAWKET_YTDLP")
     from_env(mut c.cookies_from_browser, "PAWKET_COOKIES_FROM_BROWSER")
