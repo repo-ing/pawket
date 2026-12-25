@@ -1,0 +1,22 @@
+name: Blood compiler
+description: Installs the Blood release Pawket is tested with, checked against a pinned SHA-256.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      # Blood is pre-alpha, so a new version can change how Pawket is compiled.
+      # Move the version, the checksum and blood/package.lock together, then run its tests.
+      run: |
+        set -euo pipefail
+        version=0.0.19
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64) file="blood-$version-macos-arm64.tar.gz" sum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          *) echo "No pinned Blood compiler for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+        curl --fail --location --silent --show-error --retry 3 --max-time 300 \
+          "https://github.com/anomalyco/blood/releases/download/v$version/$file" -o "$RUNNER_TEMP/$file"
+        echo "$sum  $RUNNER_TEMP/$file" | shasum -a 256 --check
+        mkdir -p "$RUNNER_TEMP/blood"
+        tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
+        "$RUNNER_TEMP/blood/blood" --version
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"

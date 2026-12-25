@@ -75,6 +75,31 @@ jobs:
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors | Format-List; exit 1 }
 
+  blood:
+    name: Blood tests (Apple silicon)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - name: The page inside the program is the one in web/
+        working-directory: blood
+        run: |
+          python3 make_web_files.py
+          git diff --exit-code -- web_files.blood
+      - name: FFmpeg
+        run: brew install --quiet ffmpeg
+      - name: Tests
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+      - name: Security checks against a running server
+        run: |
+          (cd blood && blood build --lto=full -o .blood/pawket)
+          python3 scripts/security/run.py --pawket blood/.blood/pawket
+
   benchmark:
     name: Benchmark harness smoke test (offline)
     # Pawket needs FFmpeg's fd protocol (FFmpeg 6+); 22.04 ships FFmpeg 4.4.

@@ -53,14 +53,15 @@ class InstallerTests(unittest.TestCase):
             "PAWKET_TEST_FAILURE": str(self.root / "failure-used"),
         }
         executable(self.mocks / "uname",
-                   "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo \"${PAWKET_TEST_MACHINE:-x86_64}\";; esac\n")
+                   "#!/bin/sh\ncase \"$1\" in -s) echo \"${PAWKET_TEST_SYSTEM:-Linux}\";; -m) echo \"${PAWKET_TEST_MACHINE:-x86_64}\";; esac\n")
+        executable(self.mocks / "sw_vers", "#!/bin/sh\necho \"$PAWKET_TEST_MACOS\"\n")
         # Never let a test accidentally contact GitHub, including the download path.
         executable(
             self.mocks / "curl",
             "#!/bin/sh\nset -eu\n"
             "case \"$2\" in\n"
-            "  */pawket-linux-*.zip) cp \"$PAWKET_TEST_ARCHIVE\" \"$4\";;\n"
-            "  */SHA256SUMS) printf '%s  pawket-linux-%s.zip\\n' \"$PAWKET_TEST_CHECKSUM\" \"${PAWKET_TEST_PLATFORM:-x64}\" > \"$4\";;\n"
+            "  */pawket-*.zip) cp \"$PAWKET_TEST_ARCHIVE\" \"$4\";;\n"
+            "  */SHA256SUMS) printf '%s  pawket-%s.zip\\n' \"$PAWKET_TEST_CHECKSUM\" \"${PAWKET_TEST_PLATFORM:-linux-x64}\" > \"$4\";;\n"
             "  *) echo 'Unexpected test URL' >&2; exit 99;;\n"
             "esac\n",
         )
@@ -183,7 +184,7 @@ class InstallerTests(unittest.TestCase):
     def test_arm_linux_downloads_the_arm_build(self):
         checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         result = self.run_installer(PAWKET_ZIP="", PAWKET_TEST_CHECKSUM=checksum, PAWKET_TEST_MACHINE="aarch64",
-                                    PAWKET_TEST_PLATFORM="arm64")
+                                    PAWKET_TEST_PLATFORM="linux-arm64")
         self.assertEqual(result.returncode, 0, self.last_output)
         self.assertIn("pawket-linux-arm64.zip", self.last_output)
         self.assert_version("2.0.0")
@@ -192,6 +193,20 @@ class InstallerTests(unittest.TestCase):
         result = self.run_installer(PAWKET_ZIP="", PAWKET_TEST_CHECKSUM=checksum, PAWKET_TEST_MACHINE="aarch64")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("didn't match its checksum", self.last_output)
+
+    def test_macs_get_the_build_their_macos_can_run(self):
+        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        for machine, macos, platform in (("arm64", "15.0", "macos-arm64"), ("arm64", "27.3", "macos-arm64"),
+                                         ("arm64", "14.8.1", "macos-arm64-older"), ("arm64", "11.0", "macos-arm64-older"),
+                                         ("x86_64", "14.8.1", "macos-x64")):
+            with self.subTest(machine=machine, macos=macos):
+                result = self.run_installer(PAWKET_ZIP="", PAWKET_TEST_CHECKSUM=checksum, PAWKET_TEST_SYSTEM="Darwin",
+                                            PAWKET_TEST_MACHINE=machine, PAWKET_TEST_MACOS=macos,
+                                            PAWKET_TEST_PLATFORM=platform)
+                self.assertEqual(result.returncode, 0, self.last_output)
+                self.assertIn(f"Downloading pawket-{platform}.zip", self.last_output)
+                self.assert_version("2.0.0")
+                self.install_dir_reset()
 
     def install_dir_reset(self):
         shutil.rmtree(self.install)

@@ -1,7 +1,7 @@
 # Pawket in Blood
 
 An experiment: Pawket 0.5.0 (Rust) rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.19.
-The Rust version is still the one people should download.
+It's the version for Macs with an M chip on macOS 15 or newer. Everyone else gets the Rust one.
 
 ## Blood next to Rust
 
@@ -73,7 +73,9 @@ assembler refuses. Windows compiles but needs Microsoft's libraries to link, and
 ## Known limits
 
 - HTTPS is Blood's own code. It hasn't been audited, and Blood says not to use it in production.
-- TLS 1.3 and IPv4 only. Older sites that need TLS 1.2 don't open.
+- TLS 1.3 and IPv4 only. With yt-dlp installed, sites that need TLS 1.2 (Streamable, some podcast hosts)
+  open through it. Without it they don't open, and in the Rust version they do.
+- macOS 15 or newer: Blood builds nothing for earlier versions.
 - Two certificate authorities are left out: TUBITAK (limited to .tr names) and e-Szigno 2023 (P-521 key).
 - Not tried: transcribing with a real Whisper model, signed-in sites, the Chrome extension, the folder
   picker, saving to exFAT disks, and a system proxy for streams.
