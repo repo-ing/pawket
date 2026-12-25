@@ -1,0 +1,331 @@
+/// Learns how often each way of reading a link works here, and how long it takes.
+///
+/// Several routes can answer one link, and Pawket prefers their answers in a fixed order that never
+/// changes, so learning never changes a result. What it changes is when the next route starts: when
+/// the routes ahead of it usually fail on this network and site, it starts at once, alongside them.
+/// Evidence fades, so a site that recovers is soon asked one route at a time again.
+namespace pawket_blood
+
+/// Evidence loses half its weight in this time.
+const HALF_LIFE_SECS: f64 = 259_200.0
+/// Keys kept; the least recently used are dropped first.
+const MAX_ROUTE_KEYS: u64 = 256
+/// Pseudo-attempts behind each prior, so a few real attempts outweigh it.
+const PRIOR_WEIGHT: f64 = 2.0
+/// Start a route at once when the routes ahead of it are at least this likely to all fail.
+const HEAD_START_CHANCE: f64 = 0.5
+/// The longest attempt counted, so one hang cannot dominate the average.
+const MAX_ATTEMPT_SECS: f64 = 600.0
+const MAX_ROUTE_FILE: u64 = 1_048_576
+
+/// A way to answer a request. The names are stored and shown in the API.
+@derive(Eq, Copy)
+pub enum Route {
+    /// Pawket's own reader for X posts.
+    XNative,
+    /// Format details from YouTube's public player, without yt-dlp.
+    YoutubeCatalog,
+    /// A plain fetch of a link that looks like a media file.
+    DirectNative,
+    /// Pawket's own fetch: a direct file or a scan of the page's media.
+    PageNative,
+    /// yt-dlp's full extraction.
+    Ytdlp,
+    /// yt-dlp's quick direct-audio client for a YouTube audio save.
+    DirectAudio,
+    /// yt-dlp's default clients for a YouTube audio save.
+    FullAudio,
+}
+
+/// Every route, in the order reports show them.
+priv fn all_routes() -> Vec<Route> {
+    [Route.XNative, Route.YoutubeCatalog, Route.DirectNative, Route.PageNative, Route.Ytdlp, Route.DirectAudio, Route.FullAudio]
+}
+
+pub fn Route.name(r: Route) -> str {
+    match r {
+        Route.XNative => "x_native",
+        Route.YoutubeCatalog => "youtube_catalog",
+        Route.DirectNative => "direct_native",
+        Route.PageNative => "page_native",
+        Route.Ytdlp => "ytdlp",
+        Route.DirectAudio => "direct_audio",
+        Route.FullAudio => "full_audio",
+    }
+}
+
+/// Expected chance of success before any evidence.
+priv fn route_prior(r: Route) -> f64 {
+    match r {
+        Route.XNative | Route.DirectNative | Route.FullAudio => 0.95,
+        Route.YoutubeCatalog => 0.8,
+        Route.PageNative => 0.6,
+        Route.Ytdlp => 0.9,
+        Route.DirectAudio => 0.85,
+    }
+}
+
+/// What a request is for.
+@derive(Eq, Copy)
+pub enum RouteTask { Inspect, SaveAudio }
+
+/// How one attempt went. `Weak` is an answer Pawket ranks below the next route's, such as yt-dlp's
+/// generic page scan, and counts as a failure.
+@derive(Eq, Copy)
+pub enum RouteOutcome { Good, Weak, Failed }
+
+/// Fading evidence for one route under one key.
+@derive(std.Json, Eq, Copy)
+pub struct RouteStats {
+    pub ok: f64 = 0.0,
+    pub failed: f64 = 0.0,
+    /// Weighted seconds spent across attempts, successful or not.
+    pub seconds: f64 = 0.0,
+    /// Unix seconds of the last update.
+    pub at: u64 = 0,
+}
+
+priv fn stats_now(s: RouteStats, now: u64) -> RouteStats {
+    // A clock that went backwards counts as no time passing, and the stamp moves back with it, so
+    // the entry keeps ageing from now on.
+    let age = if now > s.at { (now - s.at).to_f64() } else { 0.0 }
+    let keep = std.f64.exp2(0.0 - age / HALF_LIFE_SECS)
+    RouteStats { ok: s.ok * keep, failed: s.failed * keep, seconds: s.seconds * keep, at: now }
+}
+
+/// Finite and not negative: numbers from a file can be anything.
+priv fn sane(x: f64) -> f64 { if x > 0.0 && x < 1.0e300 { x } else { 0.0 } }
+
+priv fn stats_with(s: RouteStats, outcome: RouteOutcome, seconds: f64, now: u64) -> RouteStats {
+    let base = stats_now(s, now)
+    // NaN fails both comparisons and counts as nothing.
+    let spent = if seconds > 0.0 && seconds < MAX_ATTEMPT_SECS { seconds } else if seconds >= MAX_ATTEMPT_SECS && seconds < 1.0e308 * 10.0 { MAX_ATTEMPT_SECS } else { 0.0 }
+    let good = outcome == RouteOutcome.Good
+    RouteStats { ok: base.ok + if good { 1.0 } else { 0.0 }, failed: base.failed + if good { 0.0 } else { 1.0 }, seconds: base.seconds + spent, at: now }
+}
+
+/// The chance this route answers, priors included.
+priv fn stats_rate(s: RouteStats, r: Route, now: u64) -> f64 {
+    let d = stats_now(s, now)
+    (d.ok + route_prior(r) * PRIOR_WEIGHT) / (d.ok + d.failed + PRIOR_WEIGHT)
+}
+
+/// Where and what: the learning is kept separate for each.
+pub struct RouteKey { pub network: str, pub site: str, pub task: RouteTask }
+
+pub fn RouteKey.text(k: RouteKey) -> str {
+    "${k.network}|${k.site}|${match k.task { RouteTask.Inspect => "inspect", RouteTask.SaveAudio => "save_audio" }}"
+}
+
+/// Everything learned so far, as stored in `routes.json`.
+@derive(std.Json)
+pub struct RouteBook { @std.Json(default) pub entries: Map<str, Map<str, RouteStats>> }
+
+pub fn RouteBook.empty() -> RouteBook { RouteBook { entries: Map.new() } }
+
+priv fn book_stats(b: RouteBook, key: RouteKey, r: Route, now: u64) -> RouteStats {
+    let routes = b.entries.get(key.text()) ?? return RouteStats { at: now }
+    routes.get(r.name()) ?? RouteStats { at: now }
+}
+
+/// The chance `r` answers for `key`.
+pub fn RouteBook.success_rate(b: RouteBook, key: RouteKey, r: Route, now: u64) -> f64 { stats_rate(book_stats(b, key, r, now), r, now) }
+
+/// For routes in Pawket's order of preference, which to start at once. The first always starts; a
+/// later one does when every route ahead of it is likely enough to fail.
+pub fn RouteBook.head_starts(b: RouteBook, key: RouteKey, routes: [Route], now: u64) -> Vec<bool> {
+    let all_fail = 1.0
+    let out: Vec<bool> = []
+    for r in routes {
+        out.push(out.len() == 0 || all_fail >= HEAD_START_CHANCE)
+        all_fail = all_fail * (1.0 - b.success_rate(key, r, now))
+    }
+    out
+}
+
+/// Notes how an attempt went. Drops the least recently used key when full.
+pub fn RouteBook.record(mut b: RouteBook, key: RouteKey, r: Route, outcome: RouteOutcome, seconds: f64, now: u64) {
+    let next = stats_with(book_stats(b, key, r, now), outcome, seconds, now)
+    let name = key.text()
+    let routes: Map<str, RouteStats> = try { b.entries.get(name)?.clone() } catch { _ => Map.new() }
+    routes.insert(r.name(), next)
+    b.entries.insert(name, routes)
+    book_trim(mut b)
+}
+
+priv fn book_trim(mut b: RouteBook) {
+    while b.entries.len() > MAX_ROUTE_KEYS {
+        let oldest = ""
+        let when = 18_446_744_073_709_551_615u64
+        for name in b.entries.keys_view() {
+            let routes = b.entries.get_view(name) ?? continue
+            let last = 0u64
+            for s in routes.values_view() { if s.at > last { last = s.at } }
+            if last < when || oldest.len == 0 { when = last; oldest = name.clone() }
+        }
+        let _ = b.entries.remove(oldest)
+    }
+}
+
+/// A book read from a file, with its values cleaned, unknown routes left out and its size capped.
+pub fn RouteBook.sanitized(b: RouteBook) -> RouteBook {
+    let out = RouteBook.empty()
+    for name in b.entries.keys_view() {
+        let routes = b.entries.get_view(name) ?? continue
+        let kept: Map<str, RouteStats> = Map.new()
+        for r in all_routes() {
+            let s = routes.get(r.name()) ?? continue
+            kept.insert(r.name(), RouteStats { ok: sane(s.ok), failed: sane(s.failed), seconds: sane(s.seconds), at: s.at })
+        }
+        out.entries.insert(name.clone(), kept)
+    }
+    book_trim(mut out)
+    out
+}
+
+@derive(std.Json)
+pub struct RouteStanding {
+    pub route: str,
+    /// Chance of answering, starting from Pawket's built-in expectation.
+    pub success_rate: f64,
+    pub mean_seconds: Option<f64>,
+    /// Fading counts, so recent attempts weigh more.
+    pub successes: f64,
+    pub failures: f64,
+}
+
+@derive(std.Json)
+pub struct RouteReport {
+    /// `network|site|task`.
+    pub key: str,
+    pub routes: Vec<RouteStanding>,
+}
+
+/// What has been learned, for display.
+@derive(std.Json)
+pub struct RouteSummary {
+    /// This computer's current network, as a short local hash.
+    pub network: str,
+    pub entries: Vec<RouteReport>,
+}
+
+priv fn hundredths(x: f64) -> f64 { std.f64.round(x * 100.0) / 100.0 }
+
+pub fn RouteBook.report(b: RouteBook, now: u64) -> Vec<RouteReport> {
+    let names: Vec<str> = []
+    for name in b.entries.keys_view() { names.push(name.clone()) }
+    names.sort()
+    let out: Vec<RouteReport> = []
+    for name in names {
+        let routes = b.entries.get(name) ?? continue
+        let standings: Vec<RouteStanding> = []
+        for r in all_routes() {
+            let s = routes.get(r.name()) ?? continue
+            let d = stats_now(s, now)
+            let tries = d.ok + d.failed
+            standings.push(RouteStanding {
+                route: r.name(), success_rate: hundredths(stats_rate(s, r, now)),
+                mean_seconds: if tries > 0.0 { Option.Some(hundredths(d.seconds / tries)) } else { Option.None },
+                successes: hundredths(d.ok), failures: hundredths(d.failed),
+            })
+        }
+        out.push(RouteReport { key: name.clone(), routes: standings })
+    }
+    out
+}
+
+/// The book everyone who uses an engine shares, optionally kept in a file so learning survives
+/// restarts.
+pub struct RouteMemory {
+    priv book: std.sync.Mutex<RouteBook>,
+    /// Held while the file is written, so the last write always holds the newest state.
+    priv writer: std.sync.Mutex<bool>,
+    priv path: Option<str>,
+}
+
+pub fn RouteMemory.new() -> RouteMemory {
+    RouteMemory { book: std.sync.Mutex.new(RouteBook.empty()), writer: std.sync.Mutex.new(false), path: Option.None }
+}
+
+/// Learning kept in `path`. A missing, oversized or unreadable file starts empty rather than
+/// failing: it only affects speed, never results.
+pub fn RouteMemory.load(path: str) -> RouteMemory needs { std.sys.Fs } {
+    let book: RouteBook = try {
+        if std.sys.Fs.stat(path)?.len > MAX_ROUTE_FILE { RouteBook.empty() } else { std.json.decode<RouteBook>(std.sys.Fs.read_text(path)?)?.sanitized() }
+    } catch { _ => RouteBook.empty() }
+    RouteMemory { book: std.sync.Mutex.new(book), writer: std.sync.Mutex.new(false), path: Option.Some(path.clone()) }
+}
+
+pub fn RouteMemory.release(move m: RouteMemory) {
+    let RouteMemory { book, writer, path: _ } = move m
+    let _ = std.sync.Mutex.into_inner(move book)
+    let _ = std.sync.Mutex.into_inner(move writer)
+}
+
+priv fn route_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+pub fn RouteMemory.key(m: RouteMemory, site: str, task: RouteTask) -> RouteKey needs { std.sys.Net } {
+    RouteKey { network: network_key(), site: site.clone(), task }
+}
+
+pub fn RouteMemory.head_starts(m: RouteMemory, key: RouteKey, routes: [Route]) -> Vec<bool> needs { std.sys.Clock } {
+    let now = route_now()
+    m.book.with { mut b => b.head_starts(key, routes, now) }
+}
+
+pub fn RouteMemory.success_rate(m: RouteMemory, key: RouteKey, r: Route) -> f64 needs { std.sys.Clock } {
+    let now = route_now()
+    m.book.with { mut b => b.success_rate(key, r, now) }
+}
+
+/// Notes an attempt and writes the file. A failed write must not fail a download.
+pub fn RouteMemory.record(m: RouteMemory, key: RouteKey, r: Route, outcome: RouteOutcome, seconds: f64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = route_now()
+    m.book.with { mut b => b.record(key, r, outcome, seconds, now) }
+    m.save()
+}
+
+pub fn RouteMemory.save(m: RouteMemory) needs { std.sys.Fs } {
+    let path = m.path ?? return
+    m.writer.with { mut _w => {
+        let text = m.book.with { mut b => std.json.encode(b) }
+        write_private(path, text) ?? ()
+    } }
+}
+
+/// Replaces the file in one step. It names sites the user visited, so only the user can read it.
+/// Not flushed to the disk itself: a file a power cut spoils only means learning again.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("routes")
+    let temp = "$path.$pid-$seed.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
+    let trouble: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, text)?; Option.None } catch { e => Option.Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if trouble is .None { try { std.sys.Fs.rename(temp, path)?; return } catch { _ => {} } }
+    std.sys.Fs.remove(temp) ?? ()
+}
+
+pub fn RouteMemory.summary(m: RouteMemory) -> RouteSummary needs { std.sys.Net, std.sys.Clock } {
+    let now = route_now()
+    RouteSummary { network: network_key(), entries: m.book.with { mut b => b.report(now) } }
+}
+
+/// A short hash of the network this computer is on: the first three numbers of its address. Home
+/// and office therefore learn separately. Only the hash is kept, on this computer.
+pub fn network_key() -> str needs { std.sys.Net } {
+    for ip in std.sys.Net.local_addrs() ?? [] {
+        let o = ip.octets()
+        if o[0] == 127 || (o[0] == 169 && o[1] == 254) || o[0] == 0 { continue }
+        return std.text.fmt_hex_u64(fnv1a(o[0..3]) & 0xffff_ffff, 8)
+    }
+    "offline"
+}
+
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let hash = 0xcbf2_9ce4_8422_2325u64
+    for b in bytes { hash = (hash ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    hash
+}

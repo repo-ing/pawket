@@ -1,0 +1,164 @@
+/// Tests only: a small web server on this machine that misbehaves on request. It logs every
+/// request, so a test can tell what Pawket really did on the wire.
+namespace pawket_blood
+
+pub struct TestRequest { pub path: str, pub head: str }
+
+pub fn TestRequest.header(r: TestRequest, name: str) -> Option<str> {
+    for line in r.head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == std.text.lower(name) { return Option.Some(line[colon + 1..line.len].trim().clone()) }
+    }
+    Option.None
+}
+
+pub struct TestSite {
+    pub data: Vec<u8>,
+    pub etag: str = "\"v1\"",
+    pub last_modified: str = "",
+    /// Served from the second request on, when not empty.
+    pub later: Vec<u8> = [],
+    pub later_etag: str = "",
+    /// Offers byte ranges.
+    pub ranges: bool = true,
+    /// Offers ranges, then answers them with the whole file.
+    pub liar: bool = false,
+    pub unstated: bool = false,
+    /// How much longer than the truth the length of a whole answer is said to be.
+    pub extra: u64 = 0,
+    /// A whole answer breaks off after this many bytes, when not zero, while `failures` lasts.
+    pub cut_opening: u64 = 0,
+    /// Ranges that start in here break off after 1000 bytes, while `failures` lasts.
+    pub broken_from: u64 = 0,
+    pub broken_to: u64 = 0,
+    /// Ranges are sent here instead.
+    pub redirect: str = "",
+    /// Ranges that start at or after `status_from` get `status`, while `failures` lasts.
+    pub status_from: u64 = 0,
+    pub status: u16 = 0,
+    pub pace_bytes: u64 = 0,
+    pub pace_ms: i64 = 0,
+    pub failures: Atomic<i64>,
+    pub hits: Atomic<u64>,
+    pub connections: Atomic<u64>,
+    pub stop: Atomic<bool>,
+    pub log: Mutex<Vec<TestRequest>>,
+}
+
+const TEST_WORKERS: u64 = 10
+
+pub fn test_failures(n: i64) -> Atomic<i64> { Atomic.new(n) }
+
+pub fn test_pattern(length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = 1u32
+    for _ in 0..length { x = (x * 48271) % 65521; out.push((x % 251).to_u8()) }
+    out
+}
+
+pub fn test_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// Answers until `test_stop`.
+pub fn test_serve(site: TestSite, listener: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers<()>(TEST_WORKERS, { _ => {
+        while !site.stop.load(.Acquire) {
+            let fd = std.sys.Net.accept(listener) ?? continue
+            if !site.stop.load(.Acquire) { test_answer(site, fd) ?? () }
+            std.sys.Net.close_quiet(move fd)
+        }
+    } })
+}
+
+pub fn test_stop(site: TestSite, listener: std.os.Fd) needs { std.sys.Net } {
+    site.stop.store(true, .Release)
+    let port = std.sys.Net.local_port(listener) ?? return
+    for _ in 0..TEST_WORKERS {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None) ?? continue
+        std.sys.Net.close_quiet(move fd)
+    }
+    site.stop.store(true, .Release)
+}
+
+priv fn test_send(site: TestSite, fd: std.os.Fd, body: [u8]) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    if site.pace_bytes == 0 { std.sys.Net.send(fd, body)?; return }
+    let at = 0u64
+    while at < body.len {
+        let end = if at + site.pace_bytes < body.len { at + site.pace_bytes } else { body.len }
+        std.sys.Net.send(fd, body[at..end])?
+        at = end
+        std.tasks.sleep(std.time.millis(site.pace_ms)) ?? ()
+    }
+}
+
+priv fn test_failing(site: TestSite) -> bool { site.failures.fetch_add(-1, .AcqRel) > 0 }
+
+priv fn test_answer(site: TestSite, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let head = ""
+    while !head.contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd, mut raw, 8192)? == 0 { return }
+        head = (std.text.from_utf8_slice(raw.view_of()) ?? "").clone()
+    }
+    let _ = site.connections.fetch_add(1, .AcqRel)
+    let path = ""
+    let word = 0u64
+    for w in head.split(" ") { if word == 1 { path = w.clone() }; word += 1 }
+    let request = TestRequest { path, head: head.clone() }
+    let earlier = site.log.with { mut l => { l.push(request.clone()); l.len() - 1 } }
+    let changed = earlier > 0 && site.later.len() > 0
+    let data = if changed { site.later.clone() } else { site.data.clone() }
+    let etag = if changed { site.later_etag.clone() } else { site.etag.clone() }
+    let first = 0u64
+    let last = data.len() - 1
+    let ranged = false
+    if request.header("range") is .Some(spec) {
+        let dash = spec.find("-") ?? 0
+        first = std.text.parse_u64(spec[6..dash]) ?? 0
+        last = std.text.parse_u64(spec[dash + 1..spec.len]) ?? last
+        ranged = true
+    }
+    if ranged && first >= data.len() { return }
+    if request.header("if-range") is .Some(tag) { if tag != etag { ranged = false } }
+    let version = ""
+    if etag.len > 0 { version.push("ETag: $etag\r\n") }
+    if site.last_modified.len > 0 { version.push("Last-Modified: ${site.last_modified}\r\n") }
+    if site.ranges { version.push("Accept-Ranges: bytes\r\n") }
+    if ranged && site.redirect.len > 0 {
+        std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: ${site.redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return
+    }
+    if ranged && site.status > 0 && first >= site.status_from {
+        let _ = site.hits.fetch_add(1, .AcqRel)
+        if test_failing(site) {
+            std.sys.Net.send(fd, "HTTP/1.1 ${site.status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            return
+        }
+    }
+    if ranged && site.ranges && !site.liar {
+        if last >= data.len() { last = data.len() - 1 }
+        std.sys.Net.send(fd, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n${version}Content-Range: bytes $first-$last/${data.len()}\r\nContent-Length: ${last - first + 1}\r\nConnection: close\r\n\r\n")?
+        let cut = first >= site.broken_from && first < site.broken_to && test_failing(site)
+        test_send(site, fd, data[first..if cut { first + 1000 } else { last + 1 }])?
+        return
+    }
+    let length = if site.unstated { "" } else { "Content-Length: ${data.len() + site.extra}\r\n" }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n$version${length}Connection: close\r\n\r\n")?
+    let end = if site.cut_opening > 0 && site.failures.load(.Acquire) > 0 { site.cut_opening } else { data.len() }
+    test_send(site, fd, data[0..end])?
+}
+
+/// Reaches the test server and nothing else on this machine; every other link gets the real rule.
+pub layer TestLinks: LinkPolicy {
+    fn check(input: str) -> std.url.Url fails { PawketError } {
+        if input.starts_with("http://127.0.0.1:") && !input.contains("/secret") {
+            return try { std.url.parse(input)? } catch { _ => fail PawketError.InvalidUrl }
+        }
+        validate_url(input)?
+    }
+    fn stream_config() -> http.StreamConfig { http.StreamConfig { allow_http: true, allow_private_ips: true } }
+}
+
+/// An empty folder of the test's own.
+pub fn test_folder() -> str needs { std.sys.Fs } { private_folder("/tmp", "pawket-test-") ?? "/tmp/pawket-test-failed" }

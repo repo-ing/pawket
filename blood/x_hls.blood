@@ -1,0 +1,93 @@
+/// Reads an HLS master playlist only to learn whether a video has sound.
+namespace pawket_blood
+
+/// `Some(true)` when the master playlist declares an audio rendition or an audio codec;
+/// `Some(false)` only when every variant lists its codecs and none is audio; otherwise `None`
+/// (unknown).
+priv fn x_playlist_has_audio(playlist: str) -> Option<bool> {
+    if !pages_trim(playlist).starts_with("#EXTM3U") { return Option.None }
+    let variants = 0u64
+    let unlisted = false
+    let heard = false
+    for line in playlist.lines() {
+        if line.starts_with("#EXT-X-MEDIA:") {
+            if x_attribute(line["#EXT-X-MEDIA:".len..line.len], "TYPE") == Option.Some("AUDIO") { return Option.Some(true) }
+        } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            variants += 1
+            match x_attribute(line["#EXT-X-STREAM-INF:".len..line.len], "CODECS") {
+                .Some(codecs) => {
+                    for codec in codecs.split(",") {
+                        if x_audio_codec(codec) { heard = true }
+                    }
+                },
+                .None => { unlisted = true },
+            }
+        }
+    }
+    if variants == 0 || unlisted { return Option.None }
+    Option.Some(heard)
+}
+
+priv fn x_audio_codec(codec: str) -> bool {
+    let name = std.text.ascii_lower_str(pages_trim(codec).to_owned())
+    for prefix in ["mp4a", "ac-3", "ec-3", "opus", "flac"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Value of `name` in an HLS attribute list (`A=1,B="x,y",C=z`), unquoted.
+priv fn x_attribute(attributes: str, name: str) -> Option<str> {
+    let raw: [u8] = attributes
+    let at = 0u64
+    while at < raw.len {
+        let equals = std.bytes.find_byte(raw, at, raw.len, '=')
+        if equals == raw.len { return Option.None }
+        let from = equals + 1
+        let to = 0u64
+        let next = 0u64
+        if from < raw.len && raw[from] == '"' {
+            from += 1
+            to = std.bytes.find_byte(raw, from, raw.len, '"')
+            if to == raw.len { return Option.None }
+            next = to + 1
+            if next < raw.len && raw[next] == ',' { next += 1 }
+        } else {
+            to = std.bytes.find_byte(raw, from, raw.len, ',')
+            next = std.num.min(to + 1, raw.len)
+        }
+        if pages_trim(attributes[at..equals]) == name { return Option.Some(attributes[from..to].clone()) }
+        at = next
+    }
+    Option.None
+}
+
+priv fn x_playlist(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/$name.m3u8")?
+}
+
+test "playlists reveal whether a video has sound" {
+    provide { std.sys.Host } {
+        assert x_playlist_has_audio(x_playlist("video")?) == Option.Some(true)
+        assert x_playlist_has_audio(x_playlist("video-amplify")?) == Option.Some(false)
+        assert x_playlist_has_audio(x_playlist("video-short")?) == Option.Some(false)
+    }
+    assert x_playlist_has_audio("<html>not a playlist</html>") is .None
+    assert x_playlist_has_audio("#EXTM3U\n#EXT-X-VERSION:6\n") is .None
+    let muxed = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4D401E,mp4a.40.2\"\na.m3u8\n"
+    assert x_playlist_has_audio(muxed) == Option.Some(true)
+}
+
+test "audio detection needs complete evidence" {
+    let partial = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4D401E\"\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nb.m3u8\n"
+    assert x_playlist_has_audio(partial) is .None
+    let supplemental = "#EXTM3U\n#EXT-X-STREAM-INF:SUPPLEMENTAL-CODECS=\"mp4a.40.2\",CODECS=\"avc1.4D401E\"\na.m3u8\n"
+    assert x_playlist_has_audio(supplemental) == Option.Some(false)
+    let uri_only = "#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"avc1.4D401E\"\nTYPE=AUDIO.m3u8\n"
+    assert x_playlist_has_audio(uri_only) == Option.Some(false)
+    assert x_attribute("A=1,B=\"x,y\",C=z", "C") == Option.Some("z")
+    assert x_attribute("A=1,B=\"x,y\",C=z", "B") == Option.Some("x,y")
+    for odd in ["", "=", "A", "A=", "A=\"", "A=\"x", "A=\"x\"B=1", ",,,"] {
+        std.test.assert_msg(x_attribute(odd, "Z") is .None, odd)
+    }
+}

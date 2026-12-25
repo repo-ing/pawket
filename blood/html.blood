@@ -1,0 +1,791 @@
+/// Reads the few things Pawket needs from a web page: its title, its `meta` tags, and the video,
+/// audio, source and caption tags in it.
+///
+/// It is one pass over the page, following the HTML standard's rules for tags, attributes, comments,
+/// scripts and unclosed or misplaced tags closely enough to know which video a `<source>` belongs to.
+/// It builds no tree: only the tags still open are kept, at most `HTML_DEPTH` of them, so any page
+/// takes time in step with its size. Two rules are left out: formatting tags such as `<b>` are not
+/// opened again after a paragraph that closed over them, and frameset pages are read like others.
+namespace pawket_blood
+
+/// Open tags kept. A page nested deeper loses only the innermost ones.
+const HTML_DEPTH: u64 = 512
+
+/// A `meta` tag with a `property` or a `name`; the property wins.
+priv struct HtmlMeta { property: str, content: str }
+
+/// A video or audio with a `src`, or a `source` with one inside a video or audio.
+priv struct HtmlMedia {
+    src: str,
+    mime: str,
+    /// What the tag, or the one a `source` is directly in, says it holds.
+    kind: Option<MediaKind>,
+    label: Option<str>,
+    width: Option<str>,
+    height: Option<str>,
+}
+
+/// A `track` with a `src` inside a video or audio.
+priv struct HtmlTrack { src: str, kind: Option<str>, lang: Option<str>, label: Option<str>, preferred: bool }
+
+/// Everything found, each kind in the page's order. Attribute values are decoded.
+priv struct HtmlPage {
+    title: Option<str>,
+    metas: Vec<HtmlMeta>,
+    media: Vec<HtmlMedia>,
+    posters: Vec<str>,
+    tracks: Vec<HtmlTrack>,
+    /// The text of scripts, when asked for.
+    scripts: Vec<str>,
+}
+
+// What an open tag is, and what being inside it means.
+const HTML_SPECIAL: u32 = 0x1
+const HTML_FORMATTING: u32 = 0x2
+/// Most end tags don't reach past these.
+const HTML_SCOPE: u32 = 0x4
+const HTML_BUTTON: u32 = 0x8
+const HTML_LIST: u32 = 0x10
+const HTML_HEADING: u32 = 0x20
+/// address, div and p, which a new list item reaches past.
+const HTML_PLAIN: u32 = 0x40
+const HTML_VIDEO: u32 = 0x80
+const HTML_AUDIO: u32 = 0x100
+const HTML_IN_MEDIA: u32 = 0x200
+const HTML_TEMPLATE: u32 = 0x400
+const HTML_SELECT: u32 = 0x800
+const HTML_IN_SELECT: u32 = 0x1000
+const HTML_TABLE: u32 = 0x2000
+/// tbody, thead and tfoot.
+const HTML_SECTION: u32 = 0x4000
+const HTML_ROW: u32 = 0x8000
+/// td, th and caption.
+const HTML_CELL: u32 = 0x10000
+/// Inside svg or math, where tags mean other things.
+const HTML_SVG: u32 = 0x20000
+const HTML_MATH: u32 = 0x40000
+/// Places in svg and math that hold ordinary HTML again.
+const HTML_POINT: u32 = 0x80000
+const HTML_TEXT_POINT: u32 = 0x100000
+const HTML_ANNOTATION: u32 = 0x200000
+
+/// How a tag is treated; many share a treatment.
+@derive(Eq, Copy)
+priv enum HtmlRule {
+    Ignored, Block, Heading, Form, Li, Dd, Plaintext, Button, Link, Nobr, Formatting, Object, Table, Caption, Column,
+    Section, Row, Cell, Void, Rule, Raw, Xmp, Title, Script, Select, Closes, Svg, Math, Template, Video, Audio, Source,
+    Track, Meta, Other,
+}
+
+priv fn html_rule(name: str) -> HtmlRule {
+    match name {
+        "html" | "body" | "head" | "frame" | "frameset" => HtmlRule.Ignored,
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl"
+            | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "listing" | "main" | "menu"
+            | "nav" | "ol" | "p" | "pre" | "search" | "section" | "summary" | "ul" => HtmlRule.Block,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => HtmlRule.Heading,
+        "form" => HtmlRule.Form,
+        "li" => HtmlRule.Li,
+        "dd" | "dt" => HtmlRule.Dd,
+        "plaintext" => HtmlRule.Plaintext,
+        "button" => HtmlRule.Button,
+        "a" => HtmlRule.Link,
+        "nobr" => HtmlRule.Nobr,
+        "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => HtmlRule.Formatting,
+        "applet" | "marquee" | "object" => HtmlRule.Object,
+        "table" => HtmlRule.Table,
+        "caption" => HtmlRule.Caption,
+        "col" | "colgroup" => HtmlRule.Column,
+        "tbody" | "thead" | "tfoot" => HtmlRule.Section,
+        "tr" => HtmlRule.Row,
+        "td" | "th" => HtmlRule.Cell,
+        "area" | "base" | "basefont" | "bgsound" | "br" | "embed" | "image" | "img" | "link" | "param" | "wbr" => HtmlRule.Void,
+        "hr" => HtmlRule.Rule,
+        "iframe" | "noembed" | "noframes" | "noscript" | "style" => HtmlRule.Raw,
+        "xmp" => HtmlRule.Xmp,
+        "title" => HtmlRule.Title,
+        "script" => HtmlRule.Script,
+        "select" => HtmlRule.Select,
+        "input" | "keygen" | "textarea" => HtmlRule.Closes,
+        "svg" => HtmlRule.Svg,
+        "math" => HtmlRule.Math,
+        "template" => HtmlRule.Template,
+        "video" => HtmlRule.Video,
+        "audio" => HtmlRule.Audio,
+        "source" => HtmlRule.Source,
+        "track" => HtmlRule.Track,
+        "meta" => HtmlRule.Meta,
+        _ => HtmlRule.Other,
+    }
+}
+
+/// Tags that can't be inside svg or math: they end it.
+priv fn html_breaks_out(tag: HtmlTag) -> bool {
+    match tag.name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta"
+            | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup"
+            | "table" | "tt" | "u" | "ul" | "var" => true,
+        "font" => tag.has("color") || tag.has("face") || tag.has("size"),
+        _ => false,
+    }
+}
+
+/// The attributes anything here reads; others are skipped.
+priv fn html_wanted(name: str) -> bool {
+    match name {
+        "property" | "name" | "content" | "src" | "type" | "poster" | "kind" | "srclang" | "label" | "default"
+            | "title" | "data-shorttitle" | "data-title" | "data-width" | "data-height" | "color" | "face" | "size"
+            | "encoding" => true,
+        _ => false,
+    }
+}
+
+/// An attribute's name and where its value is in the page.
+priv struct HtmlAttribute { name: str, from: u64, to: u64 }
+
+/// A tag's name in lower case and the wanted attributes, the first of each name.
+priv struct HtmlTag { name: str, closing: bool, empty: bool, attributes: Vec<HtmlAttribute> }
+
+priv fn HtmlTag.has(tag: HtmlTag, name: str) -> bool {
+    for a in tag.attributes {
+        if a.name == name { return true }
+    }
+    false
+}
+
+priv fn HtmlTag.value(tag: HtmlTag, source: str, name: str) -> Option<str> {
+    for a in tag.attributes {
+        if a.name == name { return Option.Some(html_decode(source[a.from..a.to], true)) }
+    }
+    Option.None
+}
+
+priv fn html_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+priv fn html_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Longest name kept; no tag or attribute read here is as long.
+const HTML_NAME: u64 = 40
+
+/// The tag whose name starts at `at`, moving `at` past its `>`; None when the page ends first.
+priv fn html_read_tag(source: str, closing: bool, mut at: u64) -> Option<HtmlTag> {
+    let raw: [u8] = source
+    let from = at
+    while at < raw.len && !html_space(raw[at]) && raw[at] != '/' && raw[at] != '>' { at += 1 }
+    let tag = HtmlTag { name: html_lower(source, from, at), closing, empty: false, attributes: Vec.new() }
+    loop {
+        while at < raw.len && (html_space(raw[at]) || raw[at] == '/') {
+            tag.empty = raw[at] == '/'
+            at += 1
+        }
+        if at >= raw.len { return Option.None }
+        if raw[at] == '>' {
+            at += 1
+            return Option.Some(tag)
+        }
+        tag.empty = false
+        let start = at
+        // An `=` in front belongs to the name.
+        at += 1
+        while at < raw.len && !html_space(raw[at]) && raw[at] != '/' && raw[at] != '>' && raw[at] != '=' { at += 1 }
+        let name = html_lower(source, start, at)
+        while at < raw.len && html_space(raw[at]) { at += 1 }
+        let value = (at, at)
+        if at < raw.len && raw[at] == '=' {
+            at += 1
+            value = html_read_value(raw, mut at)?
+        }
+        if html_wanted(name) && !tag.has(name) {
+            tag.attributes.push(HtmlAttribute { name, from: value.0, to: value.1 })
+        }
+    }
+}
+
+/// Where the attribute value after an `=` starts and ends; None when the page ends first.
+priv fn html_read_value(raw: [u8], mut at: u64) -> Option<(u64, u64)> {
+    while at < raw.len && html_space(raw[at]) { at += 1 }
+    if at >= raw.len { return Option.None }
+    let from = at
+    if raw[at] == '"' || raw[at] == 39 {
+        let to = std.bytes.find_byte(raw, at + 1, raw.len, raw[at])
+        if to == raw.len { return Option.None }
+        at = to + 1
+        return Option.Some((from + 1, to))
+    }
+    while at < raw.len && !html_space(raw[at]) && raw[at] != '>' { at += 1 }
+    Option.Some((from, at))
+}
+
+/// Part of the page in lower case; empty when it is longer than any name used here, so that it
+/// can't be mistaken for a shorter one.
+priv fn html_lower(source: str, from: u64, to: u64) -> str {
+    if to - from > HTML_NAME { return "" }
+    std.text.ascii_lower_str(source[from..to].clone())
+}
+
+/// Past the comment, doctype or other `<!..>` or `<?..>` at `at`.
+priv fn html_skip_markup(raw: [u8], at: u64, foreign: bool) -> u64 {
+    if html_starts(raw, at, "<!--") {
+        // `<!-->` and `<!--->` are whole comments.
+        if html_starts(raw, at, "<!-->") { return at + 5 }
+        if html_starts(raw, at, "<!--->") { return at + 6 }
+        let i = at + 4
+        while i < raw.len {
+            i = std.bytes.find_byte(raw, i, raw.len, '-')
+            if html_starts(raw, i, "-->") { return i + 3 }
+            if html_starts(raw, i, "--!>") { return i + 4 }
+            i += 1
+        }
+        return raw.len
+    }
+    if foreign && html_starts(raw, at, "<![CDATA[") {
+        let i = at + 9
+        while i < raw.len {
+            i = std.bytes.find_byte(raw, i, raw.len, ']')
+            if html_starts(raw, i, "]]>") { return i + 3 }
+            i += 1
+        }
+        return raw.len
+    }
+    std.num.min(std.bytes.find_byte(raw, at, raw.len, '>') + 1, raw.len)
+}
+
+/// Whether `text`, in lower case, is at `at` in any case.
+priv fn html_starts(raw: [u8], at: u64, text: str) -> bool {
+    let want: [u8] = text
+    if at > raw.len || raw.len - at < want.len { return false }
+    for i in 0..want.len {
+        if std.text.ascii_lower(raw[at + i]) != std.text.ascii_lower(want[i]) { return false }
+    }
+    true
+}
+
+/// Whether `<name` or `</name` is at `at` with the name ending there.
+priv fn html_tag_at(raw: [u8], at: u64, open: str, name: str) -> bool {
+    if !html_starts(raw, at, open) || !html_starts(raw, at + open.len, name) { return false }
+    let end = at + open.len + name.len
+    end < raw.len && (html_space(raw[end]) || raw[end] == '/' || raw[end] == '>')
+}
+
+/// Where the text of a raw tag such as `<style>` ends: at its end tag or the page's end.
+priv fn html_raw_end(raw: [u8], from: u64, name: str) -> u64 {
+    let at = from
+    while at < raw.len {
+        at = std.bytes.find_byte(raw, at, raw.len, '<')
+        if html_tag_at(raw, at, "</", name) { return at }
+        at += 1
+    }
+    raw.len
+}
+
+/// Where a script's text ends. Inside `<!--`, a `<script` hides the next `</script>`.
+priv fn html_script_end(raw: [u8], from: u64) -> u64 {
+    let at = from
+    let commented = false
+    let nested = false
+    while at < raw.len {
+        at = if commented { std.bytes.find_byte2(raw, at, raw.len, '<', '-') } else { std.bytes.find_byte(raw, at, raw.len, '<') }
+        if at == raw.len { return at }
+        if commented && html_starts(raw, at, "-->") {
+            commented = false
+            nested = false
+            at += 3
+        } else if html_tag_at(raw, at, "</", "script") {
+            if !nested { return at }
+            nested = false
+            at += 8
+        } else if !commented && html_starts(raw, at, "<!--") {
+            commented = true
+            // Its own dashes may end it: `<!-->`.
+            at += 2
+        } else {
+            if commented && html_tag_at(raw, at, "<", "script") { nested = true }
+            at += 1
+        }
+    }
+    raw.len
+}
+
+/// An open tag: its name as a number, and what it is.
+priv struct HtmlNode { name: u64, flags: u32 }
+
+@overflow(wrap)
+priv fn html_hash(name: str) -> u64 {
+    let hash = 0xcbf2_9ce4_8422_2325u64
+    let raw: [u8] = name
+    for b in raw { hash = (hash ^ b.to_u64()) * 0x100_0000_01b3 }
+    hash
+}
+
+priv struct HtmlScan {
+    open: Vec<HtmlNode>,
+    form: bool,
+    doctype: bool,
+    want_scripts: bool,
+    /// Open tags below the svg `<title>` whose text is the page's title, and that text so far.
+    title_at: Option<u64>,
+    title: str,
+    page: HtmlPage,
+}
+
+/// Reads a whole page. `scripts` asks for the text of its scripts too.
+priv fn html_scan(source: str, scripts: bool) -> HtmlPage {
+    let raw: [u8] = source
+    let scan = HtmlScan {
+        open: Vec.new(),
+        form: false,
+        doctype: false,
+        want_scripts: scripts,
+        title_at: Option.None,
+        title: "",
+        page: HtmlPage { title: Option.None, metas: Vec.new(), media: Vec.new(), posters: Vec.new(), tracks: Vec.new(), scripts: Vec.new() },
+    }
+    let at = 0u64
+    while at < raw.len {
+        let mark = std.bytes.find_byte(raw, at, raw.len, '<')
+        if scan.title_at is .Some(_) { scan.title_text(source[at..mark]) }
+        if mark == raw.len { break }
+        let next = if mark + 1 < raw.len { raw[mark + 1] } else { 0u8 }
+        if html_letter(next) {
+            at = mark + 1
+            let tag = html_read_tag(source, false, mut at) ?? break
+            scan.start(source, tag, mut at)
+        } else if next == '/' && mark + 2 < raw.len && html_letter(raw[mark + 2]) {
+            at = mark + 2
+            let tag = html_read_tag(source, true, mut at) ?? break
+            scan.end(tag)
+        } else if next == '!' || next == '?' || (next == '/' && mark + 2 < raw.len) {
+            if html_starts(raw, mark, "<!doctype") { scan.doctype = true }
+            at = html_skip_markup(raw, mark, scan.top() & (HTML_SVG | HTML_MATH) != 0)
+        } else {
+            if scan.title_at is .Some(_) { scan.title_text("<") }
+            at = mark + 1
+        }
+    }
+    let HtmlScan { page, title, .. } = move scan
+    if title.len > 0 { page.title = Option.Some(title) }
+    page
+}
+
+priv fn HtmlScan.title_text(mut s: HtmlScan, text: str) {
+    let below = s.title_at ?? return
+    if s.open.len() <= below { s.title_at = Option.None } else { s.title.push(html_decode(text, false)) }
+}
+
+/// What the innermost open tag is; 0 at the page's top.
+priv fn HtmlScan.top(s: HtmlScan) -> u32 {
+    if s.open.len() == 0 { 0 } else { s.open[s.open.len() - 1].flags }
+}
+
+/// What a tag is once it is open inside one with the flags `outer`.
+priv fn html_inside(outer: u32, own: u32) -> u32 {
+    let flags = own & ~(HTML_IN_MEDIA | HTML_IN_SELECT)
+    // A template's content is a page of its own.
+    if own & HTML_TEMPLATE == 0 { flags = flags | (outer & (HTML_IN_MEDIA | HTML_IN_SELECT)) }
+    if own & (HTML_VIDEO | HTML_AUDIO) != 0 { flags = flags | HTML_IN_MEDIA }
+    if own & HTML_SELECT != 0 { flags = flags | HTML_IN_SELECT }
+    flags
+}
+
+priv fn HtmlScan.push(mut s: HtmlScan, name: str, own: u32) {
+    if s.open.len() == HTML_DEPTH { s.open.truncate(HTML_DEPTH - 1) }
+    s.open.push(HtmlNode { name: html_hash(name), flags: html_inside(s.top(), own) })
+}
+
+/// The innermost open HTML tag called `name`, not looking past any tag with a flag in `stop`.
+priv fn HtmlScan.find(s: HtmlScan, name: str, stop: u32) -> Option<u64> {
+    let hash = html_hash(name)
+    let i = s.open.len()
+    while i > 0 {
+        i -= 1
+        let flags = s.open[i].flags
+        if s.open[i].name == hash && flags & (HTML_SVG | HTML_MATH) == 0 { return Option.Some(i) }
+        if flags & stop != 0 { return Option.None }
+    }
+    Option.None
+}
+
+/// The innermost open tag with a flag in `want`, not looking past any with a flag in `stop`.
+priv fn HtmlScan.find_flag(s: HtmlScan, want: u32, stop: u32) -> Option<u64> {
+    let i = s.open.len()
+    while i > 0 {
+        i -= 1
+        if s.open[i].flags & want != 0 { return Option.Some(i) }
+        if s.open[i].flags & stop != 0 { return Option.None }
+    }
+    Option.None
+}
+
+/// Closes the tag at `at`, if any, with everything in it.
+priv fn HtmlScan.close(mut s: HtmlScan, at: Option<u64>) {
+    if at is .Some(i) { s.open.truncate(i) }
+}
+
+priv fn HtmlScan.close_paragraph(mut s: HtmlScan) { s.close(s.find("p", HTML_SCOPE | HTML_BUTTON)) }
+
+/// Ends svg and math until a place that holds HTML.
+priv fn HtmlScan.leave_foreign(mut s: HtmlScan) {
+    while s.open.len() > 0 {
+        let top = s.top()
+        if top & (HTML_SVG | HTML_MATH) == 0 || top & (HTML_POINT | HTML_TEXT_POINT) != 0 { return }
+        s.open.truncate(s.open.len() - 1)
+    }
+}
+
+/// A start tag. `at` is just after it and moves past the text of tags that hold only text.
+priv fn HtmlScan.start(mut s: HtmlScan, source: str, tag: HtmlTag, mut at: u64) {
+    let top = s.top()
+    if top & (HTML_SVG | HTML_MATH) != 0 {
+        let html = top & HTML_POINT != 0
+            || (top & HTML_TEXT_POINT != 0 && tag.name != "mglyph" && tag.name != "malignmark")
+            || (top & HTML_ANNOTATION != 0 && tag.name == "svg")
+        if !html {
+            if !html_breaks_out(tag) {
+                s.start_foreign(source, tag, top & (HTML_SVG | HTML_MATH))
+                return
+            }
+            s.leave_foreign()
+        }
+    }
+    let rule = html_rule(tag.name)
+    if s.top() & HTML_IN_SELECT != 0 && !s.leaves_select(rule) { return }
+    match rule {
+        .Ignored | .Void => {},
+        .Block => {
+            s.close_paragraph()
+            let list = if tag.name == "ol" || tag.name == "ul" { HTML_LIST } else { 0 }
+            let plain = if tag.name == "div" || tag.name == "p" || tag.name == "address" { HTML_PLAIN } else { 0 }
+            let special = if tag.name == "dialog" || tag.name == "search" { 0 } else { HTML_SPECIAL }
+            s.push(tag.name, list | plain | special)
+        },
+        .Heading => {
+            s.close_paragraph()
+            if s.top() & HTML_HEADING != 0 { s.open.truncate(s.open.len() - 1) }
+            s.push(tag.name, HTML_SPECIAL | HTML_HEADING)
+        },
+        .Form => {
+            let apart = s.find_flag(HTML_TEMPLATE, 0) is .Some(_)
+            if s.form && !apart { return }
+            // Between a table's rows a form holds nothing.
+            let loose = s.top() & (HTML_TABLE | HTML_SECTION | HTML_ROW) != 0
+            if !loose {
+                s.close_paragraph()
+                s.push(tag.name, HTML_SPECIAL)
+            }
+            if !apart { s.form = true }
+        },
+        .Li | .Dd => {
+            let i = s.open.len()
+            while i > 0 {
+                i -= 1
+                let flags = s.open[i].flags
+                let same = if rule == HtmlRule.Li {
+                    s.open[i].name == html_hash("li")
+                } else {
+                    s.open[i].name == html_hash("dd") || s.open[i].name == html_hash("dt")
+                }
+                if same && flags & (HTML_SVG | HTML_MATH) == 0 {
+                    s.open.truncate(i)
+                    break
+                }
+                if flags & HTML_SPECIAL != 0 && flags & HTML_PLAIN == 0 { break }
+            }
+            s.close_paragraph()
+            s.push(tag.name, HTML_SPECIAL)
+        },
+        // Everything after it is text.
+        .Plaintext => { at = source.len },
+        .Button => {
+            s.close(s.find(tag.name, HTML_SCOPE))
+            s.push(tag.name, HTML_SPECIAL | HTML_BUTTON)
+        },
+        .Link | .Nobr => {
+            s.close_formatting(tag.name)
+            s.push(tag.name, HTML_FORMATTING)
+        },
+        .Formatting => s.push(tag.name, HTML_FORMATTING),
+        .Object => s.push(tag.name, HTML_SPECIAL | HTML_SCOPE),
+        .Table => {
+            // A table straight in a table, not in one of its cells, replaces it.
+            if s.find_flag(HTML_TABLE | HTML_CELL | HTML_TEMPLATE, 0) is .Some(i) && s.open[i].flags & HTML_TABLE != 0 { s.open.truncate(i) }
+            // Pages without a doctype keep a table inside its paragraph.
+            if s.doctype { s.close_paragraph() }
+            s.push(tag.name, HTML_SPECIAL | HTML_SCOPE | HTML_TABLE)
+        },
+        .Caption => { if s.back_to(HTML_TABLE) { s.push(tag.name, HTML_SPECIAL | HTML_SCOPE | HTML_CELL) } },
+        .Column => { let _ = s.back_to(HTML_TABLE) },
+        .Section => { if s.back_to(HTML_TABLE) { s.push(tag.name, HTML_SPECIAL | HTML_SECTION) } },
+        .Row => { if s.back_to(HTML_TABLE | HTML_SECTION) { s.push_row() } },
+        .Cell => {
+            if s.back_to(HTML_TABLE | HTML_SECTION | HTML_ROW) {
+                if s.top() & HTML_ROW == 0 { s.push_row() }
+                s.push(tag.name, HTML_SPECIAL | HTML_SCOPE | HTML_CELL)
+            }
+        },
+        .Rule => s.close_paragraph(),
+        .Raw => { let _ = html_raw_text(source, tag.name, mut at) },
+        .Xmp => {
+            s.close_paragraph()
+            let _ = html_raw_text(source, tag.name, mut at)
+        },
+        .Closes => { if tag.name == "textarea" { let _ = html_raw_text(source, tag.name, mut at) } },
+        .Title => {
+            let (from, to) = html_raw_text(source, tag.name, mut at)
+            if s.page.title is .None { s.page.title = Option.Some(html_decode(source[from..to], false)) }
+        },
+        .Script => {
+            let from = at
+            let to = html_script_end(source, from)
+            html_past_end(source, to, mut at)
+            // As a browser hands it over, with plain line ends and no NULs.
+            if s.want_scripts {
+                s.page.scripts.push(source[from..to].clone().replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\u{FFFD}"))
+            }
+        },
+        .Select => s.push(tag.name, HTML_SPECIAL | HTML_SELECT),
+        .Svg => { if !tag.empty { s.push(tag.name, HTML_SVG) } },
+        .Math => { if !tag.empty { s.push(tag.name, HTML_MATH) } },
+        .Template => s.push(tag.name, HTML_SPECIAL | HTML_SCOPE | HTML_TEMPLATE),
+        .Video => {
+            s.record(source, tag, rule)
+            s.push(tag.name, HTML_VIDEO)
+        },
+        .Audio => {
+            s.record(source, tag, rule)
+            s.push(tag.name, HTML_AUDIO)
+        },
+        .Source | .Track | .Meta => s.record(source, tag, rule),
+        .Other => s.push(tag.name, 0),
+    }
+}
+
+/// Whether a start tag inside a `<select>` counts, ending the select where it must. A select holds
+/// only options, scripts and templates; anything else in it is dropped.
+priv fn HtmlScan.leaves_select(mut s: HtmlScan, rule: HtmlRule) -> bool {
+    match rule {
+        .Script | .Template => true,
+        .Select => {
+            s.close(s.find("select", HTML_TEMPLATE))
+            false
+        },
+        .Closes => {
+            s.close(s.find("select", HTML_TEMPLATE))
+            true
+        },
+        .Table | .Caption | .Section | .Row | .Cell => {
+            let at = s.find("select", HTML_TEMPLATE) ?? return false
+            // Only a select that is itself in a table gives way to table tags.
+            let i = at
+            while i > 0 {
+                i -= 1
+                if s.open[i].flags & HTML_TEMPLATE != 0 { return false }
+                if s.open[i].flags & HTML_TABLE != 0 {
+                    s.open.truncate(at)
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Inside a table, closes everything down to the nearest tag with a flag in `want`.
+priv fn HtmlScan.back_to(mut s: HtmlScan, want: u32) -> bool {
+    if s.find_flag(HTML_TABLE, HTML_TEMPLATE) is .None { return false }
+    if s.find_flag(want, 0) is .Some(i) { s.open.truncate(i + 1) }
+    true
+}
+
+/// Opens a table row, and the `tbody` it needs.
+priv fn HtmlScan.push_row(mut s: HtmlScan) {
+    if s.top() & HTML_TABLE != 0 { s.push("tbody", HTML_SPECIAL | HTML_SECTION) }
+    s.push("tr", HTML_SPECIAL | HTML_ROW)
+}
+
+/// The text from `at` to the end tag of `name`, moving `at` past that tag.
+priv fn html_raw_text(source: str, name: str, mut at: u64) -> (u64, u64) {
+    let from = at
+    let to = html_raw_end(source, from, name)
+    html_past_end(source, to, mut at)
+    (from, to)
+}
+
+/// Moves `at` past the end tag at `to`, or to the page's end when there is none.
+priv fn html_past_end(source: str, to: u64, mut at: u64) {
+    at = source.len
+    if to < source.len {
+        let next = to + 2
+        if html_read_tag(source, true, mut next) is .Some(_) { at = next }
+    }
+}
+
+/// A start tag inside svg or math.
+priv fn HtmlScan.start_foreign(mut s: HtmlScan, source: str, tag: HtmlTag, space: u32) {
+    let flags = space
+    if space == HTML_SVG && (tag.name == "foreignobject" || tag.name == "desc" || tag.name == "title") {
+        flags = flags | HTML_SCOPE | HTML_POINT
+    }
+    if space == HTML_MATH {
+        match tag.name {
+            "mi" | "mo" | "mn" | "ms" | "mtext" => { flags = flags | HTML_SCOPE | HTML_TEXT_POINT },
+            "annotation-xml" => {
+                let encoding = tag.value(source, "encoding") ?? ""
+                let html = encoding.eq_ignore_ascii_case("text/html") || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+                flags = flags | HTML_ANNOTATION | (if html { HTML_POINT } else { 0 })
+            },
+            _ => {},
+        }
+    }
+    let rule = html_rule(tag.name)
+    match rule {
+        .Video => { flags = flags | HTML_VIDEO },
+        .Audio => { flags = flags | HTML_AUDIO },
+        _ => {},
+    }
+    s.record(source, tag, rule)
+    if rule == HtmlRule.Title && s.page.title is .None {
+        s.page.title = Option.Some("")
+        if !tag.empty { s.title_at = Option.Some(std.num.min(s.open.len(), HTML_DEPTH - 1)) }
+    }
+    if !tag.empty { s.push(tag.name, flags) }
+}
+
+/// An end tag.
+priv fn HtmlScan.end(mut s: HtmlScan, tag: HtmlTag) {
+    if s.top() & (HTML_SVG | HTML_MATH) != 0 {
+        if tag.name == "p" || tag.name == "br" {
+            s.leave_foreign()
+        } else {
+            let hash = html_hash(tag.name)
+            let i = s.open.len()
+            while i > 0 && s.open[i - 1].flags & (HTML_SVG | HTML_MATH) != 0 {
+                i -= 1
+                if s.open[i].name == hash {
+                    s.open.truncate(i)
+                    return
+                }
+            }
+        }
+    }
+    let rule = html_rule(tag.name)
+    if s.top() & HTML_IN_SELECT != 0 {
+        match rule {
+            .Select => s.close(s.find("select", HTML_TEMPLATE)),
+            .Template => s.close(s.find_flag(HTML_TEMPLATE, 0)),
+            .Table | .Caption | .Section | .Row | .Cell => {
+                let select = s.find("select", HTML_TEMPLATE)
+                if s.find(tag.name, HTML_TEMPLATE | HTML_TABLE) is .Some(i) {
+                    s.close(select)
+                    s.close(Option.Some(i))
+                }
+            },
+            _ => {},
+        }
+        return
+    }
+    match rule {
+        .Block => s.close(s.find(tag.name, if tag.name == "p" { HTML_SCOPE | HTML_BUTTON } else { HTML_SCOPE })),
+        .Button | .Object | .Dd => s.close(s.find(tag.name, HTML_SCOPE)),
+        .Li => s.close(s.find(tag.name, HTML_SCOPE | HTML_LIST)),
+        .Heading => s.close(s.find_flag(HTML_HEADING, HTML_SCOPE)),
+        .Form => s.end_form(),
+        .Link | .Nobr | .Formatting => s.close_formatting(tag.name),
+        .Table | .Caption | .Section | .Row | .Cell => s.close(s.find(tag.name, HTML_TABLE | HTML_TEMPLATE)),
+        .Template => s.close(s.find_flag(HTML_TEMPLATE, 0)),
+        .Ignored | .Column => {},
+        _ => s.close(s.find(tag.name, HTML_SPECIAL)),
+    }
+}
+
+/// `</form>` takes the form out from around what is still open in it.
+priv fn HtmlScan.end_form(mut s: HtmlScan) {
+    if s.find_flag(HTML_TEMPLATE, 0) is .Some(_) {
+        s.close(s.find("form", HTML_SCOPE))
+        return
+    }
+    if !s.form { return }
+    s.form = false
+    let at = s.find("form", HTML_SCOPE) ?? return
+    s.keep(at, s.open.len(), 0xffff_ffff)
+}
+
+/// Ends a formatting tag such as `<b>`. Blocks opened inside it stay open without it; other tags
+/// between them, a video included, end with it.
+priv fn HtmlScan.close_formatting(mut s: HtmlScan, name: str) {
+    let at = s.find(name, HTML_SCOPE) ?? return
+    let end = s.open.len()
+    while end > at + 1 && s.open[end - 1].flags & HTML_SPECIAL == 0 { end -= 1 }
+    s.keep(at, end, HTML_SPECIAL | HTML_FORMATTING)
+}
+
+/// Takes out the tag at `at`, those after it without a flag in `flags`, and all from `end` on.
+priv fn HtmlScan.keep(mut s: HtmlScan, at: u64, end: u64, flags: u32) {
+    let kept: Vec<HtmlNode> = Vec.new()
+    for i in at + 1..end {
+        // A tag without any flag is kept only when every flag is asked for.
+        if s.open[i].flags & flags != 0 || flags == 0xffff_ffff {
+            kept.push(HtmlNode { name: s.open[i].name, flags: s.open[i].flags })
+        }
+    }
+    s.open.truncate(at)
+    for node in kept { s.open.push(HtmlNode { name: node.name, flags: html_inside(s.top(), node.flags) }) }
+}
+
+/// Notes a tag Pawket reads.
+priv fn HtmlScan.record(mut s: HtmlScan, source: str, tag: HtmlTag, rule: HtmlRule) {
+    match rule {
+        .Video | .Audio => {
+            let kind = if rule == HtmlRule.Video { MediaKind.Video } else { MediaKind.Audio }
+            if rule == HtmlRule.Video && tag.value(source, "poster") is .Some(poster) { s.page.posters.push(poster) }
+            s.record_media(source, tag, Option.Some(kind))
+        },
+        .Source => { if s.top() & HTML_IN_MEDIA != 0 { s.record_media(source, tag, s.parent_kind()) } },
+        .Track => {
+            if s.top() & HTML_IN_MEDIA == 0 { return }
+            let src = tag.value(source, "src") ?? return
+            s.page.tracks.push(HtmlTrack {
+                src,
+                kind: tag.value(source, "kind"),
+                lang: tag.value(source, "srclang"),
+                label: tag.value(source, "label"),
+                preferred: tag.has("default"),
+            })
+        },
+        .Meta => {
+            let property = tag.value(source, "property") ?? (tag.value(source, "name") ?? return)
+            s.page.metas.push(HtmlMeta { property, content: tag.value(source, "content") ?? "" })
+        },
+        _ => {},
+    }
+}
+
+priv fn HtmlScan.record_media(mut s: HtmlScan, source: str, tag: HtmlTag, kind: Option<MediaKind>) {
+    let src = tag.value(source, "src") ?? return
+    let label: Option<str> = Option.None
+    for name in ["title", "data-title", "label", "data-shorttitle"] {
+        if tag.value(source, name) is .Some(text) { label = Option.Some(text) }
+    }
+    s.page.media.push(HtmlMedia {
+        src,
+        mime: tag.value(source, "type") ?? "",
+        kind,
+        label,
+        width: tag.value(source, "data-width"),
+        height: tag.value(source, "data-height"),
+    })
+}
+
+/// Whether the tag a new one goes directly into is a video or an audio.
+priv fn HtmlScan.parent_kind(s: HtmlScan) -> Option<MediaKind> {
+    let flags = s.top()
+    if flags & (HTML_TABLE | HTML_SECTION | HTML_ROW) != 0 {
+        // Misplaced between a table's rows, it goes in front of the table.
+        let table = s.find_flag(HTML_TABLE, HTML_TEMPLATE) ?? return Option.None
+        flags = if table > 0 { s.open[table - 1].flags } else { 0 }
+    }
+    if flags & HTML_VIDEO != 0 { return Option.Some(MediaKind.Video) }
+    if flags & HTML_AUDIO != 0 { return Option.Some(MediaKind.Audio) }
+    Option.None
+}

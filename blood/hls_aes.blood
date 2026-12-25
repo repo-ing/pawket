@@ -1,0 +1,230 @@
+/// AES-128-CBC with PKCS#7 padding, as HLS encrypts whole segments (FIPS 197, NIST SP 800-38A).
+///
+/// `std.crypto` has AES only inside GCM, and only the encrypting half, so the decrypting half is
+/// here. It looks values up in tables, which is fast but takes a time that depends on the key: fine
+/// for a stream's key, which the site hands to everyone who asks, and wrong for guarding a secret.
+namespace pawket_blood
+
+priv const HLS_AES_ROUNDS: u64 = 10
+
+/// An AES-128 key made ready for decrypting.
+priv struct HlsAes {
+    /// Round keys in the order decrypting uses them.
+    keys: Vec<u32>,
+    /// Four tables of 256: undoing SubBytes and MixColumns for each byte of a column.
+    mix: Vec<u32>,
+    /// Undoing SubBytes alone, for the last round.
+    unsub: Vec<u8>,
+}
+
+priv fn hls_aes_double(x: u8) -> u8 { (x << 1) ^ (if x >= 0x80 { 0x1bu8 } else { 0u8 }) }
+
+/// The S-box, by walking every non-zero field element `p` beside its inverse `q`.
+priv fn hls_aes_box() -> Vec<u8> {
+    let table = std.Vec.zeroed_u8(256)
+    table[0] = 0x63
+    let p: u8 = 1
+    let q: u8 = 1
+    loop {
+        p = p ^ hls_aes_double(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q >= 0x80 { q = q ^ 0x09 }
+        table[p.to_u64()] = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63
+        if p == 1 { break }
+    }
+    table
+}
+
+/// The round keys for encrypting: 44 words.
+priv fn hls_aes_expand(key: [u8; 16], sub: Vec<u8>) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for at in 0..4 { words.push(hls_u32_at(key, 4 * at) ?? 0) }
+    let round: u8 = 1
+    for at in 4..44 {
+        let w = words[at - 1]
+        if at % 4 == 0 {
+            let r = w.rotate_left(8)
+            w = (sub[(r >> 24).to_u64()].to_u32() << 24) | (sub[((r >> 16) & 0xff).to_u64()].to_u32() << 16)
+                | (sub[((r >> 8) & 0xff).to_u64()].to_u32() << 8) | sub[(r & 0xff).to_u64()].to_u32()
+            w = w ^ (round.to_u32() << 24)
+            round = hls_aes_double(round)
+        }
+        words.push(words[at - 4] ^ w)
+    }
+    words
+}
+
+priv fn HlsAes.new(key: [u8; 16]) -> HlsAes {
+    let sub = hls_aes_box()
+    let unsub = std.Vec.zeroed_u8(256)
+    for x in 0..256 { unsub[sub[x].to_u64()] = x.to_u8() }
+    // InvMixColumns of one byte: 14, 9, 13 and 11 times it, down the column.
+    let mix: Vec<u32> = []
+    for turn in 0u32..4u32 {
+        for x in 0..256 {
+            let one = unsub[x]
+            let two = hls_aes_double(one)
+            let four = hls_aes_double(two)
+            let eight = hls_aes_double(four)
+            let column = ((eight ^ four ^ two).to_u32() << 24) | ((eight ^ one).to_u32() << 16)
+                | ((eight ^ four ^ one).to_u32() << 8) | (eight ^ two ^ one).to_u32()
+            mix.push(column.rotate_right(8 * turn))
+        }
+    }
+    let forward = hls_aes_expand(key, sub)
+    let keys: Vec<u32> = []
+    for round in 0..HLS_AES_ROUNDS + 1 {
+        for column in 0..4 {
+            let w = forward[4 * (HLS_AES_ROUNDS - round) + column]
+            if round > 0 && round < HLS_AES_ROUNDS {
+                // Moving the round key ahead of InvMixColumns takes the key through it too.
+                w = mix[sub[(w >> 24).to_u64()].to_u64()] ^ mix[256 + sub[((w >> 16) & 0xff).to_u64()].to_u64()]
+                    ^ mix[512 + sub[((w >> 8) & 0xff).to_u64()].to_u64()] ^ mix[768 + sub[(w & 0xff).to_u64()].to_u64()]
+            }
+            keys.push(w)
+        }
+    }
+    HlsAes { keys, mix, unsub }
+}
+
+@inline
+priv fn hls_aes_mixed(mix: [u32], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    mix[(a >> 24).to_u64()] ^ mix[256 + ((b >> 16) & 0xff).to_u64()]
+        ^ mix[512 + ((c >> 8) & 0xff).to_u64()] ^ mix[768 + (d & 0xff).to_u64()]
+}
+
+@inline
+priv fn hls_aes_last(unsub: [u8], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (unsub[(a >> 24).to_u64()].to_u32() << 24) | (unsub[((b >> 16) & 0xff).to_u64()].to_u32() << 16)
+        | (unsub[((c >> 8) & 0xff).to_u64()].to_u32() << 8) | unsub[(d & 0xff).to_u64()].to_u32()
+}
+
+@inline
+priv fn hls_aes_load(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Decrypts `data` where it is and takes its padding off. Fails with `NotMedia` when it isn't whole
+/// blocks or its padding is wrong, as another key's would be.
+priv fn hls_decrypt(key: [u8; 16], iv: [u8; 16], mut data: Vec<u8>) fails { PawketError } {
+    if data.len() == 0 || data.len() % 16 != 0 { fail PawketError.NotMedia }
+    let aes = HlsAes.new(key)
+    let keys: [u32] = aes.keys
+    let mix: [u32] = aes.mix
+    let unsub: [u8] = aes.unsub
+    let (p0, p1, p2, p3) = (hls_aes_load(iv, 0), hls_aes_load(iv, 4), hls_aes_load(iv, 8), hls_aes_load(iv, 12))
+    for block in 0..data.len() / 16 {
+        let at = 16 * block
+        let (c0, c1, c2, c3) = (hls_aes_load(data, at), hls_aes_load(data, at + 4), hls_aes_load(data, at + 8), hls_aes_load(data, at + 12))
+        let (s0, s1, s2, s3) = (c0 ^ keys[0], c1 ^ keys[1], c2 ^ keys[2], c3 ^ keys[3])
+        for round in 1..HLS_AES_ROUNDS {
+            let k = 4 * round
+            let t0 = hls_aes_mixed(mix, s0, s3, s2, s1) ^ keys[k]
+            let t1 = hls_aes_mixed(mix, s1, s0, s3, s2) ^ keys[k + 1]
+            let t2 = hls_aes_mixed(mix, s2, s1, s0, s3) ^ keys[k + 2]
+            let t3 = hls_aes_mixed(mix, s3, s2, s1, s0) ^ keys[k + 3]
+            s0 = t0
+            s1 = t1
+            s2 = t2
+            s3 = t3
+        }
+        let k = 4 * HLS_AES_ROUNDS
+        data.put_u32_be(at, hls_aes_last(unsub, s0, s3, s2, s1) ^ keys[k] ^ p0)
+        data.put_u32_be(at + 4, hls_aes_last(unsub, s1, s0, s3, s2) ^ keys[k + 1] ^ p1)
+        data.put_u32_be(at + 8, hls_aes_last(unsub, s2, s1, s0, s3) ^ keys[k + 2] ^ p2)
+        data.put_u32_be(at + 12, hls_aes_last(unsub, s3, s2, s1, s0) ^ keys[k + 3] ^ p3)
+        p0 = c0
+        p1 = c1
+        p2 = c2
+        p3 = c3
+    }
+    let padding = data[data.len() - 1].to_u64()
+    if padding < 1 || padding > 16 { fail PawketError.NotMedia }
+    for at in data.len() - padding..data.len() {
+        if data[at].to_u64() != padding { fail PawketError.NotMedia }
+    }
+    data.truncate(data.len() - padding)
+}
+
+/// AES-128-CBC with PKCS#7 padding, the other way, step by step as FIPS 197 words it.
+priv fn hls_test_encrypt(key: [u8; 16], iv: [u8; 16], plain: [u8]) -> Vec<u8> {
+    let sub = hls_aes_box()
+    let words = hls_aes_expand(key, sub)
+    let keys: Vec<u8> = []
+    for word in words { keys.push_u32_be(word) }
+    let data: Vec<u8> = []
+    data.push_bytes(plain)
+    let padding = 16 - plain.len() % 16
+    data.resize_u8(plain.len() + padding, padding.to_u8())
+    let previous = iv
+    for block in 0..data.len() / 16 {
+        let state: [u8; 16] = [0u8; 16]
+        for n in 0..16 { state[n] = data[16 * block + n] ^ previous[n] ^ keys[n] }
+        for round in 1..HLS_AES_ROUNDS + 1 {
+            let moved: [u8; 16] = [0u8; 16]
+            // SubBytes and ShiftRows.
+            for n in 0..16 { moved[n] = sub[state[(n + 4 * (n % 4)) % 16].to_u64()] }
+            for n in 0..16 {
+                let column = n - n % 4
+                let (a, b) = (moved[n], moved[column + (n + 1) % 4])
+                let whole = moved[column] ^ moved[column + 1] ^ moved[column + 2] ^ moved[column + 3]
+                state[n] = (if round < HLS_AES_ROUNDS { a ^ whole ^ hls_aes_double(a ^ b) } else { a }) ^ keys[16 * round + n]
+            }
+        }
+        for n in 0..16 { data[16 * block + n] = state[n] }
+        previous = state
+    }
+    data
+}
+
+/// Bytes that look random and are the same every time.
+priv fn hls_test_pattern(length: u64) -> Vec<u8> {
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    let out: Vec<u8> = []
+    for _ in 0..length {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push((state >> 24).to_u8())
+    }
+    out
+}
+
+priv fn hls_test_filled(byte: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for at in 0..16 { out[at] = byte }
+    out
+}
+
+test "hls aes: aes 128 cbc matches a known answer" {
+    // NIST SP 800-38A F.2.1 and F.2.2, the first two blocks.
+    let key = hls_parse_iv("0x2b7e151628aed2a6abf7158809cf4f3c") ?? hls_test_filled(0)
+    let iv = hls_parse_iv("0x000102030405060708090a0b0c0d0e0f") ?? hls_test_filled(0)
+    let plain = std.text.from_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?
+    let data = hls_test_encrypt(key, iv, plain)
+    let expected = std.text.from_hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2")?
+    let shown: Vec<u8> = []
+    shown.push_bytes(data.view_of()[0..32])
+    assert shown == expected
+    hls_decrypt(key, iv, mut data)?
+    assert data == plain
+}
+
+test "hls aes: long segments decrypt and bad ones are refused" {
+    let key = hls_test_filled(7)
+    let iv = hls_test_filled(9)
+    let lengths: Vec<u64> = [0, 1, 15, 16, 1023, 1024, 5000]
+    for length in lengths {
+        let plain = hls_test_pattern(length)
+        let data = hls_test_encrypt(key, iv, plain)
+        hls_decrypt(key, iv, mut data)?
+        assert data == plain
+    }
+    let broken: Vec<Vec<u8>> = [[], std.Vec.zeroed_u8(15), hls_test_encrypt(hls_test_filled(8), iv, "other key")]
+    for data in mut broken {
+        let refused = try { hls_decrypt(key, iv, mut data)?; false } catch { e => e is PawketError.NotMedia }
+        assert refused
+    }
+}

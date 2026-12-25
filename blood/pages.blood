@@ -1,0 +1,210 @@
+/// Media files, pictures and caption tracks that an ordinary web page links itself.
+namespace pawket_blood
+
+/// `text` without white space at either end, every kind of it that Unicode has.
+priv fn pages_trim(text: str) -> view str {
+    let from = 0u64
+    while from < text.len {
+        let c = text.decode_char(from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    text[from..pages_end(text, from)]
+}
+
+/// Where the white space at the end of `text` starts, looking no further back than `from`.
+priv fn pages_end(text: str, from: u64) -> u64 {
+    let to = text.len
+    while to > from {
+        let start = text.floor_char_boundary(to - 1)
+        if !std.text.is_whitespace(text.decode_char(start).c) { break }
+        to = start
+    }
+    to
+}
+
+priv fn pages_trim_end(text: str) -> view str { text[0..pages_end(text, 0)] }
+
+/// The words of `text` with one space between them.
+priv fn pages_squash(text: str) -> str {
+    let out = ""
+    let gap = false
+    let at = 0u64
+    while at < text.len {
+        let c = text.decode_char(at)
+        if std.text.is_whitespace(c.c) {
+            gap = true
+        } else {
+            if gap && out.len > 0 { out.push(" ") }
+            gap = false
+            out.push(text[at..at + c.len])
+        }
+        at += c.len
+    }
+    out
+}
+
+/// The first `count` characters of `text`.
+priv fn pages_take(text: str, count: u64) -> str {
+    let at = 0u64
+    let taken = 0u64
+    while at < text.len && taken < count {
+        at += text.decode_char(at).len
+        taken += 1
+    }
+    text[0..at].clone()
+}
+
+test "white space is trimmed and squashed as Unicode has it" {
+    assert pages_trim("\u{a0} a b\u{3000}\n") == "a b"
+    assert pages_trim(" \u{2003} ") == ""
+    assert pages_trim("") == ""
+    assert pages_trim_end(" a\u{a0}") == " a"
+    assert pages_squash(" one\u{a0}\n two  é ") == "one two é"
+    assert pages_squash("") == ""
+    assert pages_take("éèa", 2) == "éè"
+    assert pages_take("ab", 9) == "ab"
+}
+
+/// The last part of a link's path, as it is.
+pub fn parse_name_from_url(url: std.url.Url) -> str {
+    let name = "media"
+    for part in url.path.split("/") {
+        if part.len > 0 { name = part.clone() }
+    }
+    name
+}
+
+const PAGES_LABEL_CHARS: u64 = 60
+const PAGES_TITLE_CHARS: u64 = 200
+/// The most files and caption tracks read from one page.
+const PAGES_FORMATS: u64 = 32
+const PAGES_TRACKS: u64 = 40
+
+/// The media an ordinary web page at `base` links itself.
+pub fn pages_parse_html(base: std.url.Url, source: str) -> MediaInfo fails { PawketError } {
+    let page = html_scan(source, false)
+    let title = page.title ?? title_from_url(base)
+    let thumbnail: Option<str> = Option.None
+    let found = PagesFound { formats: Vec.new(), seen: std.BTreeSet.new<str>() }
+    for meta in page.metas {
+        match meta.property {
+            "og:title" => { if pages_trim(meta.content).len > 0 { title = meta.content.clone() } },
+            "og:image" | "og:image:secure_url" => { if thumbnail is .None { thumbnail = pages_public(base, meta.content) } },
+            // Images advertised as og:image are commonly decorative preview thumbnails; they are not
+            // silently substituted for a video.
+            "og:video" | "og:video:url" | "og:video:secure_url" => found.add(base, pages_plain(meta.content, MediaKind.Video)),
+            "og:audio" | "og:audio:url" | "og:audio:secure_url" => found.add(base, pages_plain(meta.content, MediaKind.Audio)),
+            _ => {},
+        }
+    }
+    for media in page.media { found.add(base, media) }
+    if found.formats.len() == 0 { fail PawketError.Unsupported }
+    for poster in page.posters {
+        if thumbnail is .Some(_) { break }
+        thumbnail = pages_public(base, poster)
+    }
+    title = pages_take(pages_squash(title), PAGES_TITLE_CHARS)
+    let PagesFound { formats, .. } = move found
+    MediaInfo {
+        source_url: base.text.clone(),
+        title: if title.len == 0 { "media" } else { title },
+        formats,
+        provider: "html_media",
+        thumbnail_url: thumbnail,
+        captions: pages_captions(base, page.tracks),
+    }
+}
+
+/// A file a page's `meta` tag names, about which it says nothing more.
+priv fn pages_plain(src: str, kind: MediaKind) -> HtmlMedia {
+    HtmlMedia { src: src.clone(), mime: "", kind: Option.Some(kind), label: Option.None, width: Option.None, height: Option.None }
+}
+
+/// The files found so far and every link looked at.
+priv struct PagesFound { formats: Vec<MediaFormat>, seen: std.BTreeSet<str> }
+
+/// Adds the file `media` links, if it is public media of the kind the page says and new. Its label
+/// and size, such as MediaWiki's `data-shorttitle="VP9 240P"` and `data-height`, are what the page
+/// states, never inferred.
+priv fn PagesFound.add(mut found: PagesFound, base: std.url.Url, media: HtmlMedia) {
+    if found.formats.len() >= PAGES_FORMATS { return }
+    let link = pages_public(base, media.src) ?? return
+    if !found.seen.insert(link.clone()) { return }
+    let url = pages_link(link) ?? return
+    let end = media.mime.find(";") ?? media.mime.len
+    let mime = pages_trim(media.mime[0..end]).to_owned()
+    let format = direct_format(url, mime, Option.None) ?? return
+    if media.kind is .Some(kind) {
+        // Declared audio sources with a webm extension should be presented as audio; no conversion is
+        // implied or performed.
+        if kind == MediaKind.Audio && format.mime_type == "video/webm" && mime.len == 0 {
+            format.kind = kind
+            format.mime_type = "audio/webm"
+        }
+        if format.kind != kind { return }
+    }
+    format.id = "source-${found.formats.len() + 1}"
+    if media.label is .Some(text) {
+        let label = pages_take(pages_squash(text), PAGES_LABEL_CHARS)
+        if label.len > 0 { format.label = Option.Some(label) }
+    }
+    format.width = pages_size(media.width)
+    format.height = pages_size(media.height)
+    found.formats.push(format)
+}
+
+priv fn pages_size(text: Option<str>) -> Option<u32> {
+    let given = text?
+    let n = std.num.parse_u32(pages_trim(given)) ?? return Option.None
+    if n > 0 { Option.Some(n) } else { Option.None }
+}
+
+/// Caption files a page links with `<track kind="captions|subtitles">`.
+priv fn pages_captions(base: std.url.Url, tracks: Vec<HtmlTrack>) -> Vec<CaptionTrack> {
+    // The track the page marks `default` is the one it shows first.
+    let first: Vec<CaptionTrack> = Vec.new()
+    let rest: Vec<CaptionTrack> = Vec.new()
+    for track in tracks {
+        if first.len() + rest.len() == PAGES_TRACKS { break }
+        let kind = track.kind ?? "subtitles"
+        if !kind.eq_ignore_ascii_case("subtitles") && !kind.eq_ignore_ascii_case("captions") { continue }
+        let url = pages_public(base, track.src) ?? continue
+        // A track without a usable language is still captions.
+        let lang = pages_trim(track.lang ?? "").to_owned()
+        if !captions_is_plain_language(lang) { lang = "und" }
+        let label = pages_take(pages_trim(track.label ?? "").to_owned(), PAGES_LABEL_CHARS)
+        let made = CaptionTrack { lang, label: if label.len > 0 { Option.Some(label) } else { Option.None }, url: Option.Some(url) }
+        if track.preferred { first.push(made) } else { rest.push(made) }
+    }
+    first.append_cloned(rest)
+    first
+}
+
+/// A page's link, made absolute, if it is a public HTTPS address.
+priv fn pages_public(base: std.url.Url, raw: str) -> Option<str> {
+    let link = pages_trim(raw).to_owned()
+    if link.len == 0 { return Option.None }
+    let url = base.resolve(link) ?? return Option.None
+    let checked = pages_link(url.text) ?? return Option.None
+    Option.Some(checked.text.clone())
+}
+
+/// The file extension of a JPEG, PNG, GIF or WebP image, from its first bytes.
+pub fn sniff_image_extension(head: [u8]) -> Option<str> {
+    if has_at(head, 0, b"\xff\xd8\xff") { return Option.Some("jpg") }
+    if has_at(head, 0, b"\x89PNG") { return Option.Some("png") }
+    if has_at(head, 0, "GIF8") { return Option.Some("gif") }
+    if has_at(head, 0, "RIFF") && has_at(head, 8, "WEBP") { return Option.Some("webp") }
+    Option.None
+}
+
+test "names image types and nothing else" {
+    assert sniff_image_extension(b"\xff\xd8\xff\xe0rest") == Option.Some("jpg")
+    assert sniff_image_extension(b"\x89PNG\r\n") == Option.Some("png")
+    assert sniff_image_extension("GIF89a") == Option.Some("gif")
+    assert sniff_image_extension(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == Option.Some("webp")
+    assert sniff_image_extension(b"RIFF\x00\x00\x00\x00WAVEfmt ") is .None
+    assert sniff_image_extension("<html>") is .None
+    assert sniff_image_extension("") is .None
+}

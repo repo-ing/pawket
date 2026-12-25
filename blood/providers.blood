@@ -1,0 +1,54 @@
+/// Recognises well-known sites that this version does not extract, so people get a clear
+/// "not supported yet" instead of a failure to find files on the page.
+namespace pawket_blood
+
+/// True when `host` is `domain` or one of its subdomains.
+pub fn providers_host_matches(host: str, domain: str) -> bool {
+    let end = host.len
+    let raw: [u8] = host
+    while end > 0 && raw[end - 1] == '.' { end -= 1 }
+    let plain = std.text.ascii_lower_str(host[0..end].clone())
+    plain == domain || plain.ends_with(".$domain")
+}
+
+/// Name of the unsupported provider for this link, if it is one.
+/// Call after the X post matcher: X *posts* are supported.
+pub fn providers_unsupported_provider(url: std.url.Url) -> Option<str> {
+    let known: Vec<(str, str)> = [
+        ("youtube.com", "YouTube"),
+        ("youtu.be", "YouTube"),
+        ("youtube-nocookie.com", "YouTube"),
+        ("tiktok.com", "TikTok"),
+        ("x.com", "X profile, search and non-post"),
+        ("twitter.com", "X profile, search and non-post"),
+    ]
+    for site in known {
+        if providers_host_matches(url.host, site.0) { return Option.Some(site.1.clone()) }
+    }
+    Option.None
+}
+
+priv fn providers_named(input: str) -> Option<str> fails { std.Malformed } {
+    providers_unsupported_provider(std.url.parse(input)?)
+}
+
+test "names unsupported social sites" {
+    assert providers_named("https://www.youtube.com/watch?v=aqz-KE-bpKQ")? == Option.Some("YouTube")
+    assert providers_named("https://youtu.be/aqz-KE-bpKQ")? == Option.Some("YouTube")
+    assert providers_named("https://m.youtube.com/shorts/x")? == Option.Some("YouTube")
+    assert providers_named("https://www.tiktok.com/@a/video/1")? == Option.Some("TikTok")
+    assert providers_named("https://vm.tiktok.com/abc/")? == Option.Some("TikTok")
+    assert providers_named("https://x.com/NASA")? is .Some(_)
+}
+
+test "does not match lookalike domains" {
+    assert providers_named("https://notyoutube.com/watch")? is .None
+    assert providers_named("https://youtube.com.evil.example/watch")? is .None
+    assert providers_named("https://upload.wikimedia.org/a.webm")? is .None
+}
+
+test "a host matches with any case and with dots after it" {
+    assert providers_host_matches("WWW.X.com..", "x.com")
+    assert !providers_host_matches("", "x.com")
+    assert !providers_host_matches("...", "x.com")
+}

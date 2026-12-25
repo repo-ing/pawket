@@ -1,0 +1,394 @@
+/// HTTP/1.1 for the browser on this computer: one thread per connection, small requests, and
+/// answers whose size is known. What is asked and answered is in server.blood.
+namespace pawket_blood
+
+/// The most a request's body may hold.
+pub const SERVER_BODY_LIMIT: u64 = 8192
+/// Connections served at the same time. More wait to be accepted.
+pub const SERVER_WORKERS: u64 = 32
+/// How often a waiting thread looks whether the server is stopping.
+priv const LINE_LOOK_MS: u64 = 200
+/// An unused connection is kept this long, and a request may take this long to arrive.
+priv const LINE_IDLE_MS: u64 = 10_000
+/// A browser may pause a download. After this long without taking a byte it is given up.
+priv const LINE_STALL_MS: u64 = 600_000
+/// The same while the server is stopping.
+priv const LINE_STOPPING_MS: u64 = 3_000
+priv const LINE_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: SERVER_BODY_LIMIT }
+
+pub enum ServerBody { Whole { bytes: Vec<u8> }, TooLarge }
+
+/// One request. Header names are as sent; a value that is not plain ASCII is kept but matches
+/// nothing the server accepts.
+pub struct ServerRequest {
+    pub method: str,
+    /// As sent, still percent-encoded.
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: ServerBody,
+}
+
+/// The first header with this name.
+pub fn ServerRequest.header(r: ServerRequest, name: str) -> Option<str> {
+    for (n, v) in r.headers { if n.eq_ignore_ascii_case(name) { return Option.Some(v.clone()) } }
+    Option.None
+}
+
+pub fn ServerRequest.header_count(r: ServerRequest, name: str) -> u64 {
+    let count = 0u64
+    for (n, _) in r.headers { if n.eq_ignore_ascii_case(name) { count += 1 } }
+    count
+}
+
+/// What every connection thread shares: whether to stop, and how many threads have nothing to do.
+pub struct ServerGate { pub stopping: std.sync.WaitFlag, priv free: Atomic<u64> }
+
+pub fn ServerGate.new() -> ServerGate { ServerGate { stopping: std.sync.WaitFlag.new(), free: Atomic.new(0u64) } }
+
+pub fn ServerGate.close(move g: ServerGate) {
+    let ServerGate { stopping, .. } = move g
+    std.sync.WaitFlag.close(move stopping)
+}
+
+/// One browser connection.
+priv struct ServerLine {
+    fd: std.os.Fd,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    rx: std.bytes.Bytes,
+}
+
+priv const LINE_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn ServerLine.open(move fd: std.os.Fd) -> Option<ServerLine> needs { std.sys.Poll, std.sys.Fs } {
+    let poll: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, fd.borrow(), LINE_TOKEN, std.sys.Interest.of(.Readable))?
+        Option.Some(move p)
+    } catch { _ => Option.None }
+    match move poll {
+        .Some(p) => Option.Some(ServerLine { fd: move fd, poll: move p, events: [], rx: std.bytes.Bytes.new() }),
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            Option.None
+        },
+    }
+}
+
+priv fn ServerLine.close(move l: ServerLine) needs { std.sys.Poll, std.sys.Fs } {
+    let ServerLine { fd, poll, .. } = move l
+    std.sys.Poll.close(mut poll) ?? {}
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// True when the connection can be read (or written) within `ms`.
+priv fn ServerLine.ready(mut l: ServerLine, flag: std.sys.InterestFlag, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut l.poll, l.fd.borrow(), LINE_TOKEN, std.sys.Interest.of(flag))?
+    std.sys.Poll.wait(mut l.poll, mut l.events, Option.Some(ms * 1_000_000))? > 0
+}
+
+/// Waits at most `ms` for more bytes. False when the other side is gone.
+priv fn ServerLine.more(mut l: ServerLine, ms: u64) -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    if !l.ready(.Readable, ms)? { return true }
+    try { std.sys.Net.recv_upto(l.fd, mut l.rx, 16_384)? > 0 } catch { e => if e.kind is .WouldBlock { true } else { fail e } }
+}
+
+/// Waits until bytes can be sent again, or fails when nothing was taken for too long.
+priv fn ServerLine.room(mut l: ServerLine, gate: ServerGate) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    loop {
+        if l.ready(.Writable, LINE_LOOK_MS)? { return }
+        let waited = server_waited(since)
+        if waited >= LINE_STALL_MS || (gate.stopping.is_set() && waited >= LINE_STOPPING_MS) {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "the browser stopped reading")
+        }
+    }
+}
+
+/// Sends all of `head`, then all of `body`.
+priv fn ServerLine.write(mut l: ServerLine, head: [u8], body: [u8], gate: ServerGate) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let sent = 0u64
+    let total = head.len + body.len
+    while sent < total {
+        let head_from = if sent < head.len { sent } else { head.len }
+        let n = try { std.sys.Net.send_vectored2(l.fd, head[head_from..head.len], body[sent - head_from..body.len])? } catch {
+            e => if e.kind is .WouldBlock { 0 } else { fail e }
+        }
+        if n == 0 { l.room(gate)? } else { sent += n }
+    }
+}
+
+/// Sends a part of an open file straight from the disk, never holding more than one piece.
+priv fn ServerLine.write_file(mut l: ServerLine, file: ServerFile, gate: ServerGate)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let at = file.start
+    let left = file.len
+    while left > 0 {
+        let piece = if left > 1_048_576 { 1_048_576 } else { left }
+        // None: the socket is full. Some(0): the file became shorter.
+        let n: Option<u64> = try { Option.Some(std.sys.Net.sendfile(l.fd, file.fd, at, piece)?) } catch {
+            e => if e.kind is .WouldBlock { Option.None } else { fail e }
+        }
+        match n {
+            .None => l.room(gate)?,
+            .Some(count) => {
+                if count == 0 || count > left { fail std.sys.io(std.sys.IoKind.BrokenPipe, "the file changed while it was sent") }
+                at += count
+                left -= count
+            },
+        }
+    }
+}
+
+/// The status line and headers. A name or value that could start another header is left out.
+priv fn server_head(reply: ServerReply, close: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("HTTP/1.1 ${reply.status} ${http.reason(reply.status)}\r\n")
+    let date = http.date_header(std.sys.Clock.wall())
+    out.push_bytes(date)
+    for (name, value) in reply.headers {
+        if server_plain(name) && server_plain(value) { out.push_str("$name: $value\r\n") }
+    }
+    if reply.status != 204 { out.push_str("Content-Length: ${reply.length()}\r\n") }
+    if close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn server_plain(text: str) -> bool {
+    for i in 0..text.len { if text.byte(i) < 32 || text.byte(i) > 126 { return false } }
+    true
+}
+
+/// Sends `reply` and ends it. False when the connection is no longer usable.
+priv fn ServerLine.send(mut l: ServerLine, state: ServerState, move reply: ServerReply, head_only: bool, close: bool) -> bool
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let head = server_head(reply, close)
+    let empty: [u8] = b""
+    let sent = try {
+        if head_only {
+            l.write(head.view_of(), empty, state.gate)?
+        } else {
+            match reply.content {
+                .Text { text } => {
+                    let body: [u8] = text
+                    l.write(head.view_of(), body, state.gate)?
+                },
+                .Web { index, .. } => l.write(head.view_of(), state.page[index].bytes, state.gate)?,
+                .File { file } => {
+                    l.write(head.view_of(), empty, state.gate)?
+                    l.write_file(file, state.gate)?
+                },
+                .Empty => l.write(head.view_of(), empty, state.gate)?,
+            }
+        }
+        true
+    } catch { _ => false }
+    ServerReply.close(move reply)
+    sent
+}
+
+/// The header lines of a parsed head, in order.
+priv fn server_headers(rx: [u8], head: http.RequestHead) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from = head.headers.off.to_u64()
+    let to = from + head.headers.len.to_u64()
+    if to > rx.len { return out }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(rx[from..to])
+    for line in std.text.split((move raw).into_str_lossy(), "\r\n") {
+        let pair = std.text.split_once(line, ":") ?? continue
+        out.push((pair.before, std.text.trim(pair.after)))
+    }
+    out
+}
+
+/// What came of waiting for a request.
+priv enum ServerHeard {
+    /// It ends `size` bytes in; the connection may carry another when `keep`.
+    Request { request: ServerRequest, size: u64, keep: bool },
+    Refused { status: u16 },
+    Gone,
+}
+
+/// The next request on this connection.
+priv fn ServerLine.hear(mut l: ServerLine, gate: ServerGate, served: u64) -> ServerHeard needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let scan = 0u64
+    let since = std.sys.Clock.now()
+    let (head, end) = loop {
+        match http.next_head(l.rx.view_of(), mut scan, LINE_LIMITS) {
+            .Whole { head, end } => break (head, end),
+            .Refused { status, .. } => return ServerHeard.Refused { status },
+            .More => {},
+        }
+        if server_waited(since) >= LINE_IDLE_MS { return ServerHeard.Gone }
+        if l.rx.len() == 0 {
+            if gate.stopping.is_set() { return ServerHeard.Gone }
+            // Another browser tab may be waiting for this thread.
+            if served > 0 && gate.free.load(.Relaxed) == 0 { return ServerHeard.Gone }
+        }
+        if !l.more(LINE_LOOK_MS)? { return ServerHeard.Gone }
+    }
+    let request = ServerRequest {
+        method: http.method_name(head.method),
+        path: http.path(l.rx.view_of(), head),
+        query: http.query_text(l.rx.view_of(), head),
+        headers: server_headers(l.rx.view_of(), head),
+        body: ServerBody.TooLarge,
+    }
+    if head.content_length > SERVER_BODY_LIMIT { return ServerHeard.Request { request, size: end, keep: false } }
+    if head.expect_continue && (head.chunked || head.content_length > 0) {
+        l.write(b"HTTP/1.1 100 Continue\r\n\r\n", b"", gate)?
+    }
+    // Every HTTP/1.0 connection ends after its answer: keeping one needs a header of its own.
+    let keep = head.keep_alive && head.minor >= 1
+    if head.chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let body = std.bytes.Bytes.new()
+        let at = end
+        loop {
+            // 0: fine so far. 1: malformed. 2: too large.
+            let trouble = try {
+                at += decoder.feed_bounded(l.rx.view_range(at, l.rx.len()), mut body, SERVER_BODY_LIMIT)?
+                0u64
+            } catch {
+                http.BadReply { .. } => 1,
+                http.BodyTooLarge { .. } => 2,
+            }
+            if trouble == 1 { return ServerHeard.Refused { status: 400 } }
+            // The framing around a small body can't be this long either.
+            if trouble == 2 || l.rx.len() - end > SERVER_BODY_LIMIT * 8 {
+                return ServerHeard.Request { request, size: l.rx.len(), keep: false }
+            }
+            if decoder.is_done() { break }
+            if server_waited(since) >= LINE_IDLE_MS || !l.more(LINE_LOOK_MS)? { return ServerHeard.Gone }
+        }
+        request.body = ServerBody.Whole { bytes: (move body).into_vec() }
+        return ServerHeard.Request { request, size: at, keep }
+    }
+    let size = end + head.content_length
+    while l.rx.len() < size {
+        if server_waited(since) >= LINE_IDLE_MS || !l.more(LINE_LOOK_MS)? { return ServerHeard.Gone }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(l.rx.view_range(end, size))
+    request.body = ServerBody.Whole { bytes: (move body).into_vec() }
+    ServerHeard.Request { request, size, keep }
+}
+
+priv fn server_waited(since: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(since) / 1_000_000 }
+
+/// Tells `progress` to stop once the browser hangs up or the server stops, until `done`.
+priv fn server_watch(fd: std.os.Fd, gate: ServerGate, progress: Progress, done: std.sync.WaitFlag) needs { std.sys.Poll } {
+    try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? {} }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), LINE_TOKEN, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while !done.wait_timeout(LINE_LOOK_MS * 1_000_000) {
+            let gone = false
+            if std.sys.Poll.wait(mut poll, mut events, Option.Some(0u64))? > 0 {
+                for e in events { if e.hangup || e.error { gone = true } }
+            }
+            if gone || gate.stopping.is_set() {
+                progress.cancel()
+                return
+            }
+        }
+    } catch { _ => {} }
+}
+
+/// Answers one request. Work it starts stops when the browser hangs up, as in the Rust version.
+priv fn ServerLine.answer(l: ServerLine, state: ServerState, request: ServerRequest) -> ServerReply needs { Machine, std.sys.Stdio } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    if request.method != "POST" { return server_answer(state, request, progress) }
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let watch = fork { server_watch(l.fd, state.gate, progress, done) }
+        let reply = server_answer(state, request, progress)
+        done.notify_all()
+        std.tasks.Task.join_ok(move watch)
+        reply
+    }
+}
+
+/// Serves one connection until either side is done with it.
+priv fn server_connection(state: ServerState, move fd: std.os.Fd) needs { Machine, std.sys.Stdio } {
+    match ServerLine.open(move fd) {
+        .Some(line) => {
+            server_talk(state, mut line)
+            ServerLine.close(move line)
+        },
+        .None => {},
+    }
+}
+
+priv fn server_talk(state: ServerState, mut line: ServerLine) needs { Machine, std.sys.Stdio } {
+    let served = 0u64
+    loop {
+        let heard = try { line.hear(state.gate, served)? } catch { _ => ServerHeard.Gone }
+        match heard {
+            .Gone => return,
+            .Refused { status } => {
+                let reply = server_response_headers(ServerReply.error(status, "invalid_request", "Pawket could not read this request."), Option.None)
+                if line.send(state, move reply, false, true) { line.finish() }
+                return
+            },
+            .Request { request, size, keep } => {
+                let reply = line.answer(state, request)
+                let keep_open = keep && !state.gate.stopping.is_set()
+                line.rx.consume(if size < line.rx.len() { size } else { line.rx.len() })
+                if !line.send(state, move reply, request.method == "HEAD", !keep_open) { return }
+                if !keep_open {
+                    line.finish()
+                    return
+                }
+                served += 1
+            },
+        }
+    }
+}
+
+/// Reads what is still coming for a moment. Closing at once could take back the answer.
+priv fn ServerLine.finish(mut l: ServerLine) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    try {
+        std.sys.Net.shutdown_write(l.fd)?
+        while server_waited(since) < 1000 {
+            l.rx.clear()
+            if !l.more(100)? { return }
+        }
+    } catch { _ => {} }
+}
+
+/// Takes connections from `listener`, one at a time, until the server stops.
+pub fn server_worker(state: ServerState, listener: std.os.Fd) needs { Machine, std.sys.Stdio } {
+    let _ = state.gate.free.fetch_add(1, .Relaxed)
+    try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? {} }
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), LINE_TOKEN, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while !state.gate.stopping.is_set() {
+            if std.sys.Poll.wait(mut poll, mut events, Option.Some(LINE_LOOK_MS * 1_000_000))? == 0 { continue }
+            // Another thread may have been faster, or the browser has already given up.
+            let taken: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { e => {
+                // Out of open files: leave the others time to finish.
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(20)) }
+                Option.None
+            } }
+            match move taken {
+                .Some(fd) => {
+                    let _ = state.gate.free.fetch_sub(1, .Relaxed)
+                    server_connection(state, move fd)
+                    let _ = state.gate.free.fetch_add(1, .Relaxed)
+                },
+                .None => {},
+            }
+        }
+    } catch { _ => {} }
+    let _ = state.gate.free.fetch_sub(1, .Relaxed)
+}

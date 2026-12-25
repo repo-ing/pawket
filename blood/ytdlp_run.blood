@@ -1,0 +1,154 @@
+/// One yt-dlp program: how it is started, read, limited and ended.
+///
+/// The program gets a process group of its own, so ending it also ends the FFmpeg it started. Every
+/// run also gets a proxy of its own, which works for exactly as long as the run.
+namespace pawket_blood
+
+const YTDLP_LOOK_NS: u64 = 50_000_000
+/// How long a program may linger after closing its output.
+const YTDLP_EXIT_NS: u64 = 30_000_000_000
+const YTDLP_MAX_STDERR_BYTES: u64 = 65_536
+/// A line of output longer than this is nothing Pawket reads.
+const YTDLP_MAX_LINE_BYTES: u64 = 65_536
+
+/// Takes the variables that change which Python code yt-dlp loads out of its environment, then
+/// becomes yt-dlp: same process, same group. The program and its arguments are passed on as they
+/// are, never read as shell text.
+const YTDLP_START: str = "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; exec \"$0\" \"$@\""
+/// The same for the helper that stays, whose own code must not leave compiled copies behind.
+const YTDLP_START_HELPER: str = "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; PYTHONDONTWRITEBYTECODE=1; export PYTHONDONTWRITEBYTECODE; exec \"$0\" \"$@\""
+
+/// The shell command that runs `executable`. Local configuration stays out of Pawket's runs: config
+/// files can add --exec, cookies or output paths, and plugins run code.
+priv fn ytdlp_base_args(start: str, executable: str) -> Vec<str> {
+    ["-c", start.clone(), executable.clone(), "--ignore-config", "--no-plugin-dirs"]
+}
+
+/// The arguments of a run whose every connection goes through `proxy`. Native downloaders only, so
+/// no external tool fetches around the proxy.
+priv fn ytdlp_guarded_args(start: str, backend: YtdlpBackend, proxy: YtdlpProxy, rest: Vec<str>) -> Vec<str> {
+    let args = ytdlp_base_args(start, backend.executable)
+    for a in ["--no-warnings", "--color", "never", "--no-playlist", "--socket-timeout", "30", "--downloader", "native", "--proxy"] { args.push(a.clone()) }
+    args.push(proxy.url())
+    if backend.cookies is .Some(cookies) { args.append_move(cookies.args()) }
+    for a in rest { args.push(a.clone()) }
+    args
+}
+
+priv fn ytdlp_start(args: Vec<str>, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { PawketError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in args { cmd.args.push(a.clone()) }
+    try { std.sys.spawn_io(cmd, options)? } catch { _ => fail PawketError.BackendUnavailable }
+}
+
+/// The start of a stream: at most `limit` bytes, and whether more came. The rest is read and thrown
+/// away, so its writer never waits or fails.
+struct YtdlpKept { bytes: std.bytes.Bytes, limit: u64, cut: bool = false }
+
+priv fn ytdlp_keep(mut kept: YtdlpKept, chunk: [u8]) {
+    let room = std.u64.saturating_sub(kept.limit, kept.bytes.len())
+    if chunk.len > room { kept.cut = true }
+    kept.bytes.push_bytes(chunk[0..std.num.min(room, chunk.len)])
+}
+
+/// Splits output into lines. What comes after the last line end waits for the rest of its line.
+struct YtdlpLines { waiting: std.bytes.Bytes }
+
+priv fn ytdlp_next_line(mut lines: YtdlpLines) -> Option<str> {
+    let data = lines.waiting.view_of()
+    let end = 0u64
+    while end < data.len && data[end] != 10 { end += 1 }
+    if end == data.len { return Option.None }
+    let line = std.text.from_utf8_lossy(data[0..end])
+    if line.ends_with("\r") { line = line[0..line.len - 1].clone() }
+    lines.waiting.consume(end + 1)
+    Option.Some(line)
+}
+
+struct YtdlpEnded {
+    ok: bool,
+    /// The first of what it complained about.
+    errors: str,
+}
+
+/// Runs yt-dlp with `rest` after the arguments every run has, and hands on its output. It must close
+/// its output within `limit_ms`, or `late` is said. A stop, or any trouble, ends its whole group.
+priv fn ytdlp_run(backend: YtdlpBackend, rest: Vec<str>, limit_ms: u64, late: str, progress: Progress, on_out: |[u8]| -> ()) -> YtdlpEnded
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { PawketError } {
+    let proxy = YtdlpProxy.start()?
+    defer YtdlpProxy.close(move proxy)
+    let stop = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop)
+    let args = ytdlp_guarded_args(YTDLP_START, backend, proxy, rest)
+    scope {
+        let served = fork { proxy.serve(stop) }
+        let ended: Result<YtdlpEnded, PawketError> = try { Result.Ok(ytdlp_follow(args, limit_ms, late, progress, on_out)?) } catch { e => Result.Err(e) }
+        // Only once the program is gone: until then it may still need its connections.
+        stop.with { a => a.store(true, .Release) }
+        std.tasks.Task.join_ok(move served)
+        ended?
+    }
+}
+
+priv fn ytdlp_follow(args: Vec<str>, limit_ms: u64, late: str, progress: Progress, on_out: |[u8]| -> ()) -> YtdlpEnded
+    needs { std.sys.Process, std.sys.Clock } fails { PawketError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    let child = ytdlp_start(args, options)?
+    let errors = YtdlpKept { bytes: std.bytes.Bytes.new(), limit: YTDLP_MAX_STDERR_BYTES }
+    let status: Result<std.sys.Exit, PawketError> = try { Result.Ok(ytdlp_watch_child(mut child, mut errors, limit_ms, late, progress, on_out)?) } catch { e => Result.Err(e) }
+    // Also after a clean exit: whatever the program left behind in its group goes too.
+    std.sys.IoChild.abort(move child)
+    let code: Option<u8> = match status? { std.sys.Exit.Code { code } => Option.Some(code), _ => Option.None }
+    // The shell's own answers: yt-dlp is there but can't be run, or isn't there any more.
+    if code == Option.Some(126u8) || code == Option.Some(127u8) { fail PawketError.BackendUnavailable }
+    YtdlpEnded { ok: code == Option.Some(0u8), errors: std.text.from_utf8_lossy(errors.bytes.view_of()) }
+}
+
+priv fn ytdlp_watch_child(mut child: std.sys.IoChild, mut errors: YtdlpKept, limit_ms: u64, late: str, progress: Progress, on_out: |[u8]| -> ()) -> std.sys.Exit
+    needs { std.sys.Clock } fails { PawketError } {
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let end = std.sys.Clock.now() + limit_ms * 1_000_000
+    loop {
+        if progress.stopped() { fail PawketError.Network { why: "stopped" } }
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: late.clone() } }
+        out.clear()
+        // Some(0) is the end of its output. None means nothing came within the wait.
+        let got: Option<u64> = try { Option.Some(child.read_stdout_within(mut out, YTDLP_LOOK_NS)?) } catch {
+            e => { if !(e.kind is .TimedOut || e.kind is .WouldBlock) { fail PawketError.BackendUnavailable }; Option.None }
+        }
+        let _ = ytdlp_read_errors(mut child, mut errors)
+        if got == Option.Some(0u64) { break }
+        if got is .Some(_) { on_out(out.view_of()) }
+    }
+    end = std.sys.Clock.now() + YTDLP_EXIT_NS
+    loop {
+        if progress.stopped() { fail PawketError.Network { why: "stopped" } }
+        let exit = child.wait_within(YTDLP_LOOK_NS) ?? fail PawketError.BackendUnavailable
+        // Everything it said before it ended is waiting to be read.
+        while ytdlp_read_errors(mut child, mut errors) {}
+        if exit is .Some(status) { return status }
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "yt-dlp didn’t exit" } }
+    }
+}
+
+/// Reads what is there without waiting. False when there was nothing.
+priv fn ytdlp_read_errors(mut child: std.sys.IoChild, mut errors: YtdlpKept) -> bool {
+    let chunk = std.bytes.Bytes.new()
+    let n = child.read_stderr_within(mut chunk, 0) ?? 0
+    ytdlp_keep(mut errors, chunk.view_of())
+    n > 0
+}
+
+test "a capped read keeps the start and reports overflow" {
+    let kept = YtdlpKept { bytes: std.bytes.Bytes.new(), limit: 4 }
+    ytdlp_keep(mut kept, "abcdef")
+    assert std.text.from_utf8_lossy(kept.bytes.view_of()) == "abcd"
+    assert kept.cut
+    let whole = YtdlpKept { bytes: std.bytes.Bytes.new(), limit: 4 }
+    ytdlp_keep(mut whole, "ab")
+    ytdlp_keep(mut whole, "c")
+    assert std.text.from_utf8_lossy(whole.bytes.view_of()) == "abc"
+    assert !whole.cut
+}

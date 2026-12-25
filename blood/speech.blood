@@ -1,0 +1,340 @@
+/// Speech in a saved file, turned into timed text by whisper.cpp on this computer.
+///
+/// Whisper is a program the operator installs, like FFmpeg and yt-dlp, with a model file they chose.
+/// FFmpeg turns the sound into the one kind of WAV Whisper reads, and Whisper gets it as an opened
+/// file, so it never sees a link or a path from a site. Nothing leaves the computer.
+namespace pawket_blood
+
+/// 16,000 samples a second of 16 bits, mono: what Whisper listens to.
+const SPEECH_WAV_BYTES_PER_MS: u64 = 32
+/// Whisper may take this long to load its model, plus `SPEECH_PACE` times the length of the sound.
+/// On most computers it is faster than the sound.
+const SPEECH_LOADING_MS: u64 = 300_000
+const SPEECH_PACE: u64 = 3
+const SPEECH_MAX_JSON_BYTES: u64 = 67_108_864
+/// Longest line of Whisper's own words in an error.
+const SPEECH_MAX_REASON_CHARS: u64 = 160
+/// The result's name in a folder of its own, without `.json`.
+const SPEECH_RESULT: str = "speech"
+/// The languages Whisper's models know, by the codes `-l` takes.
+const SPEECH_LANGUAGES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+
+/// A whisper.cpp program and model. One run at a time: each uses most of the computer and a lot of
+/// memory. The turn is a lock on the model file, so copies of this share it.
+pub struct Whisper { pub executable: str, pub model: str }
+
+/// What was said in a file.
+@derive(Eq, Show)
+pub struct Speech {
+    /// The language Whisper heard, or was told.
+    pub lang: str,
+    /// Empty when nobody speaks.
+    pub segments: Vec<Segment> = [],
+    /// How much of the file was listened to.
+    pub heard_ms: u64 = 0,
+}
+
+/// Models with `.en` in their name, such as `ggml-base.en-q5_1.bin`, know only English and write
+/// other languages down as nonsense.
+pub fn Whisper.only_english(w: Whisper) -> bool {
+    let parts = w.model_name().split(".")
+    for i in 1..parts.len() { if parts[i] == "en" || parts[i].starts_with("en-") { return true } }
+    false
+}
+
+/// The model's name, such as `ggml-base.en`.
+pub fn Whisper.model_name(w: Whisper) -> str {
+    let name = edit_file_name(w.model)
+    std.text.strip_suffix(name, ".bin") ?? name.clone()
+}
+
+/// Whisper's code for a language such as `pt-BR`, if this model has it.
+pub fn Whisper.code(w: Whisper, lang: str) -> Option<str> {
+    let wanted = captions_main_language(lang)
+    for known in SPEECH_LANGUAGES.split(" ") {
+        if known == wanted { return if known == "en" || !w.only_english() { Option.Some(known.clone()) } else { Option.None } }
+    }
+    Option.None
+}
+
+/// The whisper.cpp program (`whisper-cli`) and model file to transcribe with. It takes both; one that
+/// is given must exist. Whether they work shows on first use, because loading a model is slow.
+pub fn speech_whisper(executable: Option<str>, model: Option<str>) -> Option<Whisper> needs { std.sys.Fs } fails { PawketError } {
+    let program = speech_existing_file(executable, "whisper-cli")?
+    let known = speech_existing_file(model, "Whisper model")?
+    if program is .Some(p) && known is .Some(m) { return Option.Some(Whisper { executable: p.clone(), model: m.clone() }) }
+    Option.None
+}
+
+/// Writes down what is said in the first `limit_ms` of a saved file. A language the model doesn't
+/// know, or none, means Whisper works it out. Temporary files go in `directory`. Waits its turn when
+/// another file is being transcribed; stopping `progress` stops Whisper.
+pub fn speech_transcribe(e: Engine, whisper: Option<Whisper>, source: str, directory: str, lang: Option<str>, limit_ms: u64, progress: Progress) -> Speech
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let w = whisper.clone() ?? fail PawketError.SpeechUnavailable { why: "Whisper isn’t set up." }
+    let spoken = if w.only_english() { "en" } else { "auto" }
+    if lang is .Some(asked) && w.code(asked) is .Some(code) { spoken = code.clone() }
+    let only_start: Vec<str> = ["-t", "${limit_ms}ms"]
+    let sound: Vec<str> = ["-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav"]
+    let (wav, bytes) = e.encode(source, directory, only_start, sound, progress)?
+    defer std.sys.Fs.remove(wav) ?? ()
+    let heard_ms = bytes / SPEECH_WAV_BYTES_PER_MS
+    let work = private_folder(directory, TEMPORARY)?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let turn = speech_turn(w.model, progress)?
+    defer speech_end_turn(move turn)
+    // The result goes to a relative name, so no path of this computer has to survive Whisper's own
+    // handling of names.
+    let args: Vec<str> = ["-m", w.model.clone(), "-l", spoken, "-np", "-oj", "-of", SPEECH_RESULT, "-f", "-"]
+    let input = try { ytdlp_real_path(wav)? } catch { why => fail storage_error(why) }
+    let run = FdRun { program: w.executable.clone(), args, input, cwd: work.clone(), quiet: true }
+    speech_run(run.tool(SPEECH_LOADING_MS + heard_ms * SPEECH_PACE), progress)?
+    let (heard, segments) = speech_parse(speech_read_result(work)?)?
+    Speech { lang: heard, segments, heard_ms }
+}
+
+/// The file's full path, since Whisper runs in another folder. Links are not followed: a model in a
+/// download cache is often a link to a file without a telling name, and the name says what the model
+/// knows.
+priv fn speech_existing_file(path: Option<str>, what: str) -> Option<str> needs { std.sys.Fs } fails { PawketError } {
+    let given = path.clone() ?? return Option.None
+    let full = if given.starts_with("/") { given.clone() } else { "${std.sys.Fs.resolve(".") ?? "."}/$given" }
+    let found = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))?.kind is .File } catch { _ => false }
+    if found { return Option.Some(full) }
+    fail PawketError.SpeechUnavailable { why: "there is no $what at $given." }
+}
+
+priv fn speech_failed(why: str) -> PawketError { PawketError.SpeechFailed { why: why.clone() } }
+
+/// Waits until nobody else is transcribing with this model. None when the file can't be locked: that
+/// is no reason not to transcribe.
+priv fn speech_turn(model: str, progress: Progress) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let fd = try { std.sys.Fs.open(model, .Read)? } catch { _ => return Option.None }
+    loop {
+        let busy = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch {
+            e => { if !(e.kind is .WouldBlock) { std.sys.Fs.close_quiet(move fd); return Option.None }; true }
+        }
+        if !busy { return Option.Some(move fd) }
+        if progress.stopped() { std.sys.Fs.close_quiet(move fd); fail speech_failed("Pawket is stopping.") }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// Unlocks before closing: a program started at that moment has a copy of the file for an instant,
+/// and the lock would last as long.
+priv fn speech_end_turn(move turn: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move turn {
+        .Some(fd) => { std.sys.Fs.lock(fd, .Unlock) ?? (); std.sys.Fs.close_quiet(move fd) },
+        .None => {},
+    }
+}
+
+/// Runs Whisper to its end. Stopping this stops it and anything it started.
+priv fn speech_run(run: ToolRun, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { PawketError } {
+    let done = try { run_tool(run, progress)? } catch {
+        ToolError.DidNotStart => fail speech_failed("whisper-cli didn’t start. Check the --whisper path."),
+        ToolError.TimedOut => fail speech_failed("Whisper took too long. A smaller model is faster."),
+        ToolError.Stopped => fail speech_failed("Pawket is stopping."),
+        _ => fail speech_failed("Whisper didn’t finish."),
+    }
+    if convert_never_started(done) { fail speech_failed("whisper-cli didn’t start. Check the --whisper path.") }
+    if !done.ok {
+        let why = speech_reason(std.sys.decode_utf8_lossy(done.err))
+        fail speech_failed("Whisper stopped with an error. Check that --whisper-model is a whisper.cpp model. ($why)")
+    }
+}
+
+/// The line of Whisper's log that says what went wrong.
+priv fn speech_reason(log: str) -> str {
+    let last = "no details"
+    let telling = ""
+    for raw in log.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        last = line.clone()
+        if line.contains("error") { telling = line.clone() }
+    }
+    let short = ""
+    let taken = 0u64
+    for c in (if telling.is_empty() { last } else { telling }).chars() {
+        if taken == SPEECH_MAX_REASON_CHARS { break }
+        short.push_scalar(c)
+        taken += 1
+    }
+    short
+}
+
+priv fn speech_read_result(work: str) -> Vec<u8> needs { std.sys.Fs } fails { PawketError } {
+    let path = "$work/$SPEECH_RESULT.json"
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => fail speech_failed("Whisper finished without a result.") }
+    if size > SPEECH_MAX_JSON_BYTES { fail speech_failed("Whisper’s result is too big to read.") }
+    try { std.sys.Fs.read_regular_bounded(path, SPEECH_MAX_JSON_BYTES)?.into_vec() } catch { _ => fail speech_failed("Whisper finished without a result.") }
+}
+
+@derive(std.Json)
+priv struct SpeechOutput { result: SpeechHeard, transcription: Vec<SpeechPiece> = [] }
+
+@derive(std.Json)
+priv struct SpeechHeard { language: str }
+
+@derive(std.Json)
+priv struct SpeechPiece { offsets: SpeechOffsets, text: str }
+
+@derive(std.Json)
+priv struct SpeechOffsets { from: i64, to: i64 }
+
+/// The language and segments of `whisper-cli -oj`. A character split over two segments leaves broken
+/// UTF-8 in both, so the bytes are read loosely. No segments when all there is are notes such as
+/// `[BLANK_AUDIO]`.
+priv fn speech_parse(json: [u8]) -> (str, Vec<Segment>) fails { PawketError } {
+    let output = try { std.json.decode<SpeechOutput>(std.text.from_utf8_lossy(json))? } catch { _ => fail speech_failed("Whisper’s result couldn’t be read.") }
+    let segments: Vec<Segment> = []
+    let words = false
+    for piece in output.transcription {
+        let start_ms = std.num.max(piece.offsets.from, 0).to_u64()
+        let end_ms = std.num.max(std.num.max(piece.offsets.to, 0).to_u64(), start_ms)
+        let text = std.text.join(std.text.split_whitespace(piece.text), " ")
+        if text.is_empty() { continue }
+        if speech_has_words(text) { words = true }
+        segments.push(Segment { start_ms, end_ms, text })
+    }
+    if !words { segments.clear() }
+    segments.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    (output.result.language.clone(), segments)
+}
+
+/// Whether there is more than notes on the sound, such as `[Music]`, `(applause)`, `*laughs*` and `♪`.
+priv fn speech_has_words(text: str) -> bool {
+    // The character that ends the note, or 0 outside one.
+    let closing = 0u32
+    for c in text.chars() {
+        if closing != 0 {
+            if c == closing { closing = 0 }
+        } else if c == '[' { closing = ']' }
+        else if c == '(' { closing = ')' }
+        else if c == '*' { closing = '*' }
+        else if std.text.is_alphanumeric(c) { return true }
+    }
+    false
+}
+
+/// What whisper.cpp wrote for a French recording, shortened, with one broken character put in.
+const SPEECH_TEST_FRENCH: [u8; 359] = b"{\"systeminfo\":\"x\",\"model\":{\"type\":\"tiny\"},\"result\":{\"language\":\"fr\"},\"transcription\":[{\"timestamps\":{\"from\":\"00:00:00,000\",\"to\":\"00:00:04,640\"},\"offsets\":{\"from\":0,\"to\":4640},\"text\":\" Bonjour \xc3\xa0 tous,\"},{\"offsets\":{\"from\":4640,\"to\":4000},\"text\":\" caf\xc3\"},{\"offsets\":{\"from\":5000,\"to\":6000},\"text\":\"  \"},{\"offsets\":{\"from\":6000,\"to\":7000},\"text\":\" [Musique]\"}]}"
+
+priv fn speech_test_reads(json: [u8]) -> bool {
+    try { let _ = speech_parse(json)?; true } catch { _ => false }
+}
+
+test "reads Whisper's JSON with its times" {
+    let (lang, segments) = speech_parse(SPEECH_TEST_FRENCH)?
+    assert lang == "fr"
+    let want: Vec<Segment> = [
+        Segment { start_ms: 0, end_ms: 4640, text: "Bonjour à tous," },
+        Segment { start_ms: 4640, end_ms: 4640, text: "caf\u{fffd}" },
+        Segment { start_ms: 6000, end_ms: 7000, text: "[Musique]" },
+    ]
+    assert segments == want
+    assert !speech_test_reads("{}")
+    assert !speech_test_reads("usage: whisper-cli")
+}
+
+test "notes on the sound are not speech" {
+    for silent in ["[BLANK_AUDIO]", "(soft music) ♪♪", "*sighs* ...", ""] {
+        let (_, segments) = speech_parse("{\"result\":{\"language\":\"en\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":9},\"text\":\" $silent\"}]}")?
+        assert segments.is_empty()
+    }
+    assert speech_has_words("[Music] Hello")
+    assert speech_has_words("你好")
+    assert speech_has_words("(laughs) 42")
+}
+
+test "models know their languages" {
+    for model in ["/m/ggml-base.en.bin", "/m/ggml-small.en-q5_1.bin"] {
+        let english = Whisper { executable: "whisper-cli", model: model.clone() }
+        assert english.only_english()
+        assert english.code("en-US") == Option.Some("en")
+        assert english.code("fr") is .None
+    }
+    let any = Whisper { executable: "whisper-cli", model: "/m.en/ggml-large-v3-turbo.bin" }
+    assert !any.only_english()
+    assert any.model_name() == "ggml-large-v3-turbo"
+    assert any.code("pt-BR") == Option.Some("pt")
+    assert any.code("zh_Hans") == Option.Some("zh")
+    // Only Whisper's own codes ever reach its command line.
+    for odd in ["", "--help", "tlh", "en fr", "auto"] { assert any.code(odd) is .None }
+}
+
+test "an error quotes the line that explains it" {
+    assert speech_reason("whisper_init: loading\nerror: failed to initialize whisper context\n\n") == "error: failed to initialize whisper context"
+    assert speech_reason("dyld: Library not loaded\n") == "dyld: Library not loaded"
+    assert speech_reason("") == "no details"
+    assert speech_reason(std.text.repeat("x", 900)).len() == SPEECH_MAX_REASON_CHARS
+}
+
+test "a linked model keeps its own name" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let blob = folder.join("a03779c86df3")?
+        let link = folder.join("ggml-base.en.bin")?
+        std.sys.write_text(blob, "model")?
+        std.sys.Fs.symlink(blob, link)?
+        let whisper = speech_whisper(Option.Some("/bin/sh"), Option.Some(link))? ?? Whisper { executable: "", model: "" }
+        assert whisper.model_name() == "ggml-base.en"
+        assert whisper.code("fr") is .None
+    }
+}
+
+test "missing files are named" {
+    provide { std.sys.Host } {
+        let said = try { let _ = speech_whisper(Option.None, Option.Some("/nowhere/ggml-base.bin"))?; "" } catch { e => "${e.code()} ${e.message()}" }
+        assert said == "speech_unavailable Speech can’t be transcribed: there is no Whisper model at /nowhere/ggml-base.bin."
+        assert speech_whisper(Option.Some("/bin/sh"), Option.Some("/bin/sh"))? is .Some(_)
+        // The program alone can't transcribe, but isn't a mistake.
+        assert speech_whisper(Option.Some("/bin/sh"), Option.None)? is .None
+        // A folder isn't a program.
+        assert (try speech_whisper(Option.Some("/bin"), Option.None)).is_err()
+        // Without FFmpeg there is no sound to give it.
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let whisper = speech_whisper(Option.Some("/bin/sh"), Option.Some("/bin/sh"))?
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let refused = try { let _ = speech_transcribe(engine, whisper, "/bin/sh", "/tmp", Option.None, 1000, progress)?; "" } catch { e => e.code() }
+        assert refused == "converter_unavailable"
+    }
+}
+
+test "one transcription at a time waits for the other" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let model = folder.join("ggml-base.bin")?
+        std.sys.write_text(model, "model")?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let first = speech_turn(model, progress)?
+        assert first is .Some(_)
+        progress.cancel()
+        // Someone has the turn, so a second one waits, until it is told to stop.
+        let second = try { speech_end_turn(speech_turn(model, progress)?); "got it" } catch { e => e.message() }
+        assert second == "Couldn’t transcribe the speech: Pawket is stopping."
+        speech_end_turn(move first)
+        let third = speech_turn(model, progress)?
+        assert third is .Some(_)
+        speech_end_turn(move third)
+    }
+}
+
+/// Whether the configured model knows this language.
+pub fn Engine.transcribes(e: Engine, lang: str) -> bool {
+    if e.whisper is .Some(w) { w.code(lang) is .Some(_) } else { false }
+}
+
+/// Writes down what is said in the first `limit_ms` of a saved file. See `speech_transcribe`.
+pub fn Engine.transcribe(e: Engine, source: str, directory: str, lang: Option<str>, limit_ms: u64, progress: Progress) -> Speech
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    speech_transcribe(e, e.whisper, source, directory, lang, limit_ms, progress)?
+}

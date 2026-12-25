@@ -1,0 +1,545 @@
+/// Saving a download to a temporary file in the output folder.
+///
+/// A file over one part long, from a server that offers byte ranges and states the file's length,
+/// is fetched as parts, several at once, each written at its own offset. The answer already open
+/// reads the first bytes alone: when it is fast enough to fill a gigabit link, more connections
+/// can't help and it carries the whole file. A part that fails is tried again from where it
+/// stopped. When the server names the file's version, finished parts are recorded beside the file,
+/// so a save that was interrupted fetches only what is missing.
+///
+/// Anything else is one stream: no ranges, no length, a small file, or a server that answers a
+/// range request with something other than what was asked for.
+namespace pawket_blood
+
+pub struct TransferPlan {
+    pub part_size: u64 = 8_388_608,
+    pub parallel: u64 = 8,
+    /// Further tries for a part that fails, each `backoff_ms` times 1, 2, 4…
+    pub retries: u64 = 3,
+    pub backoff_ms: u64 = 500,
+    /// How long, or how much, the opening stream runs alone before choosing.
+    pub probe_ms: u64 = 100,
+    pub probe_bytes: u64 = 33_554_432,
+    /// Bytes a second at which one stream already fills a gigabit link.
+    pub one_stream_rate: u64 = 104_857_600,
+    /// How often finished parts are synced to disk and recorded.
+    pub checkpoint_ms: u64 = 1000,
+}
+
+pub struct TransferSaved { pub path: str, pub bytes: u64 }
+
+/// What the first answer says about fetching the file in parts.
+priv struct TransferOffer { length: u64, etag: Option<str>, last_modified: Option<str> }
+
+priv fn transfer_offer(stream: http.HttpStream, plan: TransferPlan) -> Option<TransferOffer> {
+    if stream.status() != 200 { return Option.None }
+    let ranges = false
+    for unit in (stream.header("accept-ranges") ?? "").split(",") {
+        if std.text.lower(unit.trim()) == "bytes" { ranges = true }
+    }
+    // Ranges of a compressed body are ranges of the compressed bytes.
+    if stream.header("content-encoding") is .Some(coding) {
+        if std.text.lower(coding.trim()) != "identity" { return Option.None }
+    }
+    let length = stated_length(stream)?
+    if !ranges || length <= plan.part_size { return Option.None }
+    Option.Some(TransferOffer { length, etag: stream.header("etag"), last_modified: stream.header("last-modified") })
+}
+
+/// `If-Range` needs a strong validator: a weak ETag can't be used.
+priv fn transfer_if_range(offer: TransferOffer) -> Option<str> {
+    if offer.etag is .Some(tag) {
+        if !tag.starts_with("W/") { return Option.Some(tag.clone()) }
+    }
+    offer.last_modified.clone()
+}
+
+priv fn same_or_unstated(mine: Option<str>, theirs: Option<str>) -> bool {
+    match (mine, theirs) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// What the resume record says. A save resumes only when all but `done` match the file now.
+@derive(std.Json)
+priv struct TransferRecord {
+    version: u32,
+    length: u64,
+    part_size: u64,
+    etag: Option<str>,
+    last_modified: Option<str>,
+    done: Vec<u64>,
+}
+
+priv fn same_file(a: TransferRecord, b: TransferRecord) -> bool {
+    a.version == b.version && a.length == b.length && a.part_size == b.part_size && a.etag == b.etag && a.last_modified == b.last_modified
+}
+
+priv struct StoreState { record: TransferRecord, pending: Vec<u64>, last_ns: u64, syncing: bool }
+
+/// The file the parts go into, with the locked record beside it when the save can be resumed.
+priv struct PartStore {
+    path: str,
+    file: std.os.Fd,
+    record_path: str,
+    lock: Option<std.os.Fd>,
+    state: std.sync.Mutex<StoreState>,
+    every_ns: u64,
+    batch: u64,
+}
+
+const RESUME_PREFIX: str = ".pawket-resume-"
+const HEX: str = "0123456789abcdef"
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// Names the resume files for a link and length without writing the link itself, which can hold
+/// signed tokens, into the folder.
+priv fn resume_key(url: str, length: u64) -> str {
+    let digest = std.crypto.sha256("$url\n$length")
+    let name = ""
+    for i in 0..8 {
+        name.push(HEX[(digest[i] >> 4).to_u64()..(digest[i] >> 4).to_u64() + 1])
+        name.push(HEX[(digest[i] & 15).to_u64()..(digest[i] & 15).to_u64() + 1])
+    }
+    name
+}
+
+/// Removes resume files that nothing has touched for a day.
+priv fn sweep_abandoned(directory: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    for entry in std.sys.Fs.list(directory) ?? [] {
+        if !entry.name.starts_with(RESUME_PREFIX) { continue }
+        let path = "$directory/${entry.name}"
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if now.ns > stat.modified.ns && now.ns - stat.modified.ns > DAY_NS { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+priv fn write_record(fd: std.os.Fd, record: TransferRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(record)
+    write_all_at(fd, 0, text)?
+    std.sys.Fs.truncate(fd, text.len)?
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = 0u64
+    while done < bytes.len {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len])?
+        if n == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" } }
+        done += n
+    }
+}
+
+priv fn parts_in(length: u64, size: u64) -> u64 { if length == 0 { 0 } else { (length - 1) / size + 1 } }
+
+priv fn empty_record(offer: TransferOffer, plan: TransferPlan) -> TransferRecord {
+    TransferRecord { version: 1, length: offer.length, part_size: plan.part_size, etag: offer.etag.clone(), last_modified: offer.last_modified.clone(), done: [] }
+}
+
+/// An ordinary temporary file of the full size, with no record.
+priv fn plain_store(directory: str, offer: TransferOffer, plan: TransferPlan) -> PartStore needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let Temporary { path, fd } = create_temporary(directory)?
+    try { std.sys.Fs.truncate(fd, offer.length)? } catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(path) ?? ()
+        fail storage_error(e)
+    } }
+    PartStore {
+        path, file: move fd, record_path: "", lock: Option.None,
+        state: std.sync.Mutex.new(StoreState { record: empty_record(offer, plan), pending: [], last_ns: std.sys.Clock.now(), syncing: false }),
+        every_ns: plan.checkpoint_ms * 1_000_000, batch: plan.parallel,
+    }
+}
+
+priv fn open_store(directory: str, url: str, offer: TransferOffer, plan: TransferPlan) -> PartStore needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    if offer.etag is .None && offer.last_modified is .None { return plain_store(directory, offer, plan)? }
+    try { std.sys.Fs.make_dir_all(directory)? } catch { e => fail storage_error(e) }
+    sweep_abandoned(directory)
+    let key = resume_key(url, offer.length)
+    let part = "$directory/$RESUME_PREFIX$key.part"
+    let record_path = "$directory/$RESUME_PREFIX$key.json"
+    let lock = try { std.sys.Fs.open(record_path, .ReadWriteCreateNoFollow)? } catch { e => fail storage_error(e) }
+    let mine = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !mine {
+        // The same file is being saved here already: save this copy on its own.
+        std.sys.Fs.close_quiet(move lock)
+        return plain_store(directory, offer, plan)?
+    }
+    let opened: Result<(std.os.Fd, TransferRecord), PawketError> = try { Result.Ok(open_part(directory, part, record_path, lock, offer, plan)?) } catch { e => Result.Err(e) }
+    match move opened {
+        .Ok((file, record)) => PartStore {
+            path: part, file: move file, record_path, lock: Option.Some(move lock),
+            state: std.sync.Mutex.new(StoreState { record, pending: [], last_ns: std.sys.Clock.now(), syncing: false }),
+            every_ns: plan.checkpoint_ms * 1_000_000, batch: plan.parallel,
+        },
+        .Err(e) => { std.sys.Fs.close_quiet(move lock); fail e },
+    }
+}
+
+/// The part file, from an earlier try when its record is about this very file, else a fresh one.
+priv fn open_part(directory: str, part: str, record_path: str, lock: std.os.Fd, offer: TransferOffer, plan: TransferPlan) -> (std.os.Fd, TransferRecord)
+    needs { std.sys.Fs }
+    fails { PawketError } {
+    let wanted = empty_record(offer, plan)
+    let whole = parts_in(offer.length, plan.part_size)
+    let earlier: Option<TransferRecord> = try {
+        Option.Some(std.json.decode<TransferRecord>(std.sys.Fs.read_text(record_path)?)?)
+    } catch { _ => Option.None }
+    let intact = try { let s = std.sys.Fs.lstat(part)?; s.kind is .File && s.len == offer.length } catch { _ => false }
+    let resumes = match earlier {
+        .Some(old) => intact && same_file(old, wanted) && old.done.all { n => n < whole },
+        .None => false,
+    }
+    if resumes { wanted.done = (earlier ?? empty_record(offer, plan)).done.clone() } else {
+        let Temporary { path, fd } = create_temporary(directory)?
+        let ready: Option<PawketError> = try { std.sys.Fs.truncate(fd, offer.length)?; std.sys.Fs.rename(path, part)?; Option.None } catch { e => Option.Some(storage_error(e)) }
+        std.sys.Fs.close_quiet(move fd)
+        if ready is .Some(e) { std.sys.Fs.remove(path) ?? (); fail e }
+    }
+    try {
+        write_record(lock, wanted)?
+        (std.sys.Fs.open(part, .ReadWriteNoFollow)?, wanted)
+    } catch { e => fail storage_error(e) }
+}
+
+/// Syncs the file, then records every part that was waiting before the sync: a part is never
+/// recorded before its bytes are on disk.
+priv fn checkpoint(store: PartStore) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(lock) = store.lock else { return }
+    let parts = store.state.with { mut s => s.pending.clone() }
+    if parts.len() == 0 { return }
+    std.sys.Fs.sync(store.file, .Ordered)?
+    let record = store.state.with { mut s => {
+        for n in parts { if !s.record.done.contains(n) { s.record.done.push(n) } }
+        s.pending.retain { n => !parts.contains(n) }
+        s.last_ns = std.sys.Clock.now()
+        s.record.clone()
+    } }
+    write_record(lock, record)?
+}
+
+/// Notes a finished part whose bytes are in the file. One worker at a time records them.
+priv fn part_finished(store: PartStore, index: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if store.lock is .None { return }
+    let now = std.sys.Clock.now()
+    let due = store.state.with { mut s => {
+        s.pending.push(index)
+        let ready = !s.syncing && (now - s.last_ns >= store.every_ns || s.pending.len() >= store.batch)
+        if ready { s.syncing = true }
+        ready
+    } }
+    if !due { return }
+    checkpoint(store) ?? ()
+    store.state.with { mut s => { s.syncing = false } }
+}
+
+/// Lets go of the store. `keep` leaves the part file and its record for a later try.
+priv fn close_store(move store: PartStore, keep: bool, done: bool) -> str needs { std.sys.Fs } {
+    let PartStore { path, file, record_path, lock, state, every_ns: _, batch: _ } = move store
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sys.Fs.close_quiet(move file)
+    if record_path.len > 0 && !keep { std.sys.Fs.remove(record_path) ?? () }
+    if !keep && !done { std.sys.Fs.remove(path) ?? () }
+    match move lock {
+        .Some(fd) => {
+            // Closing isn't enough: a program started just now may hold a copy for an instant.
+            std.sys.Fs.lock(fd, .Unlock) ?? ()
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => (),
+    }
+    path
+}
+
+@derive(Copy)
+priv struct TransferPart { index: u64, first: u64, last: u64 }
+
+priv fn part_length(p: TransferPart) -> u64 { p.last - p.first + 1 }
+
+/// What every worker of one save shares.
+priv struct PartsJob {
+    url: std.url.Url,
+    rule: LinkRule,
+    offer: TransferOffer,
+    plan: TransferPlan,
+    parts: Vec<TransferPart>,
+    /// The next entry of `parts` nobody has taken.
+    next: std.sync.Atomic<u64>,
+    /// Set when the save is over early: a part failed, or ranges were refused.
+    halt: std.sync.Atomic<bool>,
+    refused: std.sync.Atomic<bool>,
+    trouble: std.sync.Mutex<Option<PawketError>>,
+}
+
+priv fn worth_retrying(e: PawketError) -> bool {
+    match e {
+        PawketError.Network { .. } | PawketError.RateLimited => true,
+        PawketError.Http { status } => status == 408 || status >= 500,
+        _ => false,
+    }
+}
+
+const STOPPED: str = "the save was stopped"
+/// How often a save looks whether it should stop.
+const STOP_LOOK_NS: u64 = 50_000_000
+
+/// `(first, last, length)` from `Content-Range: bytes first-last/length`.
+priv fn content_range(raw: str) -> Option<(u64, u64, u64)> {
+    try {
+        let text = raw.trim()
+        if !text.starts_with("bytes ") { return Option.None }
+        let spec = text[6..text.len]
+        let slash = spec.find("/")?
+        let dash = spec[0..slash].find("-")?
+        Option.Some((
+            std.text.parse_u64(spec[0..dash].trim())?,
+            std.text.parse_u64(spec[dash + 1..slash].trim())?,
+            std.text.parse_u64(spec[slash + 1..spec.len].trim())?,
+        ))
+    } catch { _ => Option.None }
+}
+
+/// The part's answer from byte `done` on, or None when ranges can't be used after all.
+priv fn request_part(job: PartsJob, part: TransferPart, done: u64) -> Option<http.HttpStream> needs { Online } fails { PawketError } {
+    let first = part.first + done
+    let stream = open_once(job.url, Option.Some("bytes=$first-${part.last}"), transfer_if_range(job.offer))?
+    let status = stream.status()
+    if status == 206 {
+        let exact = content_range(stream.header("content-range") ?? "") == Option.Some((first, part.last, job.offer.length))
+        let stated = stated_length(stream) ?? (part.last - first + 1)
+        let same = same_or_unstated(job.offer.etag, stream.header("etag")) && same_or_unstated(job.offer.last_modified, stream.header("last-modified"))
+        if exact && stated == part.last - first + 1 && same { return Option.Some(move stream) }
+        http.HttpStream.close(move stream)
+        return Option.None
+    }
+    let location = stream.header("location")
+    let redirect = stream.is_redirect()
+    http.HttpStream.close(move stream)
+    if status == 200 { return Option.None }
+    if redirect {
+        // Parts follow no redirects. One to a place Pawket may not go is refused here; any other
+        // sends the save back to one stream, whose fetch checks every hop again.
+        if !link_allowed(job.rule, redirect_target(job.url, location, status)?) { fail PawketError.BlockedAddress }
+        return Option.None
+    }
+    if status == 429 { fail PawketError.RateLimited }
+    fail PawketError.Http { status }
+}
+
+/// Writes the answer into the part from byte `done` on. `done` only counts bytes in the file.
+priv fn write_part(job: PartsJob, store: PartStore, part: TransferPart, mut done: u64, mut stream: http.HttpStream, whole_file: bool, progress: Progress)
+    needs { Online, std.sys.Fs }
+    fails { PawketError } {
+    let length = part_length(part)
+    while done < length {
+        if progress.stopped() || job.halt.load(.Acquire) { fail PawketError.Storage { why: STOPPED } }
+        let chunk = try { stream.next_chunk()? } catch { e => fail network_error(e) }
+        let bytes = chunk ?? fail PawketError.Network { why: "the site stopped sending part of the file" }
+        let room = length - done
+        if bytes.len() > room && !whole_file {
+            fail PawketError.Network { why: "the site sent more than the part of the file it was asked for" }
+        }
+        let take = if bytes.len() > room { room } else { bytes.len() }
+        try { write_all_at(store.file, part.first + done, bytes[0..take])? } catch { e => fail storage_error(e) }
+        done += take
+        progress.add(take)
+    }
+}
+
+/// Fetches one part from byte `start` of it, trying again from where a failed try stopped. False
+/// means the server refused ranges.
+priv fn fetch_part(job: PartsJob, store: PartStore, part: TransferPart, start: u64, progress: Progress) -> bool
+    needs { Online, std.sys.Fs, std.tasks.Tasks }
+    fails { PawketError } {
+    let done = start
+    let tries = 0u64
+    loop {
+        let trouble: Option<PawketError> = try {
+            let answer = request_part(job, part, done)?
+            match move answer {
+                .None => return false,
+                .Some(stream) => {
+                    defer http.HttpStream.close(move stream)
+                    write_part(job, store, part, mut done, mut stream, false, progress)?
+                }
+            }
+            Option.None
+        } catch { e => Option.Some(e) }
+        let why = trouble ?? break
+        if tries >= job.plan.retries || !worth_retrying(why) { fail why }
+        std.tasks.sleep(std.time.nanos((job.plan.backoff_ms << tries) * 1_000_000)) ?? ()
+        tries += 1
+    }
+    part_finished(store, part.index)
+    true
+}
+
+/// One more connection's worth of work, with HTTPS of its own: that can't cross between tasks.
+priv fn part_worker(job: PartsJob, store: PartStore, progress: Progress) needs { Machine } {
+    provide { http.tls.Live } { work_through(job, store, progress) }
+}
+
+/// Takes parts until none are left. The first failure is kept and ends every worker.
+priv fn work_through(job: PartsJob, store: PartStore, progress: Progress) needs { Online, std.sys.Fs, std.tasks.Tasks } {
+    while !job.halt.load(.Acquire) {
+        let at = job.next.fetch_add(1, .AcqRel)
+        if at >= job.parts.len() { return }
+        take_part(job, store, job.parts[at], 0, progress)
+    }
+}
+
+priv fn take_part(job: PartsJob, store: PartStore, part: TransferPart, start: u64, progress: Progress) needs { Online, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        if !fetch_part(job, store, part, start, progress)? { job.refused.store(true, .Release); job.halt.store(true, .Release) }
+    } catch { e => note_trouble(job, e) }
+}
+
+priv fn note_trouble(job: PartsJob, e: PawketError) {
+    job.trouble.with { mut t => { if t is .None { t = Option.Some(e.clone()) } } }
+    job.halt.store(true, .Release)
+}
+
+/// How far the opening stream got alone, and whether it carries on.
+priv struct Lead { at: u64, open: bool }
+
+/// Reads the opening stream alone from the start of the file. After the probe, a stream fast
+/// enough goes on to the end; a slower one makes way for parts. A stream that breaks stops where
+/// it broke, so parts can fetch the rest.
+priv fn lead(job: PartsJob, store: PartStore, mut stream: http.HttpStream, progress: Progress) -> Lead
+    needs { Online, std.sys.Fs }
+    fails { PawketError } {
+    let started = std.sys.Clock.now()
+    let length = job.offer.length
+    let at = 0u64
+    let noted = 0u64
+    let alone = false
+    while at < length {
+        if progress.stopped() { fail PawketError.Storage { why: STOPPED } }
+        let ns = std.sys.Clock.now() - started
+        if !alone && (at >= job.plan.probe_bytes || ns >= job.plan.probe_ms * 1_000_000) {
+            // Bytes a second, kept clear of overflow: `at` is at most the probe's size plus a chunk.
+            let rate = at * 1000 / (ns / 1_000_000 + 1)
+            if rate < job.plan.one_stream_rate { return Lead { at, open: true } }
+            alone = true
+        }
+        let chunk: Option<Vec<u8>> = try { stream.next_chunk()? } catch { e => {
+            let why = network_error(e)
+            if !worth_retrying(why) { fail why }
+            Option.None
+        } }
+        let bytes = chunk ?? return Lead { at, open: false }
+        let take = if bytes.len() > length - at { length - at } else { bytes.len() }
+        try { write_all_at(store.file, at, bytes[0..take])? } catch { e => fail storage_error(e) }
+        at += take
+        progress.add(take)
+        let complete = if at == length { parts_in(length, job.plan.part_size) } else { at / job.plan.part_size }
+        while noted < complete { part_finished(store, noted); noted += 1 }
+    }
+    Lead { at, open: false }
+}
+
+/// Fills the store. False means the server can't be trusted with ranges for this file.
+priv fn in_parts(job: PartsJob, store: PartStore, mut stream: http.HttpStream, done: [u64], progress: Progress) -> bool
+    needs { Machine, http.Tls }
+    fails { PawketError } {
+    let first = if done.len == 0 { lead(job, store, mut stream, progress)? } else { Lead { at: 0, open: !done.any { n => n == 0 } } }
+    if first.at == job.offer.length { return true }
+    let from = first.at / job.plan.part_size
+    let start = first.at - from * job.plan.part_size
+    // The part the opening stream is in is this task's; the others take the rest.
+    job.next.store(if first.open || start > 0 { from + 1 } else { from }, .Release)
+    let helpers = if job.plan.parallel > 1 { job.plan.parallel - 1 } else { 0 }
+    let over = std.sync.WaitFlag.new()
+    scope {
+        // A connection that is still opening or waiting for bytes can't look at `stopped`, so a stop
+        // cancels this scope, which ends those waits.
+        let waits = std.tasks.scope_token()
+        let watch = fork {
+            while !over.wait_timeout(STOP_LOOK_NS) { if progress.stopped() { waits.cancel(); break } }
+        }
+        let rest = fork {
+            let _ = std.tasks.run_workers<()>(helpers, { _ => part_worker(job, store, progress) })
+        }
+        if first.open || start > 0 {
+            let part = job.parts[from]
+            let got = start
+            let finished = first.open && try {
+                write_part(job, store, part, mut got, mut stream, true, progress)?
+                true
+            } catch { e => { if !worth_retrying(e) { note_trouble(job, e) }; false } }
+            http.HttpStream.abort(mut stream)
+            if finished { part_finished(store, part.index) } else if !job.halt.load(.Acquire) { take_part(job, store, part, got, progress) }
+        }
+        work_through(job, store, progress)
+        std.tasks.Task.join_ok(move rest)
+        over.notify_all()
+        std.tasks.Task.join_ok(move watch)
+    }
+    if progress.stopped() { fail PawketError.Storage { why: STOPPED } }
+    if job.refused.load(.Acquire) { return false }
+    let trouble = job.trouble.with { mut t => std.mem.replace<Option<PawketError>>(mut t, Option.None) }
+    if trouble is .Some(e) { fail e }
+    try { std.sys.Fs.sync(store.file, .Ordered)? } catch { e => fail storage_error(e) }
+    true
+}
+
+priv fn one_stream(directory: str, mut stream: http.HttpStream, progress: Progress) -> TransferSaved needs { Online, std.sys.Fs } fails { PawketError } {
+    let length = stated_length(stream)
+    let Temporary { path, fd } = create_temporary(directory)?
+    let written: Result<u64, PawketError> = try {
+        let n = copy(mut stream, fd, progress)?
+        if n == 0 { fail PawketError.NotMedia }
+        if length is .Some(want) && want != n { fail PawketError.Network { why: "the site stopped sending part of the file" } }
+        try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail storage_error(e) }
+        Result.Ok(n)
+    } catch { e => Result.Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match written {
+        .Ok(bytes) => TransferSaved { path, bytes },
+        .Err(e) => { std.sys.Fs.remove(path) ?? (); fail e },
+    }
+}
+
+/// Saves an open answer's body into a temporary file, which the caller names or removes.
+/// `progress` may already count earlier files of the same save.
+pub fn transfer_save(move fetched: Fetched, rule: LinkRule, directory: str, plan: TransferPlan, progress: Progress) -> TransferSaved
+    needs { Machine, http.Tls }
+    fails { PawketError } {
+    let Fetched { url, stream } = move fetched
+    defer http.HttpStream.close(move stream)
+    let already = progress.written()
+    let offer = transfer_offer(stream, plan) ?? return one_stream(directory, mut stream, progress)?
+    let store = open_store(directory, url.text, offer, plan)?
+    let done = store.state.with { mut s => s.record.done.clone() }
+    let parts: Vec<TransferPart> = []
+    for i in 0..parts_in(offer.length, plan.part_size) {
+        let end = (i + 1) * plan.part_size
+        let part = TransferPart { index: i, first: i * plan.part_size, last: (if end < offer.length { end } else { offer.length }) - 1 }
+        if done.contains(i) { progress.add(part_length(part)) } else { parts.push(part) }
+    }
+    let length = offer.length
+    let job = PartsJob {
+        url: url.clone(), rule, offer, plan: plan.clone(), parts,
+        next: std.sync.Atomic.new(0u64), halt: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false),
+        trouble: std.sync.Mutex.new(Option.None),
+    }
+    let outcome: Result<bool, PawketError> = try { Result.Ok(in_parts(job, store, mut stream, done, progress)?) } catch { e => Result.Err(e) }
+    let _ = std.sync.Mutex.into_inner(move job.trouble)
+    match outcome {
+        .Ok(true) => TransferSaved { path: close_store(move store, false, true), bytes: length },
+        .Ok(false) => {
+            let _ = close_store(move store, false, false)
+            progress.set_written(already)
+            let Fetched { url: _, stream: again } = fetch_by(rule, url, Option.None)?
+            defer http.HttpStream.close(move again)
+            one_stream(directory, mut again, progress)?
+        },
+        .Err(e) => {
+            // Kept only when trying again later can help, with every finished part recorded.
+            let keep = store.lock is .Some(_) && worth_retrying(e) && try { checkpoint(store)?; true } catch { _ => false }
+            let _ = close_store(move store, keep, false)
+            fail e.clone()
+        },
+    }
+}

@@ -1,0 +1,156 @@
+/// What a saved file actually contains, measured with ffprobe.
+///
+/// Inspection reports what a site says about its media. After a save, agents need what arrived: the
+/// real duration, picture size and tracks. ffprobe ships beside FFmpeg, so Pawket uses the one next
+/// to its configured FFmpeg.
+namespace pawket_blood
+
+/// Reading a file's header is quick; a stuck ffprobe must not hold a save.
+const FACTS_PROBE_TIMEOUT_MS: u64 = 20_000
+/// ffprobe's JSON for one file is small; anything bigger is not trusted.
+const FACTS_MAX_PROBE_OUTPUT: u64 = 262_144
+
+/// The ffprobe beside `ffmpeg`, if there is one.
+pub fn facts_ffprobe_beside(ffmpeg: str) -> Option<str> needs { std.sys.Fs } {
+    let probe = match std.path.parent_view_in(.Posix, ffmpeg) {
+        .Some(folder) => if folder == "/" { "/ffprobe" } else { "$folder/ffprobe" },
+        .None => "ffprobe",
+    }
+    let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(probe)) ?? return Option.None
+    if about.kind is .File { Option.Some(probe) } else { Option.None }
+}
+
+/// Measure `file`, or None when ffprobe can't read it.
+pub fn facts_measure(ffprobe: str, file: str, progress: Progress) -> Option<FileFacts> needs { std.sys.Process, std.sys.Clock } {
+    let run = ToolRun {
+        program: ffprobe.clone(),
+        // Only the local file: a saved playlist must not send ffprobe online.
+        args: ["-v", "error", "-protocol_whitelist", "file", "-of", "json", "-show_entries",
+            "format=duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic", "--", file.clone()],
+        timeout_ms: FACTS_PROBE_TIMEOUT_MS,
+        max_out: FACTS_MAX_PROBE_OUTPUT,
+    }
+    let done = try { run_tool(run, progress)? } catch { _ => return Option.None }
+    if !done.ok { return Option.None }
+    facts_parse(done.out)
+}
+
+struct FactsStream { kind: Option<str>, codec: Option<str>, width: Option<u32>, height: Option<u32>, cover: bool }
+
+priv fn facts_u32(n: std.json.DocNode, key: str) -> Option<u32> fails { YtdlpOdd } {
+    let .Some(x) = ytdlp_json_u64(n, key)? else { return Option.None }
+    if x > 4294967295 { fail YtdlpOdd {} }
+    Option.Some(x.to_u32())
+}
+
+priv fn facts_read_stream(n: std.json.DocNode) -> FactsStream fails { YtdlpOdd } {
+    if !n.is_object() { fail YtdlpOdd {} }
+    let cover = false
+    if ytdlp_json_field(n, "disposition") is .Some(about) {
+        if !about.is_object() { fail YtdlpOdd {} }
+        cover = ytdlp_json_u64(about, "attached_pic")? == Option.Some(1)
+    }
+    FactsStream {
+        kind: ytdlp_json_str(n, "codec_type")?,
+        codec: ytdlp_json_str(n, "codec_name")?,
+        width: facts_u32(n, "width")?,
+        height: facts_u32(n, "height")?,
+        cover,
+    }
+}
+
+priv fn facts_read(n: std.json.DocNode) -> FileFacts fails { YtdlpOdd } {
+    if !n.is_object() { fail YtdlpOdd {} }
+    let facts = FileFacts {}
+    let pictured = false
+    if n.get("streams") is .Some(list) {
+        if !list.is_array() { fail YtdlpOdd {} }
+        let elems = list.elems()
+        while elems.next(list) is .Some(one) {
+            let s = facts_read_stream(one)?
+            // Cover art travels as a video stream; it is not the picture.
+            if s.kind == Option.Some("video") && !s.cover && !pictured {
+                pictured = true
+                facts.width = if s.width == Option.Some(0) { Option.None } else { s.width }
+                facts.height = if s.height == Option.Some(0) { Option.None } else { s.height }
+                facts.video_codec = s.codec.clone()
+            }
+            if s.kind == Option.Some("audio") && !facts.has_audio {
+                facts.has_audio = true
+                facts.audio_codec = s.codec.clone()
+            }
+        }
+    }
+    if ytdlp_json_field(n, "format") is .Some(container) {
+        if !container.is_object() { fail YtdlpOdd {} }
+        if ytdlp_json_str(container, "duration")? is .Some(text) {
+            let seconds = std.num.parse_f64(text) ?? 0.0
+            if std.f64.is_finite(seconds) && seconds > 0.0 { facts.duration_ms = Option.Some((seconds * 1000.0 + 0.5).to_u64()) }
+        }
+    }
+    facts
+}
+
+priv fn facts_parse(json: [u8]) -> Option<FileFacts> {
+    try {
+        let doc = std.json.Doc.parse_bytes(json)?
+        Option.Some(facts_read(doc.root())?)
+    } catch { _ => Option.None }
+}
+
+test "picture, sound and length are read" {
+    let facts = facts_parse(r#"{"streams":[
+        {"codec_type":"video","codec_name":"h264","width":1280,"height":720,"disposition":{"attached_pic":0}},
+        {"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":0}}],
+        "format":{"duration":"12.3456"}}"#)
+    assert facts == Option.Some(FileFacts {
+        duration_ms: Option.Some(12346),
+        width: Option.Some(1280),
+        height: Option.Some(720),
+        has_audio: true,
+        video_codec: Option.Some("h264"),
+        audio_codec: Option.Some("aac"),
+    })
+}
+
+test "cover art is not a picture and silence is stated" {
+    let song = facts_parse(r#"{"streams":[
+        {"codec_type":"audio","codec_name":"mp3"},
+        {"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,"disposition":{"attached_pic":1}}],
+        "format":{"duration":"200.0"}}"#) ?? FileFacts {}
+    assert song.width is .None && song.video_codec is .None && song.has_audio
+    assert song.duration_ms == Option.Some(200000)
+    let silent = facts_parse(r#"{"streams":[{"codec_type":"video","codec_name":"vp9","width":640,"height":360}],"format":{}}"#)
+    assert silent == Option.Some(FileFacts { width: Option.Some(640), height: Option.Some(360), video_codec: Option.Some("vp9") })
+}
+
+test "junk output is not a measurement" {
+    assert facts_parse("not json") is .None
+    assert facts_parse(r#"{"streams":null}"#) is .None
+    assert facts_parse(r#"{"streams":[{"width":"640"}]}"#) is .None
+    assert facts_parse(r#"{"streams":[],"format":{"duration":"N/A"}}"#) == Option.Some(FileFacts {})
+}
+
+test "a real file is measured when ffmpeg is installed" {
+    provide { std.sys.Host } {
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        for ffmpeg in ["/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            let .Some(ffprobe) = facts_ffprobe_beside(ffmpeg) else { continue }
+            let t = std.test.TempDir.with_prefix("pawket-facts")?
+            defer std.test.TempDir.close_quiet(move t)
+            let file = "${t.path()}/tone.mp4"
+            let made = try {
+                run_tool(ToolRun { program: ffmpeg.clone(), args: ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=2",
+                    "-f", "lavfi", "-i", "sine=duration=2", "-shortest", "-c:v", "mpeg4", "-c:a", "aac", file.clone()] }, progress)?.ok
+            } catch { _ => false }
+            assert made
+            let .Some(facts) = facts_measure(ffprobe, file, progress) else { assert false; return }
+            assert facts.width == Option.Some(320) && facts.height == Option.Some(240) && facts.has_audio
+            let ms = facts.duration_ms ?? 0
+            assert ms >= 1900 && ms <= 2100
+            assert facts_measure(ffprobe, "${t.path()}/missing.mp4", progress) is .None
+            return
+        }
+    }
+}

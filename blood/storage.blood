@@ -1,0 +1,266 @@
+/// Where files land: safe names, temporary files, and a last step that never replaces a file.
+namespace pawket_blood
+
+priv fn storage_error(e: std.sys.IoError) -> PawketError {
+    PawketError.Storage { why: e.kind.message() }
+}
+
+/// How the names of temporary files and folders start.
+pub const TEMPORARY: str = ".pawket-part-"
+/// How the names of a stream's files start, which a later save resumes.
+pub const STREAM: str = ".pawket-stream-"
+/// The most characters of a title in a file's name.
+const MAX_NAME_CHARS: u64 = 100
+
+/// A title with an ending that says what the file is, such as "frame 1500ms". A long title is cut
+/// short, so that the ending is always there.
+pub fn with_ending(title: str, ending: str) -> str {
+    let used = std.text.char_count(ending) + 1
+    let room = if used < MAX_NAME_CHARS { MAX_NAME_CHARS - used } else { 0 }
+    let out = ""
+    let taken = 0u64
+    for c in title.chars() {
+        if taken == room { break }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    "$out $ending"
+}
+
+pub fn safe_basename(title: str) -> str {
+    let out = ""
+    let taken = 0u64
+    let dash = false
+    let raw: [u8] = title
+    for i in 0..raw.len {
+        let n: u8 = raw[i]
+        if (n & 0xC0) == 0x80 { continue }
+        if taken == MAX_NAME_CHARS { break }
+        taken += 1
+        let plain = (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95
+        if plain {
+            if dash && out.len > 0 { out.push("-") }
+            dash = false
+            out.push(title[i..i + 1])
+        } else { dash = true }
+    }
+    if out.len == 0 { return "media" }
+    let upper = std.text.upper(out)
+    let numbered = upper.len == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.byte(3) >= 49 && upper.byte(3) <= 57
+    if numbered || upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" { return "media-$out" }
+    out
+}
+
+pub struct Temporary { pub path: str, pub fd: std.os.Fd }
+
+/// A new temporary file, with the usual permissions of a saved file: that is what it becomes.
+pub fn create_temporary(directory: str) -> Temporary needs { std.sys.Fs } fails { PawketError } {
+    try { std.sys.Fs.make_dir_all(directory)? } catch { e => fail storage_error(e) }
+    for _ in 0..64 {
+        let (pid, seed) = std.sys.Fs.temp_seed("pawket")
+        let path = "$directory/$TEMPORARY$pid-$seed"
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438)?
+            return Temporary { path, fd: move fd }
+        } catch { e => if !(e.kind is .Exists) { fail storage_error(e) } }
+    }
+    fail PawketError.Storage { why: "could not make a temporary file" }
+}
+
+/// A new folder in `directory` that only this user can open, for files only needed for a while.
+/// The caller removes it; one that a killed Pawket left goes a day later.
+pub fn temporary_folder(directory: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    try { std.sys.Fs.make_dir_all(directory)? } catch { e => fail storage_error(e) }
+    clear_abandoned(directory)
+    private_folder(directory, TEMPORARY)?
+}
+
+pub fn private_folder(directory: str, prefix: str) -> str needs { std.sys.Fs } fails { PawketError } {
+    for _ in 0..64 {
+        let (pid, seed) = std.sys.Fs.temp_seed("pawket")
+        let path = "$directory/$prefix$pid-$seed"
+        try { std.sys.Fs.create_dir_mode(path, 448)?; return path } catch { e => if !(e.kind is .Exists) { fail storage_error(e) } }
+    }
+    fail PawketError.Storage { why: "could not make a temporary folder" }
+}
+
+/// Removes the temporary files and folders that nobody has touched for a day. Up to 0.4.0, yt-dlp
+/// worked in folders with a name of their own.
+pub fn clear_abandoned(directory: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    for entry in std.sys.Fs.list(directory) ?? [] {
+        let ours = entry.name.starts_with(TEMPORARY) || entry.name.starts_with(STREAM) || entry.name.starts_with(".pawket-ytdlp-")
+        let path = "$directory/${entry.name}"
+        if !ours || !is_abandoned(path, now, 0) { continue }
+        // Neither of these follows a link: what it leads to isn't Pawket's.
+        let folder = try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { _ => continue }
+        if folder { std.sys.Fs.remove_tree(path) ?? () } else { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+/// Whether nothing at `path`, or anywhere in it, changed in the last day. Writing to a file
+/// doesn't change the time of the folder it is in.
+priv fn is_abandoned(path: str, now: std.time.Timestamp, depth: u64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    if now.ns <= stat.modified.ns || now.ns - stat.modified.ns <= DAY_NS { return false }
+    if !(stat.kind is .Dir) { return true }
+    if depth == 32 { return false }
+    let inside = std.sys.Fs.list(path) ?? return false
+    for entry in inside { if !is_abandoned("$path/${entry.name}", now, depth + 1) { return false } }
+    true
+}
+
+/// A temporary file with a name of its own, in place of one a stopped save left. That one is
+/// unlinked first: a program that outlived the save may still be writing to it.
+pub fn create_named(path: str) -> std.os.Fd needs { std.sys.Fs } fails { PawketError } {
+    std.sys.Fs.remove(path) ?? ()
+    try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438)? } catch { e => fail storage_error(e) }
+}
+
+/// The names a file with this title may get start with this and end in the extension.
+priv fn plain_extension(extension: str) -> str fails { PawketError } {
+    let out = ""
+    let raw: [u8] = extension
+    for i in 0..raw.len {
+        let n: u8 = raw[i]
+        if out.len < 8 && ((n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)) { out.push(extension[i..i + 1]) }
+    }
+    if out.len == 0 { fail PawketError.NotMedia }
+    out
+}
+
+priv fn numbered_name(base: str, n: u64, extension: str) -> str { if n == 0 { "$base.$extension" } else { "$base-$n.$extension" } }
+
+/// Hard-links `from` to `to`. False when something already has that name: unlike a rename, a hard
+/// link cannot replace a file, even in a race.
+priv fn link_new(from: str, to: str) -> bool needs { std.sys.Fs } fails { PawketError } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+        true
+    } catch { e => { if e.kind is .Exists { false } else { fail storage_error(e) } } }
+}
+
+/// Gives the finished file its name and returns its path. The caller still removes `temp`.
+pub fn commit_temporary(temp: str, directory: str, title: str, extension: str) -> str needs { std.sys.Fs } fails { PawketError } {
+    let base = safe_basename(title)
+    let ending = plain_extension(extension)?
+    for n in 0u64..1000 {
+        let path = "$directory/${numbered_name(base, n, ending)}"
+        if link_new(temp, path)? { return path }
+    }
+    fail PawketError.Storage { why: NAME_TAKEN }
+}
+
+const NAME_TAKEN: str = "Too many downloads already have this filename"
+
+/// Saves text as a new file, readable by everyone who can read the folder. `contents` is given the
+/// file's final name, so a document can state its own. Returns the path and the size.
+pub fn save_document(directory: str, title: str, extension: str, contents: |str| -> str) -> (str, u64)
+    needs { std.sys.Fs }
+    fails { PawketError } {
+    let base = safe_basename(title)
+    let ending = plain_extension(extension)?
+    for n in 0u64..1000 {
+        let name = numbered_name(base, n, ending)
+        let path = "$directory/$name"
+        if try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false } { continue }
+        let text = contents(name)
+        let Temporary { path: temp, fd } = create_temporary(directory)?
+        defer std.sys.Fs.remove(temp) ?? ()
+        let trouble: Option<PawketError> = try {
+            std.sys.Fs.write_all(fd, text)?
+            std.sys.Fs.sync(fd, .Ordered)?
+            Option.None
+        } catch { e => Option.Some(storage_error(e)) }
+        std.sys.Fs.close_quiet(move fd)
+        if trouble is .Some(e) { fail e.clone() }
+        // Taken since the look above: the text must state the next name.
+        if link_new(temp, path)? { return (path, text.len) }
+    }
+    fail PawketError.Storage { why: NAME_TAKEN }
+}
+
+test "names are safe on every system" {
+    assert safe_basename("My clip: part/2 — final") == "My-clip-part-2-final"
+    assert safe_basename("../../etc/passwd") == "etc-passwd"
+    assert safe_basename("con") == "media-con"
+    assert safe_basename("日本") == "media"
+    for title in ["../../secret", "C:\\Windows\\system32", "/etc/passwd", "🪲", "\0\r\n", "CON", "..."] {
+        let name = safe_basename(title)
+        assert !name.contains("/") && !name.contains("\\") && !name.contains(".") && name.len > 0 && name != "CON"
+    }
+}
+
+test "a long title leaves room for the ending" {
+    let long = ""
+    let accents = ""
+    for _ in 0..60 { long.push("word ") }
+    for _ in 0..300 { accents.push("é") }
+    for (ending, plain) in [("thumbnail", "thumbnail"), ("frame 1500ms", "frame-1500ms"), ("clip 604800000ms-604800001ms", "clip-604800000ms-604800001ms")] {
+        let name = safe_basename(with_ending(long, ending))
+        assert name.starts_with("word-word") && name.ends_with(plain) && name.len <= MAX_NAME_CHARS
+    }
+    // Letters of several bytes are counted as one, as in the name itself.
+    assert safe_basename(with_ending(accents, "frame 0ms")) == "frame-0ms"
+    assert with_ending("My talk", "frame 0ms") == "My talk frame 0ms"
+}
+
+test "a document states the name it was saved under" {
+    provide { std.sys.Host } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        for want in ["My-talk-ingest.json", "My-talk-ingest-1.json"] {
+            let (path, bytes) = save_document(folder, "My talk ingest", "json", { name => name.clone() })?
+            assert path == "$folder/$want" && std.sys.Fs.read_text(path)? == want && bytes == want.len
+        }
+        assert std.sys.Fs.list(folder)?.len() == 2
+    }
+}
+
+test "commits without replacing a file" {
+    provide { std.sys.Host } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let Temporary { path, fd } = create_temporary(folder)?
+        std.sys.Fs.write_all(fd, "new-media") ?? ()
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_atomic("$folder/clip.mp4", "original")?
+        let saved = commit_temporary(path, folder, "clip", "m/p.4")?
+        assert saved == "$folder/clip-1.mp4"
+        assert std.sys.Fs.read_text("$folder/clip.mp4")? == "original" && std.sys.Fs.read_text(saved)? == "new-media"
+        assert (std.sys.Fs.lstat(saved)?.mode & 511) == 420
+        let refused: Result<str, PawketError> = try commit_temporary(path, folder, "clip", "../")
+        assert refused is .Err(PawketError.NotMedia)
+    }
+}
+
+test "abandoned files and folders go, everything else stays, and no link is followed" {
+    provide { std.sys.Host } {
+        let folder = test_folder()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - DAY_NS - 60_000_000_000 } }
+        for name in [".pawket-part-file", ".pawket-stream-old.part", "talk.mp4"] {
+            std.sys.Fs.write_atomic("$folder/$name", "x")?
+            std.sys.Fs.set_times("$folder/$name", old, old)?
+        }
+        // Each holds one file, as old as the folder or still being written.
+        for (name, aged) in [(".pawket-part-killed", true), (".pawket-ytdlp-killed", true), (".pawket-part-busy", false), ("Holiday", true)] {
+            std.sys.Fs.make_dir_all("$folder/$name/deep")?
+            std.sys.Fs.write_atomic("$folder/$name/deep/talk.mp4", "x")?
+            if aged { std.sys.Fs.set_times("$folder/$name/deep/talk.mp4", old, old)? }
+            std.sys.Fs.set_times("$folder/$name/deep", old, old)?
+            std.sys.Fs.set_times("$folder/$name", old, old)?
+        }
+        std.sys.Fs.write_atomic("$folder/.pawket-part-new", "x")?
+        // One link is new; the other has not been touched for a day. Both lead to what isn't ours.
+        std.sys.Fs.symlink("$folder/Holiday", "$folder/.pawket-part-link")?
+        std.sys.Fs.symlink("$folder/Holiday", "$folder/.pawket-part-oldlink")?
+        std.sys.Fs.set_times_nofollow("$folder/.pawket-part-oldlink", old, old)?
+        clear_abandoned(folder)
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list(folder)? { left.push(e.name.clone()) }
+        left.sort()
+        assert left == [".pawket-part-busy", ".pawket-part-link", ".pawket-part-new", "Holiday", "talk.mp4"]
+        assert std.sys.Fs.read_text("$folder/Holiday/deep/talk.mp4")? == "x"
+    }
+}

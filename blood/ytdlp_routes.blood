@@ -1,0 +1,91 @@
+/// Public routes for sites whose main pages now need a login in yt-dlp, but whose own embeddable
+/// players still serve anonymous visitors. Vimeo's player does so only for some videos; for the
+/// others it wants a login.
+namespace pawket_blood
+
+const YTDLP_VIMEO_REFERER: str = "https://vimeo.com/"
+/// Vimeo IDs are numeric; unlisted videos add a short hex hash.
+const YTDLP_MIN_VIMEO_ID_DIGITS: u64 = 5
+const YTDLP_MAX_VIMEO_HASH_CHARS: u64 = 20
+
+/// The link to give yt-dlp, plus any extra arguments that route needs.
+pub struct YtdlpRoute { pub url: std.url.Url, pub args: Vec<str> }
+
+/// With a login (`signed_in`) a site's own page is the better route.
+pub fn ytdlp_public_route(url: std.url.Url, signed_in: bool) -> YtdlpRoute {
+    if !signed_in && ytdlp_vimeo_player(url) is .Some(player) {
+        return YtdlpRoute { url: player.clone(), args: ["--referer", YTDLP_VIMEO_REFERER] }
+    }
+    if ytdlp_is_vimeo_player(url) { return YtdlpRoute { url: url.clone(), args: ["--referer", YTDLP_VIMEO_REFERER] } }
+    YtdlpRoute { url: url.clone(), args: [] }
+}
+
+priv fn ytdlp_is_vimeo_player(url: std.url.Url) -> bool { std.text.ascii_lower_str(url.host) == "player.vimeo.com" }
+
+/// Vimeo paths that list several videos rather than one.
+priv fn ytdlp_vimeo_collection(segment: str) -> bool {
+    match segment { "showcase" | "album" | "user" | "ondemand" | "upload" => true, _ => false }
+}
+
+priv fn ytdlp_all_digits(text: str) -> bool {
+    let raw: [u8] = text
+    for b in raw { if b < 48 || b > 57 { return false } }
+    true
+}
+
+priv fn ytdlp_all_hex(text: str) -> bool {
+    let raw: [u8] = text
+    for b in raw { if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+
+/// `vimeo.com/<id>[/<hash>]` (also under channels and groups) becomes the public player link
+/// `player.vimeo.com/video/<id>[?h=<hash>]`.
+priv fn ytdlp_vimeo_player(url: std.url.Url) -> Option<std.url.Url> {
+    if !providers_host_matches(url.host, "vimeo.com") || ytdlp_is_vimeo_player(url) { return Option.None }
+    let segments: Vec<str> = []
+    for s in url.path.split("/") { if s.len > 0 { segments.push(s.clone()) } }
+    if segments.len() == 0 || ytdlp_vimeo_collection(segments[0]) { return Option.None }
+    let at = 0u64
+    while at < segments.len() && !(segments[at].len >= YTDLP_MIN_VIMEO_ID_DIGITS && ytdlp_all_digits(segments[at])) { at += 1 }
+    if at == segments.len() { return Option.None }
+    let hash = ""
+    if at + 1 < segments.len() && segments[at + 1].len <= YTDLP_MAX_VIMEO_HASH_CHARS && ytdlp_all_hex(segments[at + 1]) {
+        hash = segments[at + 1].clone()
+    } else {
+        hash = std.url.query_param(url.query.clone() ?? "", "h") ?? ""
+        if !ytdlp_all_hex(hash) { hash = "" }
+    }
+    let player = "https://player.vimeo.com/video/${segments[at]}"
+    if hash.len > 0 { player = "$player?h=$hash" }
+    try { Option.Some(std.url.parse(player)?) } catch { _ => Option.None }
+}
+
+test "a login keeps vimeo's own page" {
+    for link in ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"] {
+        assert ytdlp_public_route(std.url.parse(link)?, true).url.text == link
+    }
+}
+
+test "vimeo pages use the public player with a vimeo referer" {
+    for (input, expected) in [
+        ("https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"),
+        ("https://www.vimeo.com/76979871?share=copy", "https://player.vimeo.com/video/76979871"),
+        ("https://vimeo.com/76979871/1a2b3c4d5e", "https://player.vimeo.com/video/76979871?h=1a2b3c4d5e"),
+        ("https://vimeo.com/channels/staffpicks/76979871", "https://player.vimeo.com/video/76979871"),
+        ("https://vimeo.com/groups/shortfilms/videos/76979871", "https://player.vimeo.com/video/76979871"),
+        ("https://player.vimeo.com/video/76979871?h=abc123", "https://player.vimeo.com/video/76979871?h=abc123"),
+    ] {
+        let route = ytdlp_public_route(std.url.parse(input)?, false)
+        std.test.assert_msg(route.url.text == expected, input)
+        assert ytdlp_joined_words(route.args) == "--referer https://vimeo.com/"
+    }
+}
+
+test "collections, lookalikes and other sites are left alone" {
+    for input in ["https://vimeo.com/showcase/1234567", "https://vimeo.com/user1234567", "https://vimeo.com.evil.example/76979871",
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw"] {
+        let route = ytdlp_public_route(std.url.parse(input)?, false)
+        std.test.assert_msg(route.url.text == input && route.args.len() == 0, input)
+    }
+}

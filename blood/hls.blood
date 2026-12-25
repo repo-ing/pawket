@@ -1,0 +1,367 @@
+/// Pawket's own HLS engine: public, unencrypted or AES-128 streams that have ended, saved as one
+/// MP4, M4A or MP3.
+///
+/// - `hls_playlist` reads playlists and refuses DRM; `hls_source` picks what to save from them.
+/// - `hls_fetch` downloads the pieces side by side, over `hls_link`'s connections, which keep the
+///   public-HTTPS-only rules of every other download.
+/// - `hls_store` keeps each track's pieces in order in a file that a later save can carry on from.
+///   `hls_clock` (with `hls_ts` and `hls_mp4`) puts pieces from either side of a discontinuity on one
+///   timeline on the way in.
+/// - `hls_soundcloud` finds the stream behind a SoundCloud track's page.
+/// - `hls_join` has FFmpeg copy the streams into the finished file.
+///
+/// Whatever is beyond this engine ends in an error that sends the link to yt-dlp; see
+/// `hls_falls_back`.
+namespace pawket_blood
+
+pub const HLS_PROVIDER: str = "hls"
+/// The engine's format IDs are yt-dlp's with this in place of `ytdlp-`.
+priv const HLS_PREFIX: str = "hls-"
+priv const HLS_YTDLP_PREFIX: str = "ytdlp-"
+/// The best quality there is.
+pub const HLS_BEST: str = "hls-best"
+/// A 128 kbps MP3, encoded for speed.
+pub const HLS_QUICK_MP3: str = "hls-quick-mp3"
+
+priv const HLS_EXPIRED: str = "This stream’s links stopped working before the save finished. Copy a fresh link and save it again: Pawket carries on from where it stopped."
+priv const HLS_MISSING: str = "A piece of this stream is missing on the site, so Pawket can’t save it whole."
+
+/// Whether this engine lists and saves what `provider` finds.
+pub fn hls_is_provider(provider: str) -> bool { provider == HLS_PROVIDER || provider == HLS_SOUNDCLOUD }
+
+/// Whether a server's answer may be an HLS playlist, going by its type.
+pub fn hls_is_mime(mime: str) -> bool { mime.contains("mpegurl") || mime == "text/plain" }
+
+/// Whether yt-dlp may still manage what this engine failed at with `error`. A stream that is live or
+/// protected, a link outside Pawket's rules and a full disk are the same for both.
+pub fn hls_falls_back(error: PawketError) -> bool {
+    !(error is .SourceUnavailable { .. } || error is .InvalidUrl || error is .BlockedAddress || error is .ProxyUnsupported
+        || error is .Storage { .. } || error is .TooLarge { .. })
+}
+
+/// What to tell someone whose stream yt-dlp saved instead, and why.
+pub fn hls_fallback_note(reason: PawketError) -> str {
+    let why = match reason {
+        PawketError.Unsupported => "the stream uses an HLS feature it doesn’t have",
+        PawketError.ConverterUnavailable => "it needs FFmpeg",
+        PawketError.ConversionFailed => "FFmpeg couldn’t join the stream",
+        PawketError.FormatUnavailable => "it didn’t find that quality",
+        PawketError.NotMedia => "the link didn’t lead to a playlist it can read",
+        PawketError.CookiesUnavailable { .. } => "it doesn’t use login cookies",
+        PawketError.Http { status } => "the site answered it with an error ($status)",
+        _ => reason.code().replace("_", " "),
+    }
+    "Saved with yt-dlp, not Pawket’s own HLS engine: $why."
+}
+
+/// The same choice by yt-dlp's name, for handing a save over to it.
+pub fn hls_ytdlp_id(id: str) -> str { if id.starts_with(HLS_PREFIX) { "$HLS_YTDLP_PREFIX${id[HLS_PREFIX.len..]}" } else { id.clone() } }
+
+/// Whether a format ID spells out what this engine should save.
+pub fn hls_names_selection(id: str) -> bool { hls_plan(id) is .Some(_) }
+
+/// What a format ID asks for: the tracks to save, and a conversion to run on them afterwards.
+@derive(Eq, Show)
+priv struct HlsPlan { wanted: HlsWanted, post: Option<(Conversion, Option<u32>)> }
+
+/// Reads a format ID, by this engine's name for it or yt-dlp's.
+priv fn hls_plan(name: str) -> Option<HlsPlan> {
+    let id = hls_ytdlp_id(name)
+    if ytdlp_is_item(id) { return .None }
+    let post: Option<(Conversion, Option<u32>)> = .None
+    if ytdlp_plan(id, true)?.post is .Some(p) { post = .Some((p.conversion, p.kbps)) }
+    if !id.starts_with(HLS_YTDLP_PREFIX) { return .None }
+    let choice = id[HLS_YTDLP_PREFIX.len..].clone()
+    let cap: Option<u32> = .None
+    let at = std.text.find(choice, "p") ?? 0
+    if at > 0 { cap = hls_u32(choice[0..at]) }
+    let sound_only = choice.starts_with("audio") || choice == "quick-original"
+    let tracks = HlsTracks.Both
+    if post is .Some(made) {
+        if made.0 is .Mute { return .Some(HlsPlan { wanted: HlsWanted { tracks: HlsTracks.VideoOnly, cap }, post: .None }) }
+        if made.0.audio_format() is .Some(_) { sound_only = true }
+    }
+    if sound_only { tracks = HlsTracks.AudioOnly }
+    .Some(HlsPlan { wanted: HlsWanted { tracks, cap }, post })
+}
+
+/// Everything that asks sites for something, so that tests can answer in their place.
+priv shareable service HlsCrew {
+    fn look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo fails { PawketError };
+    fn load(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource fails { PawketError };
+    /// One worker's whole shift.
+    fn work(desk: HlsDesk);
+}
+
+/// Each task that opens links has its own HTTPS.
+priv layer HlsLiveCrew: HlsCrew needs { HlsOutside } {
+    fn look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo fails { PawketError } { hls_live_look(origin, abilities, progress)? }
+    fn load(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource fails { PawketError } { hls_live_load(origin, wanted, progress)? }
+    fn work(desk: HlsDesk) { hls_live_work(desk) }
+}
+
+/// What `HlsLiveCrew` may touch. `http.tls.Live` is started from it by each task.
+priv bundle HlsOutside = { http.HostLookup, LinkPolicy, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv fn hls_live_look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo needs { HlsOutside } fails { PawketError } {
+    provide { http.tls.Live, HlsLiveLine } { hls_look(origin, abilities, progress)? }
+}
+
+priv fn hls_live_load(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource needs { HlsOutside } fails { PawketError } {
+    provide { http.tls.Live, HlsLiveLine } { hls_load_once(origin, wanted, progress)? }
+}
+
+priv fn hls_live_work(desk: HlsDesk) needs { HlsOutside } { provide { http.tls.Live, HlsLiveLine } { hls_work(desk) } }
+
+priv fn hls_load_once(origin: HlsOrigin, wanted: HlsWanted, progress: Progress) -> HlsSource needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let halt = Shared.new_mutex(HlsHalt {})
+    defer Shared.release_mutex(move halt)
+    let pipe = hls_pipe(progress, halt)
+    let found = try hls_load(mut pipe, origin, wanted)
+    HlsLine.close(move pipe)
+    found?
+}
+
+/// Lists what can be saved from a link.
+pub fn hls_inspect(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo needs { Machine } fails { PawketError } {
+    provide { HlsLiveCrew } { HlsCrew.look(origin, abilities, progress)? }
+}
+
+priv fn hls_look(origin: HlsOrigin, abilities: YtdlpAbilities, progress: Progress) -> MediaInfo needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let halt = Shared.new_mutex(HlsHalt {})
+    defer Shared.release_mutex(move halt)
+    let pipe = hls_pipe(progress, halt)
+    let found = try hls_look_with(mut pipe, origin, abilities)
+    HlsLine.close(move pipe)
+    found?
+}
+
+priv fn hls_look_with(mut pipe: HlsPipe, origin: HlsOrigin, abilities: YtdlpAbilities) -> MediaInfo needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    match origin {
+        .Playlist { link } => hls_look_playlist(mut pipe, link, abilities)?,
+        .SoundCloud { link } => {
+            let page = hls_sc_read(mut pipe, link)?
+            let base = ytdlp_blank_format()
+            base.url = link.text.clone()
+            base.duration_ms = page.duration_ms
+            MediaInfo {
+                source_url: link.text.clone(), formats: hls_offers(base, [hls_sc_track(page)], abilities), title: page.title.clone(),
+                provider: HLS_SOUNDCLOUD, thumbnail_url: page.artwork.clone(),
+            }
+        },
+    }
+}
+
+/// The picker's choices for a stream, under this engine's names.
+priv fn hls_offers(base: MediaFormat, tracks: Vec<YtdlpTrack>, abilities: YtdlpAbilities) -> Vec<MediaFormat> {
+    let formats = ytdlp_single(base, tracks, abilities)
+    for format in mut formats {
+        if format.id.starts_with(HLS_YTDLP_PREFIX) { format.id = "$HLS_PREFIX${format.id[HLS_YTDLP_PREFIX.len..]}" }
+    }
+    formats
+}
+
+/// Reads the best quality's own playlist too, which is what says whether the stream has ended and
+/// how long it is.
+priv fn hls_look_playlist(mut pipe: HlsPipe, link: std.url.Url, abilities: YtdlpAbilities) -> MediaInfo needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let (url, text) = hls_read_playlist(mut pipe, link)?
+    let tracks: Vec<YtdlpTrack> = [YtdlpTrack { has_video: true }]
+    let media = if hls_is_master(text) {
+        let master = hls_master(text)?
+        let best = hls_choose(master, .None) ?? hls_best_audio(master) ?? fail PawketError.Unsupported
+        tracks = hls_listed(master)
+        let (found, own) = hls_read_playlist(mut pipe, hls_join(url, best.uri)?)?
+        hls_media(own, found)?
+    } else { hls_media(text, url)? }
+    let seconds = hls_track(media, "")?.seconds
+    let base = ytdlp_blank_format()
+    base.url = link.text.clone()
+    base.duration_ms = .Some(std.f64.round(seconds * 1000.0).to_u64())
+    MediaInfo { source_url: url.text.clone(), title: hls_title(url), formats: hls_offers(base, tracks, abilities), provider: HLS_PROVIDER }
+}
+
+/// A master playlist's streams, as the picker's choices are made from.
+priv fn hls_listed(master: HlsMaster) -> Vec<YtdlpTrack> {
+    let tracks: Vec<YtdlpTrack> = []
+    for variant in master.variants {
+        let alone = hls_audio_only(variant)
+        let has_audio: Option<bool> = .None
+        if variant.audio is .Some(_) { has_audio = .Some(true) } else if variant.codecs.len() > 0 { has_audio = .Some(hls_has_audio_codec(variant.codecs)) }
+        tracks.push(YtdlpTrack {
+            height: variant.height, has_video: !alone, audio_only: alone, has_audio,
+            // Streams that don't name their codec are H.264 in practice.
+            h264: variant.codecs.len() == 0 || variant.codecs.contains("avc"), extension: .Some(if alone { "m4a" } else { "mp4" }),
+        })
+    }
+    if master.audio.any({ r => r.uri is .Some(_) }) { tracks.push(YtdlpTrack { audio_only: true, has_audio: .Some(true), extension: .Some("m4a") }) }
+    tracks
+}
+
+/// What a save needs besides the stream.
+pub struct HlsJob { pub ffmpeg: str, pub directory: str }
+
+/// Why a save failed, and whether part of it is on disk for another try. yt-dlp would start from
+/// nothing, so such a save isn't handed to it.
+pub struct HlsFailure {
+    pub error: PawketError,
+    pub kept: bool = false,
+    /// The link led to a playlist at all.
+    pub found: bool = true,
+}
+
+/// Saves a stream into the job's folder: the file and its size. An empty `name` is filled in from
+/// the playlist's own.
+pub fn hls_save(job: HlsJob, origin: HlsOrigin, id: str, name: str, progress: Progress) -> (str, u64) needs { Machine } fails { HlsFailure } {
+    provide { HlsLiveCrew } { hls_save_with(job, origin, id, name, HLS_WAITS, progress)? }
+}
+
+/// Removes what stopped saves of this stream left in `directory`.
+pub fn hls_discard(directory: str, origin: HlsOrigin) needs { std.sys.Fs } { hls_discard_files(directory, hls_tag(origin)) }
+
+/// What one try at a save came to.
+priv enum HlsAttempt { Saved { path: str, bytes: u64 }, Changed, Failed { failure: HlsFailure } }
+
+priv fn hls_save_with(job: HlsJob, origin: HlsOrigin, id: str, name: str, waits: HlsWaits, progress: Progress) -> (str, u64)
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { HlsFailure } {
+    let plan = hls_plan(id) ?? fail HlsFailure { error: PawketError.FormatUnavailable }
+    if job.ffmpeg.len() == 0 || (job.ffmpeg.contains("/") && !(std.sys.Fs.exists(job.ffmpeg) ?? false)) {
+        fail HlsFailure { error: PawketError.ConverterUnavailable }
+    }
+    let changed = false
+    loop {
+        let source = try { HlsCrew.load(origin, plan.wanted, progress)? } catch { error => {
+            let found = !(error is .NotMedia)
+            fail HlsFailure { error, found }
+        } }
+        match hls_attempt(job, origin, plan, source, id, name, waits, progress) {
+            HlsAttempt.Saved { path, bytes } => return (path.clone(), bytes),
+            // Its files are gone, and the stream as it is now is saved instead.
+            HlsAttempt.Changed => { if changed { fail HlsFailure { error: PawketError.Unsupported } } },
+            HlsAttempt.Failed { failure } => fail failure.clone(),
+        }
+        changed = true
+    }
+}
+
+priv fn hls_attempt(job: HlsJob, origin: HlsOrigin, plan: HlsPlan, source: HlsSource, id: str, name: str, waits: HlsWaits, progress: Progress) -> HlsAttempt
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let stores = Vec.new_linear<HlsStore>()
+    let trouble: Option<HlsTrouble> = .None
+    try { hls_open_stores(job.directory, hls_tag(origin), source, mut stores)? } catch { error => { trouble = .Some(HlsTrouble.Failed { error }) } }
+    let saved: Option<(str, u64)> = .None
+    if trouble is .None {
+        // Sound is encoded as it is joined. The quick MP3 has a faster way of its own.
+        let quick = id.ends_with("quick-mp3")
+        let post = plan.post
+        let encode: Option<HlsOutput> = .None
+        if post is .Some(p) && p.0.audio_format() is .Some(_) && !quick {
+            encode = .Some(HlsOutput.Encoded { conversion: p.0, kbps: p.1 })
+            post = .None
+        }
+        match hls_fetch_and_join(job, origin, plan.wanted, source, mut stores, encode, waits, progress) {
+            // The stores go after this: a save killed while converting still has everything it fetched.
+            .Ok(joined) => try { saved = .Some(hls_finish(job, joined, post, quick, if name.len() == 0 { source.title } else { name }, progress)?) } catch { error => {
+                // A conversion that was stopped only says that it failed.
+                trouble = .Some(HlsTrouble.Failed { error: if progress.stopped() { PawketError.Storage { why: HLS_STOPPED } } else { error } })
+            } },
+            .Err(why) => { trouble = .Some(why.clone()) },
+        }
+    }
+    let begun = stores.view_linear().any({ s => hls_store_length(s) > 0 })
+    let kept = false
+    if trouble is .Some(.Failed { error }) { kept = begun && (hls_is_passing(error) || hls_is_refusal(error)) }
+    stores.drain_with({ move s => hls_store_close(move s, kept) })
+    if saved is .Some(done) { return HlsAttempt.Saved { path: done.0.clone(), bytes: done.1 } }
+    match trouble {
+        .Some(.Failed { error }) => {
+            let told = error.clone()
+            if kept && hls_is_refusal(error) {
+                let gone = error is .Http { status: 404 } || error is .Http { status: 410 }
+                told = PawketError.SourceUnavailable { why: if gone { HLS_MISSING } else { HLS_EXPIRED } }
+            }
+            HlsAttempt.Failed { failure: HlsFailure { error: told, kept } }
+        },
+        _ => HlsAttempt.Changed,
+    }
+}
+
+priv fn hls_open_stores(directory: str, tag: str, source: HlsSource, mut stores: Vec<HlsStore>) needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let uneven = source.tracks.any({ t => t.uneven })
+    for at in 0..source.tracks.len() {
+        let track = source.tracks[at].clone()
+        let clock = HlsClock { active: uneven, follows: at > 0 }
+        stores.push_linear(hls_store_open(directory, "$tag-${track.name}", hls_fingerprint(track), clock)?)
+    }
+}
+
+/// Fetches every track and joins them, both at once: the joined file, its size and its kind.
+priv fn hls_fetch_and_join(job: HlsJob, origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, encode: Option<HlsOutput>, waits: HlsWaits, progress: Progress) -> Result<(str, u64, HlsOutput), HlsTrouble>
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    let spliced: Vec<bool> = []
+    for at in 0..source.tracks.len() {
+        paths.push(stores[at].path.clone())
+        spliced.push(source.tracks[at].runs > 1)
+    }
+    let join = HlsJoinPlan {
+        ffmpeg: job.ffmpeg.clone(), directory: job.directory.clone(), name: hls_store_joined(stores[0]), paths, spliced,
+        wanted: wanted.tracks, expects_video: source.expects_video, encode: encode.clone(),
+    }
+    let news: std.sync.Channel<HlsNews> = std.sync.Channel.unbounded<HlsNews>()
+    defer std.sync.Channel.release(move news)
+    let broken = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move broken)
+    scope {
+        let joining = fork { hls_join_told(join, news, broken, progress) }
+        let trouble = hls_fetch_all(origin, wanted, source, mut stores, waits, progress, news, broken)
+        // Whichever went wrong first is the one to tell of.
+        let join_failed = broken.is_set()
+        if trouble is .Some(_) { std.tasks.scope_token().cancel() }
+        news.close()
+        let joined = std.tasks.Task.join_ok(move joining)
+        match joined {
+            .Ok(made) => {
+                if trouble is .None { .Ok((made.0.clone(), made.1, made.2.clone())) } else {
+                    std.sys.Fs.remove(made.0) ?? ()
+                    .Err((trouble ?? HlsTrouble.Changed).clone())
+                }
+            },
+            .Err(error) => {
+                if progress.stopped() { .Err(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
+                else if trouble is .Some(why) && !join_failed { .Err(why.clone()) }
+                else { .Err(HlsTrouble.Failed { error: error.clone() }) }
+            },
+        }
+    }
+}
+
+/// The join, which says at once when it fails so that nothing more is fetched for it.
+priv fn hls_join_told(join: HlsJoinPlan, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag, progress: Progress) -> Result<(str, u64, HlsOutput), PawketError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let done = try hls_join_live(join, news, progress)
+    if done is .Err(_) { broken.notify_all() }
+    done
+}
+
+/// Converts the joined file if asked to, and gives it its name.
+priv fn hls_finish(job: HlsJob, joined: (str, u64, HlsOutput), post: Option<(Conversion, Option<u32>)>, quick: bool, title: str, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
+    let file = joined.0.clone()
+    let bytes = joined.1
+    let extension = hls_output_extension(joined.2)
+    if post is .Some(p) {
+        progress.set_total(.None)
+        let effort: Option<u8> = if quick { .Some(7u8) } else { .None }
+        let made = try convert_run_with_effort(job.ffmpeg, file, .None, job.directory, p.0, p.1, effort, progress)
+        std.sys.Fs.remove(file) ?? ()
+        let (converted, size) = made?
+        file = converted
+        bytes = size
+        extension = p.0.extension()
+    }
+    progress.set_written(bytes)
+    progress.set_total(.Some(bytes))
+    let path = try commit_temporary(file, job.directory, title, extension)
+    std.sys.Fs.remove(file) ?? ()
+    (path?, bytes)
+}

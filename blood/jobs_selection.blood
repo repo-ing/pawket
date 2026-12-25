@@ -1,0 +1,226 @@
+/// Saved intentions contain neither signed media URLs nor HTTP inspection IDs.
+namespace pawket_blood
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Selection {
+    QuickMp3,
+    QuickOriginal,
+    Exact { provider: str, format: FormatIdentity, quick_mp3: bool = false },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FormatIdentity {
+    priv id: str,
+    /// yt-dlp's playlist IDs contain an index, but its URL is the entry page. Hashing that page
+    /// preserves entry identity even when a playlist moves.
+    priv source_hash: str,
+    priv audio_hash: Option<str>,
+    priv kind: MediaKind,
+    priv extension: str,
+    priv mime_type: str,
+    priv width: Option<u32>,
+    priv height: Option<u32>,
+    priv bitrate: Option<u64>,
+    priv has_audio: Option<bool>,
+    priv item: Option<u32>,
+    priv conversion: Option<Conversion>,
+    priv choice: Option<Choice>,
+}
+
+/// What follows the index in a yt-dlp playlist id: `mp3-128` of `ytdlp-item-2-mp3-128`.
+priv fn selection_playlist_suffix(provider: str, id: str) -> Option<str> {
+    if provider != "ytdlp" || !id.starts_with("ytdlp-item-") { return Option.None }
+    let start = "ytdlp-item-".len()
+    let at = start
+    while at < id.len() && std.text.is_ascii_digit(id.byte(at)) { at += 1 }
+    if at == start || at >= id.len() || id.byte(at) != '-' { return Option.None }
+    // An index past 32 bits is no index of ours.
+    let index = std.text.parse_u64(id[start..at]) ?? 4294967296
+    if index > 4294967295 { return Option.None }
+    Option.Some(id[at + 1..].clone())
+}
+
+pub fn FormatIdentity.of(provider: str, format: MediaFormat) -> FormatIdentity {
+    let suffix = selection_playlist_suffix(provider, format.id)
+    FormatIdentity {
+        id: match suffix { .Some(rest) => "ytdlp-item-*-$rest", .None => format.id.clone() },
+        source_hash: selection_hash(format.url),
+        audio_hash: match format.audio_source_url { .Some(url) => Option.Some(selection_hash(url)), .None => Option.None },
+        kind: format.kind,
+        extension: format.extension.clone(),
+        mime_type: format.mime_type.clone(),
+        width: format.width,
+        height: format.height,
+        bitrate: format.bitrate,
+        has_audio: format.has_audio,
+        item: if suffix is .Some(_) { Option.None } else { format.item },
+        conversion: format.conversion,
+        choice: format.choice.clone(),
+    }
+}
+
+pub fn Selection.capture(requested: Option<str>, info: MediaInfo, format: MediaFormat) -> Selection {
+    let asked = requested ?? ""
+    if asked == "quick-mp3" && format.id == "ytdlp-quick-mp3" { return Selection.QuickMp3 }
+    if asked == "quick-original" && format.id == "ytdlp-quick-original" { return Selection.QuickOriginal }
+    // Native audio shortcuts rename the selected ID to request fast encoding. Save the original
+    // identity, not that alias.
+    let quick_mp3 = asked == "quick-mp3" && format.id == "quick-mp3"
+    let identity = FormatIdentity.of(info.provider, format)
+    if quick_mp3 {
+        for candidate in info.formats {
+            let original = format.clone()
+            original.id = candidate.id.clone()
+            let of_candidate = FormatIdentity.of(info.provider, candidate)
+            if FormatIdentity.of(info.provider, original) == of_candidate {
+                identity = of_candidate
+                break
+            }
+        }
+    }
+    Selection.Exact { provider: info.provider.clone(), format: identity, quick_mp3 }
+}
+
+/// Inspect the original page on each retry. A changed or ambiguous choice requires the user to
+/// press Find and select again, never substitution.
+pub fn Selection.resolve(s: Selection, engine: Engine, source: str, progress: Progress) -> (MediaInfo, MediaFormat) needs { Machine } fails { PawketError } {
+    let _ = validate_url(source)?
+    match s {
+        .QuickMp3 => engine.audio_selection(source, false, progress)?,
+        .QuickOriginal => engine.audio_selection(source, true, progress)?,
+        .Exact { .. } => {
+            let info = engine.inspect(source, progress)?
+            let format = s.choose(info)?
+            (info, format)
+        },
+    }
+}
+
+pub fn Selection.choose(s: Selection, info: MediaInfo) -> MediaFormat fails { PawketError } {
+    match s {
+        .Exact { provider, format, quick_mp3 } => {
+            if info.provider != provider { fail PawketError.FormatUnavailable }
+            let found: Option<MediaFormat> = Option.None
+            for candidate in info.formats {
+                if FormatIdentity.of(provider, candidate) == format {
+                    if found is .Some(_) { fail PawketError.FormatUnavailable }
+                    found = Option.Some(candidate.clone())
+                }
+            }
+            let .Some(selected) = found else { fail PawketError.FormatUnavailable }
+            if quick_mp3 { selected.id = "quick-mp3" }
+            selected
+        },
+        _ => fail PawketError.FormatUnavailable,
+    }
+}
+
+priv fn selection_hash(value: str) -> str {
+    let raw: [u8] = value
+    server_hex(std.crypto.sha256(raw))
+}
+
+priv fn selection_test_media() -> MediaInfo {
+    MediaInfo {
+        source_url: "https://www.youtube.com/playlist?list=fixture",
+        title: "",
+        provider: "ytdlp",
+        formats: [MediaFormat {
+            id: "ytdlp-item-2-mp3-128", url: "https://www.youtube.com/watch?v=abcdefghijk", extension: "mp3", mime_type: "",
+            item: Option.Some(2), kind: MediaKind.Audio, conversion: Option.Some(Conversion.Mp3), bitrate: Option.Some(128000),
+        }],
+    }
+}
+
+priv fn selection_test_finds(saved: Selection, info: MediaInfo) -> bool {
+    try { let _ = saved.choose(info)?; true } catch { _ => false }
+}
+
+test "a reordered playlist follows entry identity, not its old index" {
+    let info = selection_test_media()
+    let saved = Selection.capture(Option.None, info, info.formats[0])
+    let wrong = info.formats[0].clone()
+    wrong.url = "https://www.youtube.com/watch?v=anotheritem"
+    info.formats[0].id = "ytdlp-item-7-mp3-128"
+    info.formats[0].item = Option.Some(7)
+    let moved = info.clone()
+    moved.formats = [wrong.clone(), info.formats[0].clone()]
+    let chosen = saved.choose(moved) ?? wrong.clone()
+    assert chosen.item == Option.Some(7)
+    moved.formats = [wrong]
+    assert !selection_test_finds(saved, moved)
+}
+
+test "a selection rejects a different provider, quality and media" {
+    let info = selection_test_media()
+    let saved = Selection.capture(Option.None, info, info.formats[0])
+    assert selection_test_finds(saved, info)
+    for change in 0u64..4 {
+        let changed = info.clone()
+        if change == 0 { changed.provider = "other" }
+        if change == 1 { changed.formats[0].bitrate = Option.Some(320000) }
+        if change == 2 { changed.formats[0].url.push("changed") }
+        if change == 3 { changed.formats.push(info.formats[0].clone()) }
+        assert !selection_test_finds(saved, changed)
+    }
+}
+
+test "native source order cannot silently select another media file" {
+    let info = selection_test_media()
+    info.provider = "html_media"
+    info.formats[0].id = "source-2"
+    info.formats[0].url = "https://cdn.example.com/signed.mp4?token=secret"
+    let saved = Selection.capture(Option.Some("plan_temporary_0"), info, info.formats[0])
+    let json = std.json.encode(saved)
+    assert !json.contains("token=secret") && !json.contains("cdn.example") && !json.contains("plan_temporary")
+    info.formats[0].url = "https://cdn.example.com/different.mp4?token=secret"
+    assert !selection_test_finds(saved, info)
+}
+
+test "quick shortcuts preserve intent instead of temporary result details" {
+    let info = selection_test_media()
+    info.formats[0].id = "ytdlp-quick-mp3"
+    assert Selection.capture(Option.Some("quick-mp3"), info, info.formats[0]) is .QuickMp3
+    info.formats[0].id = "ytdlp-quick-original"
+    assert Selection.capture(Option.Some("quick-original"), info, info.formats[0]) is .QuickOriginal
+}
+
+test "quick playlist and native shortcuts preserve the original item" {
+    let info = selection_test_media()
+    let saved = Selection.capture(Option.Some("quick-mp3"), info, info.formats[0])
+    info.formats[0].url = "https://www.youtube.com/watch?v=differentid"
+    // A quick playlist retry must not select the new first item.
+    assert !selection_test_finds(saved, info)
+
+    let native = selection_test_media()
+    native.provider = "html_media"
+    native.formats[0].id = "source-1-as-mp3-128"
+    let quick = native.formats[0].clone()
+    quick.id = "quick-mp3"
+    let kept = Selection.capture(Option.Some("quick-mp3"), native, quick)
+    assert (kept.choose(native) ?? selection_test_media().formats[0].clone()).id == "quick-mp3"
+    native.formats[0].url.push("changed")
+    assert !selection_test_finds(kept, native)
+}
+
+test "a selection's JSON matches the Rust version's" {
+    assert std.json.encode(Selection.QuickMp3) == "{\"kind\":\"quick_mp3\"}"
+    assert std.json.decode<Selection>("{\"kind\":\"quick_original\"}")? is .QuickOriginal
+    let info = selection_test_media()
+    let saved = Selection.capture(Option.None, info, info.formats[0])
+    let json = std.json.encode(saved)
+    assert json.starts_with("{\"kind\":\"exact\",\"provider\":\"ytdlp\",\"format\":{\"id\":\"ytdlp-item-*-mp3-128\",\"source_hash\":\"")
+    assert json.ends_with(",\"audio_hash\":null,\"kind\":\"audio\",\"extension\":\"mp3\",\"mime_type\":\"\",\"width\":null,\"height\":null,\"bitrate\":128000,\"has_audio\":null,\"item\":null,\"conversion\":\"mp3\",\"choice\":null},\"quick_mp3\":false}")
+    assert std.json.decode<Selection>(json)? == saved
+    // Older journals have no `quick_mp3`.
+    assert std.json.decode<Selection>(json.replace(",\"quick_mp3\":false", ""))? == saved
+}
+
+test "only a real index in a playlist id is replaced" {
+    assert (selection_playlist_suffix("ytdlp", "ytdlp-item-12-best") ?? "none") == "best"
+    for id in ["ytdlp-item-", "ytdlp-item-x-best", "ytdlp-item-12", "ytdlp-item--best", "ytdlp-item-99999999999-best", "ytdlp-item-99999999999999999999999-best", "ytdlp-best"] {
+        assert selection_playlist_suffix("ytdlp", id) is .None
+    }
+    assert selection_playlist_suffix("html_media", "ytdlp-item-12-best") is .None
+}

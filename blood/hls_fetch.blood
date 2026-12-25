@@ -1,0 +1,720 @@
+/// Fetching a save's pieces and handing them, in order, to their tracks' stores.
+///
+/// Several pieces download at once, each worker over a connection of its own. How many adapts: it
+/// starts at `HLS_MOST` and halves when the server says to slow down (429, 503). A line that turns
+/// out to be slow goes down to `HLS_FEW`, since every piece under way is lost when a save stops, and
+/// back up by half while that keeps raising the rate by a tenth or more.
+///
+/// What can go wrong with a piece, and what happens then:
+/// - It fails, is cut short or goes quiet: tried again, at first almost at once and then after
+///   longer and longer pauses.
+/// - It crawls while others don't: asked for once more over another connection, and whichever answer
+///   completes first is used.
+/// - It is refused (401, 403, 404, 410, or a web page instead of media): its link has likely run
+///   out, so the playlist is read again for new ones.
+///
+/// Pieces finish in any order. Those that finish early wait in memory, and no new piece of a track
+/// starts while `HLS_AHEAD` bytes of it are waiting.
+///
+/// Everyone has one job, so that nobody's waiting holds up the others, and they share an `HlsDesk`:
+/// - Workers fetch.
+/// - The director hands out pieces and passes on those that come.
+/// - The writer alone has the stores, and writes the pieces down in order.
+/// - The recorder flushes what is written and notes how far it goes.
+namespace pawket_blood
+
+/// Pieces at once: at most, and on a slow line. Separate sound is a fraction of the bytes and gets
+/// half as many.
+priv const HLS_MOST: u64 = 16
+priv const HLS_FEW: u64 = 8
+/// Bytes a second that make a line slow.
+priv const HLS_SLOW_LINE: f64 = 1_000_000.0
+/// The most memory set aside for a piece before its bytes come.
+priv const HLS_ROOM: u64 = 32 * 1_048_576
+/// Workers beyond that, for second tries of pieces that crawl.
+priv const HLS_SPARE: u64 = 4
+priv const HLS_RETRIES: u64 = 5
+/// The longest pause between tries, and the shortest after a server says it is too busy.
+priv const HLS_LONGEST_PAUSE_MS: u64 = 4000
+priv const HLS_BUSY_PAUSE_MS: u64 = 500
+/// Tries for a piece that is refused though its link is current: a server that means it says so
+/// every time.
+priv const HLS_REFUSALS: u64 = 2
+/// Times one piece may be refused with a link that has just been renewed.
+priv const HLS_RENEWALS: u64 = 3
+priv const HLS_AHEAD: u64 = 50_331_648
+priv const HLS_PIECE_LIMIT: u64 = 1_073_741_824
+priv const HLS_KEY_LIMIT: u64 = 1024
+/// A piece this many times slower than usual is asked for again.
+priv const HLS_CRAWL: f64 = 4.0
+
+/// How long to wait for what.
+@derive(Copy)
+priv struct HlsWaits {
+    /// Without a byte, before a request is given up.
+    idle_ms: u64,
+    /// Before the first retry; each later one waits three times as long. The first is quick, as a
+    /// dropped connection often says nothing about the next one.
+    backoff_ms: u64,
+    /// Before a piece may be called slow.
+    slow_ms: u64,
+}
+
+priv const HLS_WAITS: HlsWaits = HlsWaits { idle_ms: 10_000, backoff_ms: 50, slow_ms: 1000 }
+
+/// Why fetching stopped.
+priv enum HlsTrouble {
+    /// The stream isn't the one an earlier save began.
+    Changed,
+    Failed { error: PawketError },
+}
+
+/// One piece for a worker to fetch.
+@derive(Copy)
+priv struct HlsTicket { id: u64, track: u64, at: u64 }
+
+priv struct HlsDone { ticket: HlsTicket, outcome: Result<Vec<u8>, PawketError> }
+
+/// What the director hears.
+priv enum HlsHeard {
+    Done { done: HlsDone },
+    /// The writer has written so many bytes of a track down.
+    Kept { track: u64, bytes: u64 },
+    /// The writer can't go on.
+    Stop,
+}
+
+/// A piece on its way to the writer.
+priv struct HlsParcel { track: u64, at: u64, data: Vec<u8> }
+
+/// The request a worker is on: which job, since when, and how much of it has come.
+@derive(Copy)
+priv struct HlsMeter { job: u64 = 0, started: u64 = 0, received: u64 = 0 }
+
+priv struct HlsKnownKey { url: str, secret: [u8; 16] }
+
+/// What the workers and the director tell each other.
+priv struct HlsBoard {
+    /// Where each piece is now. Sites often sign their links for minutes, so a long save can outlive
+    /// them; the pasted link is then read again. `age` counts how often.
+    tracks: Vec<HlsTrack>,
+    age: u64 = 0,
+    keys: Vec<HlsKnownKey> = [],
+    /// Bytes a second of recent pieces, each over its one connection.
+    rates: Vec<f64> = [],
+    meters: Vec<HlsMeter>,
+    /// By track: bytes that have arrived, and how often a server said to slow down.
+    flow: Vec<u64>,
+    slow: Vec<u64>,
+    hired: u64 = 0,
+    /// Tickets nobody has answered yet, and how many workers have been called to take them.
+    open: u64 = 0,
+    called: u64 = 0,
+}
+
+/// What everyone on one save shares.
+priv struct HlsDesk {
+    origin: HlsOrigin,
+    wanted: HlsWanted,
+    waits: HlsWaits,
+    progress: Progress,
+    halt: Shared<Mutex<HlsHalt>>,
+    tickets: std.sync.Channel<HlsTicket>,
+    /// A worker takes tickets once it has been called. A new one is called only when all the others
+    /// are busy, so pieces go to connections that are open and up to speed.
+    calls: std.sync.Semaphore,
+    hands: u64,
+    results: std.sync.Channel<HlsHeard>,
+    parcels: std.sync.Channel<HlsParcel>,
+    /// By track: the latest state the recorder hasn't seen.
+    log: Mutex<Vec<Option<HlsRecord>>>,
+    finished: std.sync.WaitFlag,
+    board: Mutex<HlsBoard>,
+    /// Held while a key is fetched, and while the playlists are read again, so that each happens once
+    /// however many pieces need it.
+    key_turn: std.sync.Semaphore,
+    renewal_turn: std.sync.Semaphore,
+}
+
+priv fn hls_desk(origin: HlsOrigin, wanted: HlsWanted, tracks: Vec<HlsTrack>, hands: u64, waits: HlsWaits, progress: Progress) -> HlsDesk {
+    let meters: Vec<HlsMeter> = []
+    for _ in 0..hands { meters.push(HlsMeter {}) }
+    let flow: Vec<u64> = []
+    let log: Vec<Option<HlsRecord>> = []
+    for _ in tracks { flow.push(0); log.push(.None) }
+    let board = HlsBoard { tracks: tracks.clone(), meters, flow: flow.clone(), slow: flow }
+    HlsDesk {
+        origin: origin.clone(), wanted, waits, progress: progress.share(), halt: Shared.new_mutex(HlsHalt {}), tickets: std.sync.Channel.unbounded(), calls: std.sync.Semaphore.new(0), hands,
+        results: std.sync.Channel.unbounded(), parcels: std.sync.Channel.unbounded(), log: Mutex.new(move log), finished: std.sync.WaitFlag.new(), board: Mutex.new(move board), key_turn: std.sync.Semaphore.new(1), renewal_turn: std.sync.Semaphore.new(1),
+    }
+}
+
+priv fn hls_desk_close(move d: HlsDesk) {
+    let HlsDesk { progress, halt, tickets, results, parcels, log, finished, board, .. } = move d
+    let _ = Mutex.into_inner(move board)
+    let _ = Mutex.into_inner(move log)
+    std.sync.WaitFlag.close(move finished)
+    std.sync.Channel.release(move parcels)
+    std.sync.Channel.release(move tickets)
+    std.sync.Channel.release(move results)
+    Shared.release_mutex(move halt)
+    Progress.release(move progress)
+}
+
+// The workers' side.
+
+/// Fetches pieces until there are no more tickets.
+priv fn hls_work(desk: HlsDesk) needs { HlsLine, std.sys.Clock } {
+    desk.calls.acquire(1)
+    let me = desk.board.with { mut b => { b.hired += 1; b.hired - 1 } }
+    let pipe = hls_pipe(desk.progress, desk.halt)
+    loop {
+        let ticket = try { desk.tickets.recv()? } catch { _ => break }
+        pipe.job = ticket.id
+        let outcome: Result<Vec<u8>, PawketError> = try hls_fetch_piece(desk, mut pipe, me, ticket)
+        desk.board.with { mut b => { b.meters[me] = HlsMeter {} } }
+        let _ = desk.results.send(HlsHeard.Done { done: HlsDone { ticket, outcome } })
+    }
+    HlsLine.close(move pipe)
+}
+
+/// One piece, decrypted, however many tries it takes within reason.
+priv fn hls_fetch_piece(desk: HlsDesk, mut pipe: HlsPipe, me: u64, ticket: HlsTicket) -> Vec<u8> needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let tries: u64 = 0
+    let refusals: u64 = 0
+    let renewals: u64 = 0
+    let pause = desk.waits.backoff_ms
+    loop {
+        let (part, age) = desk.board.with { b => (b.tracks[ticket.track].parts[ticket.at].clone(), b.age) }
+        let error = try { return hls_fetch_part(desk, mut pipe, me, ticket, part)? } catch { e => e }
+        hls_check_stop(pipe)?
+        if hls_is_refusal(error) {
+            refusals += 1
+            if renewals < HLS_RENEWALS && hls_renew(desk, mut pipe, age)? {
+                renewals += 1
+                continue
+            }
+            if refusals >= HLS_REFUSALS { fail error }
+        } else if tries >= HLS_RETRIES || !hls_is_passing(error) { fail error }
+        let rest = pause
+        if error is .RateLimited || error is .Http { status: 503 } {
+            desk.board.with { mut b => { b.slow[ticket.track] += 1 } }
+            if rest < HLS_BUSY_PAUSE_MS { rest = HLS_BUSY_PAUSE_MS }
+        }
+        hls_rest(pipe, if rest > HLS_LONGEST_PAUSE_MS { HLS_LONGEST_PAUSE_MS } else { rest })?
+        tries += 1
+        pause *= 3
+    }
+}
+
+/// Waits, unless told to stop.
+priv fn hls_rest(pipe: HlsPipe, ms: u64) needs { std.sys.Clock } fails { PawketError } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        hls_check_stop(pipe)?
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        std.sys.Clock.sleep(std.time.nanos((if end - now < HLS_LOOK_NS { end - now } else { HLS_LOOK_NS })))
+    }
+}
+
+priv fn hls_fetch_part(desk: HlsDesk, mut pipe: HlsPipe, me: u64, ticket: HlsTicket, part: HlsPart) -> Vec<u8> needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let data = hls_read_part(desk, mut pipe, me, ticket, part)?
+    if part.key is .Some(key) {
+        // Some sites list a key ahead of an init section they never encrypt.
+        if !(hls_container(data) is .Some(.Mp4)) { hls_decrypt(hls_key(desk, mut pipe, key.url)?, key.iv, mut data)? }
+    }
+    if hls_container(data) is .None { fail PawketError.NotMedia }
+    data
+}
+
+/// One request. A server that ignores the range and sends the whole file has the wanted bytes cut
+/// out of it.
+priv fn hls_read_part(desk: HlsDesk, mut pipe: HlsPipe, me: u64, ticket: HlsTicket, part: HlsPart) -> Vec<u8> needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let started = std.sys.Clock.now()
+    desk.board.with { mut b => { b.meters[me] = HlsMeter { job: ticket.id, started, received: 0 } } }
+    let head = hls_ask(mut pipe, part.url, part.range)?.head
+    let skip: u64 = 0
+    let wanted: Option<u64> = .None
+    if part.range is .Some(range) {
+        let other = PawketError.Network { why: "the server sent other bytes than asked" }
+        let sent_from = if head.status == 206 { hls_range_start(head.content_range ?? "") ?? fail other } else { 0 }
+        if sent_from > range.0 { fail other }
+        skip = range.0 - sent_from
+        wanted = .Some(range.1 - range.0 + 1)
+    }
+    if (wanted ?? head.length ?? 0) > HLS_PIECE_LIMIT { fail PawketError.TooLarge { limit: HLS_PIECE_LIMIT } }
+    // Room for all of it at once, as far as the server can be believed.
+    let expected = wanted ?? head.length ?? 0
+    let data: Vec<u8> = Vec.with_capacity(if expected < HLS_ROOM { expected } else { HLS_ROOM })
+    let total: u64 = 0
+    loop {
+        if wanted is .Some(n) && data.len() == n { break }
+        let chunk = hls_await_more(mut pipe, desk.waits.idle_ms * 1_000_000)? ?? break
+        let came = chunk.len()
+        total += came
+        desk.board.with { mut b => {
+            b.flow[ticket.track] += came
+            b.meters[me].received = total
+        } }
+        let from = if skip < came { skip } else { came }
+        skip -= from
+        let to = came
+        if wanted is .Some(n) && to - from > n - data.len() { to = from + n - data.len() }
+        data.push_bytes(chunk.view_of()[from..to])
+        if data.len() > HLS_PIECE_LIMIT { fail PawketError.TooLarge { limit: HLS_PIECE_LIMIT } }
+    }
+    HlsLine.finish(mut pipe)
+    let whole = if wanted is .Some(n) { data.len() == n } else { total == (head.length ?? total) }
+    if !whole || data.len() == 0 { fail PawketError.Network { why: "a segment ended early" } }
+    let took = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+    let rate = total.to_f64() / (if took > 0.001 { took } else { 0.001 })
+    desk.board.with { mut b => {
+        b.rates.push(rate)
+        if b.rates.len() > 16 { let _ = b.rates.remove(0) ?? 0.0 }
+    } }
+    data
+}
+
+/// The first byte a `Content-Range` says was sent.
+priv fn hls_range_start(value: str) -> Option<u64> {
+    let text = value.trim()
+    if !text.starts_with("bytes") { return .None }
+    let rest = text[5..].trim_start()
+    let end = std.text.find(rest, "-") ?? rest.len
+    let first = std.text.parse_u64(rest[0..end]) ?? return .None
+    .Some(first)
+}
+
+priv fn hls_key(desk: HlsDesk, mut pipe: HlsPipe, url: std.url.Url) -> [u8; 16] needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    desk.key_turn.acquire(1)
+    defer desk.key_turn.release(1)
+    let known = desk.board.with { b => hls_known_key(b, url.text) }
+    if known is .Some(secret) { return secret }
+    let bytes = hls_read_small(mut pipe, url, HLS_KEY_LIMIT)?
+    // Anything else, a sign-in page for one, isn't a key.
+    if bytes.len() != 16 { fail PawketError.NotMedia }
+    let secret: [u8; 16] = [0; 16]
+    for at in 0..16 { secret[at] = bytes[at] }
+    desk.board.with { mut b => { b.keys.push(HlsKnownKey { url: url.text.clone(), secret }) } }
+    secret
+}
+
+priv fn hls_known_key(b: HlsBoard, url: str) -> Option<[u8; 16]> {
+    for key in b.keys { if key.url == url { return .Some(key.secret) } }
+    .None
+}
+
+/// Gets new links, unless there are some since `age`. False when they are the same as before.
+priv fn hls_renew(desk: HlsDesk, mut pipe: HlsPipe, age: u64) -> bool needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    desk.renewal_turn.acquire(1)
+    defer desk.renewal_turn.release(1)
+    hls_check_stop(pipe)?
+    if desk.board.with({ b => b.age }) != age { return true }
+    let source = hls_load(mut pipe, desk.origin, desk.wanted)?
+    let (same_shape, same) = desk.board.with { b => hls_compare(b.tracks, source.tracks) }
+    if !same_shape { fail PawketError.Network { why: "the stream changed while it was being saved" } }
+    if same { return false }
+    desk.board.with { mut b => {
+        b.tracks = source.tracks.clone()
+        b.age = age + 1
+    } }
+    true
+}
+
+/// Whether two readings of a playlist list the same pieces, and whether at the same links.
+priv fn hls_compare(a: Vec<HlsTrack>, b: Vec<HlsTrack>) -> (bool, bool) {
+    if a.len() != b.len() { return (false, false) }
+    let same = true
+    for at in 0..a.len() {
+        if !hls_same_shape(a[at], b[at]) { return (false, false) }
+        if a[at].parts != b[at].parts { same = false }
+    }
+    (true, same)
+}
+
+// The director's side.
+
+/// One track, as the director sees it.
+priv struct HlsLane {
+    /// Pieces in all, and those that haven't come yet.
+    count: u64,
+    missing: u64,
+    limiter: HlsLimiter,
+    /// The next piece to hand out.
+    next: u64,
+    here: Set<u64> = Set.new(),
+    /// Bytes that have come but aren't written down.
+    held: u64 = 0,
+    out: Vec<HlsTicket> = [],
+    slow: u64 = 0,
+}
+
+/// One track, as the writer sees it: the next piece to write down, and those that came before their
+/// turn.
+priv struct HlsShelf { due: u64, early: Map<u64, Vec<u8>> }
+
+/// How much of the save is done, for guessing its size.
+@derive(Copy)
+priv struct HlsTally { seconds: f64, saved_seconds: f64, saved_bytes: u64 }
+
+/// Counts what is saved, and guesses the whole size from its share.
+priv fn hls_count(progress: Progress, mut t: HlsTally, seconds: f64, bytes: u64) {
+    t.saved_seconds += seconds
+    t.saved_bytes += bytes
+    progress.set_written(t.saved_bytes)
+    let share = t.saved_seconds / t.seconds
+    let total: Option<u64> = .None
+    if share > 0.0 && share <= 1.0 { total = .Some(std.f64.round(t.saved_bytes.to_f64() / share).to_u64()) }
+    progress.set_total(total)
+}
+
+/// Fetches what the stores still need of `source`. The caller keeps the stores, to keep or remove
+/// their files. `news` hears of every piece written; `broken` says that joining them failed.
+priv fn hls_fetch_all(origin: HlsOrigin, wanted: HlsWanted, source: HlsSource, mut stores: Vec<HlsStore>, waits: HlsWaits, progress: Progress, news: std.sync.Channel<HlsNews>, broken: std.sync.WaitFlag) -> Option<HlsTrouble>
+    needs { HlsCrew, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let firsts: Vec<u64> = []
+    let files: Vec<(str, Option<str>)> = []
+    let left: u64 = 0
+    for at in 0..source.tracks.len() {
+        firsts.push(hls_store_next(stores[at]))
+        files.push((stores[at].path.clone(), stores[at].record.clone()))
+        left += source.tracks[at].pieces.len() - firsts[at]
+    }
+    let most = HLS_MOST + HLS_SPARE + (if source.tracks.len() > 1 { HLS_MOST / 2 } else { 0 })
+    let hands = if left == 0 { 1 } else if left < most { left } else { most }
+    let desk = hls_desk(origin, wanted, source.tracks, hands, waits, progress)
+    let trouble: Option<HlsTrouble> = .None
+    let recorded: Vec<u64> = []
+    scope {
+        let crew = fork { let _ = std.tasks.run_workers<()>(hands, { _ => HlsCrew.work(desk) }) }
+        let recorder = fork { hls_record(desk, files) }
+        let director = fork { hls_direct(desk, source, firsts, broken) }
+        trouble = hls_write_down(desk, source, mut stores, news)
+        if trouble is .Some(_) { let _ = desk.results.send(HlsHeard.Stop) }
+        let missing = std.tasks.Task.join_ok(move director)
+        // The writer's trouble (a full disk, say) explains the director's.
+        if trouble is .None { trouble = missing.clone() }
+        desk.tickets.close()
+        desk.calls.release(hands)
+        desk.finished.notify_all()
+        recorded = std.tasks.Task.join_ok(move recorder)
+        std.tasks.Task.join_ok(move crew)
+    }
+    for at in 0..recorded.len() { if recorded[at] > 0 { stores[at].recorded = recorded[at] } }
+    hls_desk_close(move desk)
+    trouble
+}
+
+/// Hands out pieces and passes on those that come, until every track is whole or something goes wrong.
+/// It never waits for the disk.
+priv fn hls_direct(desk: HlsDesk, source: HlsSource, firsts: Vec<u64>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Clock } {
+    let trouble = hls_direct_all(desk, source, firsts, broken)
+    // Whoever still fetches does so for nothing. The writer finishes what it has been given.
+    desk.halt.with_mutex { mut h => { h.all = true } }
+    desk.parcels.close()
+    trouble
+}
+
+priv fn hls_direct_all(desk: HlsDesk, source: HlsSource, firsts: Vec<u64>, broken: std.sync.WaitFlag) -> Option<HlsTrouble> needs { std.sys.Clock } {
+    let lanes: Vec<HlsLane> = []
+    for at in 0..source.tracks.len() {
+        let count = source.tracks[at].pieces.len()
+        lanes.push(HlsLane { count, missing: count - firsts[at], limiter: hls_limiter(if at == 0 { 1 } else { 2 }, std.sys.Clock.now()), next: firsts[at] })
+    }
+    let last_id: u64 = 0
+    let look_ns = if desk.waits.slow_ms * 250_000 < HLS_LOOK_NS { desk.waits.slow_ms * 250_000 } else { HLS_LOOK_NS }
+    let crawl_check: u64 = 0
+    loop {
+        if desk.progress.stopped() { return .Some(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
+        if broken.is_set() { return .Some(HlsTrouble.Failed { error: PawketError.ConversionFailed }) }
+        for at in 0..lanes.len() { hls_hand_out(desk, mut lanes[at], at, mut last_id) }
+        if !lanes.any({ lane => lane.missing > 0 }) { return .None }
+        if desk.results.recv_timeout(look_ns) is .Ok(heard) {
+            match move heard {
+                HlsHeard.Done { done } => {
+                    let trouble = hls_take_in(desk, mut lanes[done.ticket.track], move done)
+                    if trouble is .Some(error) { return .Some(HlsTrouble.Failed { error: error.clone() }) }
+                },
+                HlsHeard.Kept { track, bytes } => { lanes[track].held -= bytes },
+                // Whoever stopped the save says why.
+                HlsHeard.Stop => return .None,
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now - crawl_check >= desk.waits.slow_ms * 250_000 {
+            crawl_check = now
+            for at in 0..lanes.len() { hls_ask_again(desk, mut lanes[at], at, mut last_id, now) }
+        }
+        for at in 0..lanes.len() {
+            let (flow, slow) = desk.board.with { b => (b.flow[at], b.slow[at]) }
+            while lanes[at].slow < slow {
+                lanes[at].slow += 1
+                hls_slow_down(mut lanes[at].limiter)
+            }
+            hls_observe(mut lanes[at].limiter, flow, now)
+        }
+    }
+}
+
+/// Gives a piece to whoever is free, or to someone new.
+priv fn hls_give(desk: HlsDesk, ticket: HlsTicket) {
+    let more = desk.board.with { mut b => {
+        b.open += 1
+        let short = b.open > b.called && b.called < desk.hands
+        if short { b.called += 1 }
+        short
+    } }
+    let _ = desk.tickets.send(ticket)
+    if more { desk.calls.release(1) }
+}
+
+/// Writes pieces down in their order as they come, until there are no more.
+priv fn hls_write_down(desk: HlsDesk, source: HlsSource, mut stores: Vec<HlsStore>, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble> needs { std.sys.Fs, std.sys.Clock } {
+    let tally = HlsTally { seconds: 0.0, saved_seconds: 0.0, saved_bytes: 0 }
+    for track in source.tracks { tally.seconds += track.seconds }
+    let shelves: Vec<HlsShelf> = []
+    for at in 0..source.tracks.len() {
+        let first = hls_store_next(stores[at])
+        let seconds = 0.0
+        for n in 0..first { seconds += source.tracks[at].pieces[n].seconds }
+        hls_count(desk.progress, mut tally, seconds, hls_store_length(stores[at]))
+        shelves.push(HlsShelf { due: first, early: Map.new() })
+    }
+    let shifts = HlsShifts { known: [], closed: false }
+    loop {
+        // Every shift there is has been published once the first track is whole.
+        for at in 0..shelves.len() {
+            let trouble = hls_deliver(desk, source.tracks[at].pieces, mut shelves[at], mut stores[at], mut shifts, mut tally, at, news)
+            if trouble is .Some(why) { return move trouble }
+            if at == 0 && shelves[0].due == source.tracks[0].pieces.len() { shifts.closed = true }
+        }
+        let HlsParcel { track, at, data } = try { desk.parcels.recv()? } catch { _ => return .None }
+        shelves[track].early.insert(at, move data)
+    }
+}
+
+/// Writes down the pieces whose turn it is.
+priv fn hls_deliver(desk: HlsDesk, pieces: Vec<HlsPiece>, mut shelf: HlsShelf, mut store: HlsStore, mut shifts: HlsShifts, mut tally: HlsTally, track: u64, news: std.sync.Channel<HlsNews>) -> Option<HlsTrouble>
+    needs { std.sys.Fs, std.sys.Clock } {
+    while shelf.due < pieces.len() {
+        let piece = pieces[shelf.due]
+        // Sound follows the pictures: its place is known once theirs is.
+        if track > 0 && store.clock.active && !piece.is_init && !hls_shifts_settled(shifts, piece.run) { break }
+        let data = shelf.early.remove(shelf.due) ?? break
+        if desk.progress.stopped() { return .Some(HlsTrouble.Failed { error: PawketError.Storage { why: HLS_STOPPED } }) }
+        let bytes = data.len()
+        let kept = try { hls_store_add(mut store, mut shifts, move data, piece.is_init, piece.run)? } catch { e => return .Some(HlsTrouble.Failed { error: e }) }
+        if kept is .Changed { return .Some(HlsTrouble.Changed) }
+        shelf.due += 1
+        let _ = desk.results.send(HlsHeard.Kept { track, bytes })
+        let _ = news.send(HlsNews { track, length: hls_store_length(store), contents: store.state.contents, whole: shelf.due == pieces.len() })
+        if !piece.is_init {
+            let latest = store.resume_at.clone()
+            desk.log.with { mut l => { l[track] = move latest } }
+        }
+        hls_count(desk.progress, mut tally, piece.seconds, bytes)
+    }
+    .None
+}
+
+/// Records progress while pieces keep arriving, the latest there is each time. Gives back how many
+/// segments of each track the records on disk cover.
+priv fn hls_record(desk: HlsDesk, files: Vec<(str, Option<str>)>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let recorded: Vec<u64> = []
+    for _ in files { recorded.push(0) }
+    let wait = HLS_CHECKPOINT_NS
+    while !desk.finished.wait_timeout(wait) {
+        let started = std.sys.Clock.now()
+        for at in 0..files.len() {
+            let .Some(record) = files[at].1 else { continue }
+            let latest = desk.log.with { mut l => l[at].take() }
+            let .Some(state) = latest else { continue }
+            // A failure only means less to carry on from.
+            if try { hls_record_once(files[at].0, record, state)?; true } catch { _ => false } { recorded[at] = state.done }
+        }
+        let took = (std.sys.Clock.now() - started) * HLS_CHECKPOINT_SHARE
+        wait = if took > HLS_CHECKPOINT_NS { took } else { HLS_CHECKPOINT_NS }
+    }
+    recorded
+}
+
+/// With a descriptor of its own, since the writer is busy with the store's.
+priv fn hls_record_once(path: str, record: str, state: HlsRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    hls_write_record(fd, record, state)?
+}
+
+/// Gives the workers as many pieces of a track as it may have under way.
+priv fn hls_hand_out(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id: u64) {
+    while lane.next < lane.count && lane.held < HLS_AHEAD && hls_under_way(lane) < lane.limiter.current {
+        last_id += 1
+        let ticket = HlsTicket { id: last_id, track, at: lane.next }
+        lane.out.push(ticket)
+        hls_give(desk, ticket)
+        lane.next += 1
+    }
+}
+
+/// Pieces being fetched, however many workers are on each.
+priv fn hls_under_way(lane: HlsLane) -> u64 {
+    let count: u64 = 0
+    for n in 0..lane.out.len() {
+        let at = lane.out[n].at
+        if !lane.out.view_of()[0..n].any({ earlier => earlier.at == at }) { count += 1 }
+    }
+    count
+}
+
+/// Takes in what a worker brought. An error counts only when nobody else is on that piece.
+priv fn hls_take_in(desk: HlsDesk, mut lane: HlsLane, move done: HlsDone) -> Option<PawketError> {
+    let HlsDone { ticket, outcome } = move done
+    desk.board.with { mut b => { b.open -= 1 } }
+    lane.out.retain({ t => t.id != ticket.id })
+    // Its twin was faster.
+    if lane.here.contains(ticket.at) { return .None }
+    let rivals: Vec<u64> = []
+    for t in lane.out { if t.at == ticket.at { rivals.push(t.id) } }
+    match move outcome {
+        .Ok(data) => {
+            lane.held += data.len()
+            lane.missing -= 1
+            lane.here.insert(ticket.at)
+            let _ = desk.parcels.send(HlsParcel { track: ticket.track, at: ticket.at, data })
+            if rivals.len() > 0 { desk.halt.with_mutex { mut h => { for id in rivals { h.jobs.push(id) } } } }
+            .None
+        },
+        .Err(error) => if rivals.len() > 0 { Option<PawketError>.None } else { .Some(move error) },
+    }
+}
+
+/// Asks once more for pieces that come far slower than recent ones did.
+priv fn hls_ask_again(desk: HlsDesk, mut lane: HlsLane, track: u64, mut last_id: u64, now: u64) {
+    let (meters, usual) = desk.board.with { b => (b.meters.clone(), hls_usual_rate(b.rates)) }
+    let .Some(rate) = usual else { return }
+    let again: Vec<u64> = []
+    for ticket in lane.out {
+        // Two are enough, and a piece that is here needs none: its other request is being let go.
+        if lane.here.contains(ticket.at) || lane.out.count({ t => t.at == ticket.at }) > 1 { continue }
+        for meter in meters {
+            if meter.job == ticket.id && hls_crawls(meter, rate, now, desk.waits.slow_ms) { again.push(ticket.at) }
+        }
+    }
+    for at in again {
+        last_id += 1
+        let ticket = HlsTicket { id: last_id, track, at }
+        lane.out.push(ticket)
+        hls_give(desk, ticket)
+    }
+}
+
+priv fn hls_crawls(meter: HlsMeter, usual: f64, now: u64, slow_ms: u64) -> bool {
+    if now < meter.started + slow_ms * 1_000_000 { return false }
+    let rate = meter.received.to_f64() / ((now - meter.started).to_f64() / 1_000_000_000.0)
+    rate * HLS_CRAWL < usual
+}
+
+/// The middle one of the recent rates, once there are a few.
+priv fn hls_usual_rate(rates: Vec<f64>) -> Option<f64> {
+    if rates.len() < 3 { return .None }
+    let sorted = rates.clone()
+    sorted.sort()
+    .Some(sorted[sorted.len() / 2])
+}
+
+/// How many pieces download at once (see the top of this file).
+@derive(Copy)
+priv struct HlsLimiter { current: u64, few: u64, most: u64, slow_line: f64, best: f64 = 0.0, growing: bool = true, since: u64, seen: u64 = 0 }
+
+/// For a track that gets one part in `share` of the usual connections.
+priv fn hls_limiter(share: u64, now: u64) -> HlsLimiter {
+    HlsLimiter { current: HLS_MOST / share, few: HLS_FEW / share, most: HLS_MOST / share, slow_line: HLS_SLOW_LINE / share.to_f64(), since: now }
+}
+
+/// `total` bytes have arrived so far.
+priv fn hls_observe(mut l: HlsLimiter, total: u64, now: u64) {
+    let elapsed = (now - l.since).to_f64() / 1_000_000_000.0
+    if elapsed < 0.5 { return }
+    let rate = (if total > l.seen { total - l.seen } else { 0 }).to_f64() / elapsed
+    l.since = now
+    l.seen = total
+    // A server that is slow to answer says nothing about the line.
+    if total == 0 { return }
+    if l.best == 0.0 {
+        if rate < l.slow_line && l.current > l.few { l.current = l.few }
+    } else if l.growing {
+        l.growing = rate > l.best * 1.1 && l.current < l.most
+        if l.growing {
+            l.current += l.current / 2
+            if l.current > l.most { l.current = l.most }
+        }
+    }
+    if rate > l.best { l.best = rate }
+}
+
+priv fn hls_slow_down(mut l: HlsLimiter) {
+    l.current = if l.current > 1 { l.current / 2 } else { 1 }
+    l.growing = false
+}
+
+/// Failures that pass: the network's, and a server too busy to answer.
+priv fn hls_is_passing(error: PawketError) -> bool {
+    match error {
+        PawketError.Network { .. } | PawketError.RateLimited => true,
+        PawketError.Http { status } => status == 408 || status == 425 || status >= 500,
+        _ => false,
+    }
+}
+
+/// Answers a server gives to a link that has run out.
+priv fn hls_is_refusal(error: PawketError) -> bool {
+    match error {
+        PawketError.Http { status } => status == 400 || status == 401 || status == 403 || status == 404 || status == 410,
+        PawketError.NotMedia => true,
+        _ => false,
+    }
+}
+
+test "hls fetch: concurrency starts high and halves when told" {
+    let l = hls_limiter(1, 0)
+    assert l.current == 16
+    hls_observe(mut l, 10_000_000, 1_000_000_000)
+    assert l.current == 16
+    hls_observe(mut l, 30_000_000, 2_000_000_000)
+    assert l.current == 16
+    hls_slow_down(mut l)
+    assert l.current == 8
+    hls_observe(mut l, 170_000_000, 3_000_000_000)
+    assert l.current == 8
+    for _ in 0..5 { hls_slow_down(mut l) }
+    assert l.current == 1
+}
+
+test "hls fetch: a slow line gets fewer and more only while they help" {
+    let l = hls_limiter(1, 0)
+    // Nothing yet: the server is thinking.
+    hls_observe(mut l, 0, 1_000_000_000)
+    assert l.current == 16
+    hls_observe(mut l, 400_000, 2_000_000_000)
+    assert l.current == 8
+    hls_observe(mut l, 1_000_000, 3_000_000_000)
+    assert l.current == 12
+    hls_observe(mut l, 1_600_000, 4_000_000_000)
+    assert l.current == 12
+    hls_observe(mut l, 9_000_000, 5_000_000_000)
+    assert l.current == 12
+    // Told to slow down before anything came: a slow line doesn't raise it again.
+    let told = hls_limiter(2, 0)
+    assert told.current == 8
+    for _ in 0..2 { hls_slow_down(mut told) }
+    hls_observe(mut told, 100_000, 1_000_000_000)
+    assert told.current == 2
+}
+
+test "hls fetch: the start of a sent range is read" {
+    assert hls_range_start("bytes 5-9/20") == .Some(5)
+    assert hls_range_start(" bytes  0-9/*") == .Some(0)
+    assert hls_range_start("items 5-9/20") is .None
+    assert hls_range_start("bytes */20") is .None
+}

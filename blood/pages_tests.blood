@@ -1,0 +1,128 @@
+/// Tests for pages.blood: what Pawket makes of whole pages.
+namespace pawket_blood
+
+priv fn pages_at(link: str, page: str) -> MediaInfo fails { PawketError, std.Malformed } { pages_parse_html(std.url.parse(link)?, page)? }
+
+test "a link's title leaves out its media extension" {
+    for pair in [
+        ("media/trailer-480p.mp4", "trailer-480p"), ("CLIP.MP3?download=1", "CLIP"), ("a.b.webm", "a.b"),
+        // Not a media extension, so part of the name.
+        ("episode-1.5", "episode-1.5"), ("post.html", "post.html"), (".mp4", ".mp4"), ("", "media"),
+    ] {
+        std.test.assert_msg(title_from_url(std.url.parse("https://example.com/${pair.0}")?) == pair.1, pair.0)
+    }
+    assert parse_name_from_url(std.url.parse("https://example.com/a/clip.mp4?x=/y")?) == "clip.mp4"
+    assert parse_name_from_url(std.url.parse("https://example.com/a/b//")?) == "b"
+    assert parse_name_from_url(std.url.parse("https://example.com")?) == "media"
+}
+
+test "parses explicit media and leaves out repeats" {
+    let info = pages_at("https://example.com/post/1", r#"<title> A video </title><meta property="og:title" content="Clip &amp; Music">
+        <meta property="og:video" content="https://cdn.example.com/clip.mp4">
+        <video><source src="https://cdn.example.com/clip.mp4" type="video/mp4">
+        <source src="/clip.webm" type="video/webm"></video>
+        <audio src="/track.mp3"></audio>"#)?
+    assert info.title == "Clip & Music"
+    assert info.formats.len() == 3
+    assert info.formats[1].url == "https://example.com/clip.webm"
+    assert info.formats[2].kind == MediaKind.Audio
+    assert info.formats[0].id == "source-1"
+    assert info.provider == "html_media"
+}
+
+priv fn pages_picture(head: str, body: str) -> Option<str> fails { PawketError, std.Malformed } {
+    let info = pages_at("https://example.com/watch/1", "<head>$head</head><body><video src=\"/a.mp4\"></video>$body</body>")?
+    info.thumbnail_url.clone()
+}
+
+test "finds the page's picture and refuses private ones" {
+    assert pages_picture(r#"<meta property="og:image" content="/still.jpg">"#, "")? == Option.Some("https://example.com/still.jpg")
+    assert pages_picture("", r#"<video poster="https://cdn.example.com/p.png" src="/b.mp4"></video>"#)? == Option.Some("https://cdn.example.com/p.png")
+    assert pages_picture(r#"<meta property="og:image" content="https://127.0.0.1/a.jpg">"#, "")? is .None
+    assert pages_picture(r#"<meta property="og:image" content="http://example.com/a.jpg">"#, "")? is .None
+    assert pages_picture("", "")? is .None
+}
+
+test "lists caption tracks a page links" {
+    let tracks = pages_at("https://example.com/talk", r#"<video src="/talk.mp4">
+        <track kind="captions" src="/en.vtt" srclang="en" label="English">
+        <track src="fr.vtt" srclang="fr">
+        <track kind="chapters" src="/chapters.vtt" srclang="en">
+        <track kind="subtitles" src="https://10.0.0.1/de.vtt" srclang="de">
+        <track kind="subtitles" src="/x.vtt" srclang="bad lang">
+        <track kind="subtitles" src="/main.vtt" srclang="es" default></video>"#)?.captions
+    let found = ""
+    for t in tracks { found.push("${t.lang} ${t.url ?? "none"}\n") }
+    std.test.assert_msg(found == "es https://example.com/main.vtt\nen https://example.com/en.vtt\nfr https://example.com/fr.vtt\nund https://example.com/x.vtt\n", found)
+    assert tracks[1].label == Option.Some("English")
+}
+
+test "keeps quality labels the page states" {
+    let info = pages_at("https://example.com/a", r#"<video>
+        <source src="/a.240p.webm" type="video/webm" data-shorttitle="VP9 240P" data-width="426" data-height="240">
+        <source src="/a.1080p.webm" type="video/webm" data-height="nope"></video>"#)?
+    assert info.formats[0].label == Option.Some("VP9 240P")
+    assert info.formats[0].width == Option.Some(426) && info.formats[0].height == Option.Some(240)
+    assert info.formats[1].label is .None
+    assert info.formats[1].height is .None
+}
+
+/// Whether Pawket finds nothing to save on a page.
+priv fn pages_empty(page: str) -> bool {
+    try { let _ = pages_at("https://example.com/a", page)?; false } catch {
+        PawketError.Unsupported => true,
+        _ => false,
+    }
+}
+
+test "refuses private embeds and does not put a picture in their place" {
+    assert pages_empty(r#"<meta property="og:image" content="https://cdn.example.com/image.jpg">
+        <video src="https://127.0.0.1/a.mp4"></video>
+        <video src="http://example.com/a.mp4"></video>
+        <video src="blob:abc"></video><video src="/stream.m3u8"></video>"#)
+}
+
+test "a web page's content type can't pass as MP4" {
+    let url = std.url.parse("https://example.com/a.mp4")?
+    assert direct_format(url, "text/html", Option.None) is .None
+    assert direct_format(url, "application/octet-stream", Option.Some(20)) is .Some(_)
+}
+
+test "a MIME type supports links without an ending and keeps the kind" {
+    let url = std.url.parse("https://cdn.example.com/download?id=1")?
+    let format = direct_format(url, "audio/mp4", Option.None) ?? fail PawketError.Unsupported
+    assert format.kind == MediaKind.Audio
+    assert format.extension == "m4a"
+    assert direct_format(url, "application/octet-stream", Option.None) is .None
+}
+
+test "application/ogg is audio unless the link names Ogg video" {
+    // Wikimedia serves every .ogg as application/ogg, the registered type.
+    let audio = std.url.parse("https://upload.wikimedia.org/a/Example.ogg?utm_source=x")?
+    let format = direct_format(audio, "application/ogg", Option.Some(104_793)) ?? fail PawketError.Unsupported
+    assert format.kind == MediaKind.Audio && format.extension == "ogg"
+    assert format.mime_type == "audio/ogg"
+    let video = direct_format(std.url.parse("https://upload.wikimedia.org/a/Clip.ogv")?, "application/ogg", Option.None) ?? fail PawketError.Unsupported
+    assert video.kind == MediaKind.Video && video.extension == "ogv"
+    // The declared type still decides; a web page named .ogg is not audio.
+    assert direct_format(audio, "text/html", Option.None) is .None
+}
+
+test "does not invent conversion formats" {
+    let info = pages_at("https://example.com/a", "<video src='/original.mp4'></video>")?
+    assert info.formats.len() == 1
+    assert info.formats[0].extension == "mp4"
+    assert info.formats[0].kind == MediaKind.Video
+}
+
+test "a page's lists and texts are bounded" {
+    let page = "<title>${"é ".repeat(5000)}</title><video>"
+    for n in 0..200 { page.push("<source src=/$n.mp4 title='${"l".repeat(500)}'><track src=/$n.vtt label='${"t".repeat(500)}'>") }
+    let info = pages_at("https://example.com/a", page)?
+    assert info.formats.len() == 32
+    assert info.formats[31].url == "https://example.com/31.mp4"
+    assert info.captions.len() == 40
+    assert info.title.char_count() == 200
+    assert (info.formats[0].label ?? "").len == 60
+    assert (info.captions[0].label ?? "").len == 60
+}

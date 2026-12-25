@@ -1,0 +1,296 @@
+/// Encodes frame-aligned blocks of PCM, several at once. Overlap primes the analysis filter at each
+/// boundary. Disabling the bit reservoir makes the retained frames independent.
+namespace pawket_blood
+
+const MP3_SAMPLES: u64 = 1152
+const MP3_BLOCK: u64 = 1536
+const MP3_OVERLAP: u64 = 12
+/// At most this many blocks, about 7 MB each, are held at once.
+const MP3_MOST_ENCODERS: u64 = 4
+const MP3_WAV_HEADER: u64 = 44
+const MP3_PAUSE_NS: u64 = 1_000_000
+const MP3_MOST_BYTES: u64 = 4_294_967_295
+
+@derive(Copy)
+priv struct Mp3Pcm { rate: u64, channels: u64 }
+
+priv fn mp3_pcm(h: [u8]) -> Mp3Pcm fails { PawketError } {
+    if h.len < MP3_WAV_HEADER { fail PawketError.ConversionFailed }
+    let rate = h[24].to_u64() + h[25].to_u64() * 256 + h[26].to_u64() * 65_536 + h[27].to_u64() * 16_777_216
+    let channels = h[22].to_u64() + h[23].to_u64() * 256
+    if !has_at(h, 0, "RIFF")
+        || !has_at(h, 8, "WAVEfmt ")
+        || !has_at(h, 16, b"\x10\x00\x00\x00\x01\x00")
+        || !has_at(h, 34, b"\x10\x00")
+        || !has_at(h, 36, "data")
+        || !(rate == 32_000 || rate == 44_100 || rate == 48_000)
+        || !(channels == 1 || channels == 2) {
+        fail PawketError.ConversionFailed
+    }
+    Mp3Pcm { rate, channels }
+}
+
+priv fn mp3_frame_bytes(pcm: Mp3Pcm) -> u64 { MP3_SAMPLES * pcm.channels * 2 }
+
+/// One FFmpeg encoding one block into a temporary file.
+priv struct Mp3Encoder {
+    child: std.sys.IoChild,
+    data: std.bytes.Bytes,
+    sent: u64,
+    /// It still waits for more sound.
+    piped: bool,
+    path: str,
+    skip: u64,
+    last: bool,
+}
+
+priv struct Mp3Part { header: Vec<u8>, frames: u64, audio: std.bytes.Bytes }
+
+priv fn mp3_options(stdin: std.sys.StdinMode, stdout: std.sys.Stream) -> std.sys.SpawnOptions {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = stdin
+    options.stdout = stdout.clone()
+    options.stderr = std.sys.Stream.Null
+    options
+}
+
+priv fn mp3_start(executable: str, directory: str, pcm: Mp3Pcm, move data: std.bytes.Bytes, skip: u64, last: bool) -> Mp3Encoder
+    needs { std.sys.Fs, std.sys.Process }
+    fails { PawketError } {
+    let path = convert_empty_file(directory)?
+    let cmd = std.sys.command(executable)
+    for a in ["-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "pipe", "-f", "s16le", "-ar"] { cmd.args.push(a.clone()) }
+    cmd.args.push("${pcm.rate}")
+    cmd.args.push("-ac")
+    cmd.args.push("${pcm.channels}")
+    for a in [
+        "-i", "pipe:0", "-map_metadata", "-1", "-id3v2_version", "0", "-c:a", "libmp3lame", "-reservoir", "0",
+        "-compression_level", "7", "-b:a", "128k", "-f", "mp3", "-fd", "1", "fd:",
+    ] { cmd.args.push(a.clone()) }
+    // The file is open as descriptor 1 when FFmpeg starts, so it can go back to write the header.
+    let options = mp3_options(std.sys.StdinMode.Pipe, std.sys.Stream.File { path: path.clone() })
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        _ => { std.sys.Fs.remove(path) ?? (); fail PawketError.ConversionFailed }
+    }
+    Mp3Encoder { child: move child, data: move data, sent: 0, piped: true, path, skip, last }
+}
+
+/// Gives an encoder as much sound as it takes right now. Says whether it took any.
+priv fn mp3_feed(mut enc: Mp3Encoder) -> bool needs { std.sys.Process } fails { PawketError } {
+    if !enc.piped { return false }
+    let moved = false
+    while enc.sent < enc.data.len() {
+        let took: Option<u64> = try {
+            Option.Some(enc.child.write_some(enc.data.view_range(enc.sent, enc.data.len()))?)
+        } catch { e => { if !(e.kind is .WouldBlock) { fail PawketError.ConversionFailed }; Option.None } }
+        enc.sent += took ?? return moved
+        moved = true
+    }
+    enc.child.close_stdin()
+    enc.piped = false
+    enc.data = std.bytes.Bytes.new()
+    true
+}
+
+/// Splits an encoder's MP3 into its header frame and the frames that belong to its block.
+priv fn mp3_split(bytes: [u8], pcm: Mp3Pcm, skip: u64, last: bool) -> Mp3Part fails { PawketError } {
+    let part = Mp3Part { header: [], frames: 0, audio: std.bytes.Bytes.new() }
+    loop (pos: u64 = 0, index: u64 = 0) {
+        if pos >= bytes.len { break }
+        if pos + 4 > bytes.len || bytes[pos] != 0xFF || bytes[pos + 1] != 0xFB || bytes[pos + 2] >> 4 != 9 {
+            fail PawketError.ConversionFailed
+        }
+        let size = 144 * 128_000 / pcm.rate + ((bytes[pos + 2] >> 1) & 1).to_u64()
+        if pos + size > bytes.len { fail PawketError.ConversionFailed }
+        let frame = bytes[pos..pos + size]
+        if index == 0 {
+            for b in frame { part.header.push(b) }
+        } else if index > skip && (last || index <= skip + MP3_BLOCK) {
+            part.audio.push_bytes(frame)
+            part.frames += 1
+        }
+        continue(pos + size, index + 1)
+    }
+    if part.frames == 0 || (!last && part.frames != MP3_BLOCK) { fail PawketError.ConversionFailed }
+    part
+}
+
+priv fn mp3_finish(move enc: Mp3Encoder, pcm: Mp3Pcm) -> Mp3Part needs { std.sys.Fs, std.sys.Process } fails { PawketError } {
+    let Mp3Encoder { child, data: _, sent: _, piped: _, path, skip, last } = move enc
+    defer std.sys.Fs.remove(path) ?? ()
+    let exit = try { std.sys.IoChild.close_exit(move child)? } catch { _ => fail PawketError.ConversionFailed }
+    if !(exit is .Code(0)) { fail PawketError.ConversionFailed }
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail storage_error(e) }
+    mp3_split(bytes, pcm, skip, last)?
+}
+
+priv fn mp3_abandon(move enc: Mp3Encoder) needs { std.sys.Fs, std.sys.Process } {
+    let Mp3Encoder { child, data: _, sent: _, piped: _, path, skip: _, last: _ } = move enc
+    std.sys.IoChild.abort(move child)
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn mp3_crc_table() -> Vec<u16> {
+    let table: Vec<u16> = []
+    for i in 0u16..256 {
+        let v = i
+        for _ in 0..8 { v = if v & 1 == 1 { (v >> 1) ^ 0xA001 } else { v >> 1 } }
+        table.push(v)
+    }
+    table
+}
+
+priv fn mp3_crc(data: [u8], start: u16, table: Vec<u16>) -> u16 {
+    let value = start
+    for b in data { value = (value >> 8) ^ table[((value & 0xFF) ^ b.to_u16()).to_u64()] }
+    value
+}
+
+priv fn mp3_put(mut header: Vec<u8>, at: u64, value: u64, bytes: u64) {
+    for i in 0..bytes { header[at + i] = ((value >> ((bytes - 1 - i) * 8)) & 0xFF).to_u8() }
+}
+
+/// The header of the whole file, made from the last block's: that one has the right encoder delay
+/// and end padding. All preceding blocks end on MPEG frame boundaries. CBR permits a linear seek table.
+priv fn mp3_header(move header: Vec<u8>, frames: u64, bytes: u64, music_crc: u16, table: Vec<u16>) -> Vec<u8> fails { PawketError } {
+    let k = 0u64
+    while !has_at(header, k, "Info") {
+        k += 1
+        if k >= header.len() { fail PawketError.ConversionFailed }
+    }
+    if header.len() < 190 || header.len() < k + 156 || !has_at(header, k + 4, b"\x00\x00\x00\x0f") { fail PawketError.ConversionFailed }
+    mp3_put(mut header, k + 8, frames, 4)
+    mp3_put(mut header, k + 12, bytes, 4)
+    for i in 0u64..100 { mp3_put(mut header, k + 16 + i, i * 256 / 100, 1) }
+    mp3_put(mut header, k + 148, bytes, 4)
+    mp3_put(mut header, k + 152, music_crc.to_u64(), 2)
+    mp3_put(mut header, k + 154, 0, 2)
+    let tag_crc = mp3_crc(header.view_of()[0..190], 0, table)
+    mp3_put(mut header, k + 154, tag_crc.to_u64(), 2)
+    header
+}
+
+/// Reads PCM from `decoder`, keeps up to `workers` encoders busy with it, and writes their frames to
+/// `out` in order. Whatever is left in `queue` when this fails still has to be ended.
+priv fn mp3_drive(
+    executable: str,
+    directory: str,
+    workers: u64,
+    mut decoder: std.sys.IoChild,
+    mut queue: Vec<Mp3Encoder>,
+    out: std.os.Fd,
+    end: u64,
+    progress: Progress,
+) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let table = mp3_crc_table()
+    let pcm: Option<Mp3Pcm> = Option.None
+    let data = std.bytes.Bytes.new()
+    let skip = 0u64
+    let reading = true
+    let frames = 0u64
+    let bytes = 0u64
+    let music_crc = 0u16
+    let header: Vec<u8> = []
+    while reading || !queue.is_empty_linear() {
+        if progress.stopped() || std.sys.Clock.now() > end { fail PawketError.ConversionFailed }
+        let moved = false
+        for i in 0..queue.len_linear() { if mp3_feed(mut queue[i])? { moved = true } }
+        if reading && queue.len_linear() < workers {
+            let wait = if moved { 0u64 } else { MP3_PAUSE_NS }
+            let got: Option<u64> = try { Option.Some(decoder.read_stdout_within(mut data, wait)?) } catch {
+                e => { if !(e.kind is .TimedOut || e.kind is .WouldBlock) { fail PawketError.ConversionFailed }; Option.None }
+            }
+            if got is .Some(n) {
+                moved = true
+                if pcm is .None && data.len() >= MP3_WAV_HEADER {
+                    pcm = Option.Some(mp3_pcm(data.view_of())?)
+                    data.consume(MP3_WAV_HEADER)
+                }
+                if n == 0 {
+                    // The end: whatever is left is the last block.
+                    reading = false
+                    let rest = std.mem.replace(mut data, std.bytes.Bytes.new())
+                    queue.push_linear(mp3_start(executable, directory, pcm ?? fail PawketError.ConversionFailed, move rest, skip, true)?)
+                } else if pcm is .Some(sound) {
+                    let stride = mp3_frame_bytes(sound)
+                    let wanted = (skip + MP3_BLOCK + MP3_OVERLAP) * stride
+                    if data.len() >= wanted {
+                        let block = std.bytes.Bytes.with_capacity(wanted)
+                        block.push_bytes(data.view_range(0, wanted))
+                        data.consume((skip + MP3_BLOCK - MP3_OVERLAP) * stride)
+                        queue.push_linear(mp3_start(executable, directory, sound, move block, skip, false)?)
+                        skip = MP3_OVERLAP
+                    }
+                }
+            }
+        } else if !moved { std.time.sleep(std.time.millis(1)) }
+        while !queue.is_empty_linear() {
+            let ended = try { queue[0].child.try_wait()? } catch { _ => fail PawketError.ConversionFailed }
+            if ended is .None { break }
+            let first = try { queue.remove(0)? } catch { _ => fail PawketError.ConversionFailed }
+            let part = mp3_finish(move first, pcm ?? fail PawketError.ConversionFailed)?
+            if bytes == 0 {
+                try { std.sys.Fs.write_all(out, part.header)? } catch { e => fail storage_error(e) }
+                bytes = part.header.len()
+            }
+            bytes += part.audio.len()
+            frames += part.frames
+            if bytes > MP3_MOST_BYTES { fail PawketError.ConversionFailed }
+            music_crc = mp3_crc(part.audio.view_of(), music_crc, table)
+            try { std.sys.Fs.write_all(out, part.audio.view_of())? } catch { e => fail storage_error(e) }
+            header = part.header.clone()
+        }
+    }
+    loop {
+        let ended = decoder.wait_within(50_000_000) ?? fail PawketError.ConversionFailed
+        if ended is .Some(exit) {
+            if exit is .Code(0) { break }
+            fail PawketError.ConversionFailed
+        }
+        if progress.stopped() || std.sys.Clock.now() > end { fail PawketError.ConversionFailed }
+    }
+    let whole = mp3_header(move header, frames, bytes, music_crc, table)?
+    try {
+        let _ = std.sys.Fs.write_at(out, 0, whole)?
+        std.sys.Fs.sync(out, .Stable)?
+    } catch { e => fail storage_error(e) }
+    bytes
+}
+
+/// The sound of `input` as a 128 kbps MP3 in `directory`: the new temporary file, which the caller
+/// removes, and its size. Fails on a computer with one core, and on sound this can't cut up.
+pub fn parallel_mp3_run(executable: str, input: str, directory: str, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { PawketError } {
+    let workers = std.num.min(std.tasks.Tasks.width(), MP3_MOST_ENCODERS)
+    if workers < 2 { fail PawketError.ConversionFailed }
+    let end = std.sys.Clock.now() + CONVERT_ENCODE_TIMEOUT_MS * 1_000_000
+    convert_can_open(input)?
+    let args: Vec<str> = [
+        "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "fd",
+        "-format_whitelist", "mov,matroska,webm,ogg,mp3,aac,wav,flac", "-threads", "2", "-max_pixels", "67108864",
+        "-fd", "0", "-i", "fd:", "-map", "0:a:0", "-map_metadata", "-1",
+        "-af", "aformat=sample_fmts=s16:channel_layouts=mono|stereo", "-c:a", "pcm_s16le",
+        "-fflags", "+bitexact", "-f", "wav", "pipe:1",
+    ]
+    let run = FdRun { program: executable.clone(), args, input: input.clone() }.tool(0)
+    let cmd = std.sys.command(run.program)
+    cmd.args = run.args.clone()
+    let Temporary { path, fd: out } = create_temporary(directory)?
+    let decoder = try { std.sys.spawn_io(cmd, mp3_options(std.sys.StdinMode.Null, std.sys.Stream.Capture))? } catch {
+        _ => { std.sys.Fs.close_quiet(move out); std.sys.Fs.remove(path) ?? (); fail PawketError.ConversionFailed }
+    }
+    let queue: Vec<Mp3Encoder> = Vec.new_linear()
+    let made: Result<u64, PawketError> = try {
+        Result.Ok(mp3_drive(executable, directory, workers, mut decoder, mut queue, out, end, progress)?)
+    } catch { e => Result.Err(e) }
+    std.sys.IoChild.abort(move decoder)
+    Vec.drain_with(move queue) { move enc => mp3_abandon(move enc) }
+    std.sys.Fs.close_quiet(move out)
+    match made {
+        .Ok(bytes) => (path, bytes),
+        .Err(e) => { std.sys.Fs.remove(path) ?? (); fail e },
+    }
+}

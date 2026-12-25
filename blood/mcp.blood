@@ -1,0 +1,713 @@
+/// `pawket mcp`: the agent tools over standard input and output, one JSON-RPC message to a line.
+///
+/// Standard output is reserved for MCP; any diagnostics go to standard error.
+namespace pawket_blood
+
+/// Tool calls running at once. A batch counts as one.
+priv const MCP_SLOTS: u64 = 3
+/// How long calls that can be stopped get to clean up when the server ends.
+priv const MCP_STOP_NS: u64 = 3_000_000_000
+/// How long calls under way get to finish once the agent's app has closed its side.
+priv const MCP_FINISH_NS: u64 = 5_000_000_000
+priv const MCP_VERSIONS: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+priv const MCP_INVALID: str = r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request"}}"#
+priv const MCP_UNPREPARED: str = "request _meta is missing or has malformed required fields: io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities"
+
+/// Why the server couldn't start or go on, for the person who started it.
+@derive(Eq, Show)
+pub struct McpProblem { pub why: str }
+
+// ---- messages ----
+
+/// One line from the agent's app. An id is kept as its JSON.
+priv enum McpMessage {
+    /// Not JSON at all: passed over.
+    Noise,
+    /// JSON, but not a JSON-RPC message.
+    Invalid,
+    Request { id: str, method: str, params: std.json.Value },
+    Note { method: str, params: std.json.Value },
+    /// An answer to something the server never asked.
+    Reply,
+}
+
+priv fn mcp_message(line: [u8]) -> McpMessage {
+    let v = std.json.Value.parse_bytes(line) ?? return McpMessage.Noise
+    if mcp_text(v, "jsonrpc") != Option.Some("2.0") { return McpMessage.Invalid }
+    let id: Option<str> = if v.get_view("id") is .Some(given) { mcp_id(given) } else { Option.None }
+    let .Some(name) = v.get_view("method") else {
+        return if id is .Some(_) && (v.get_view("result") is .Some(_) || v.get_view("error") is .Some(_)) { McpMessage.Reply } else { McpMessage.Invalid }
+    }
+    let method = name.as_str() ?? return McpMessage.Invalid
+    let params = std.json.Value.Null
+    if v.get_view("params") is .Some(given) {
+        if !given.is_object() && !given.is_null() { return McpMessage.Invalid }
+        params = given.to_owned()
+    }
+    if v.get_view("id") is .None { return McpMessage.Note { method, params } }
+    McpMessage.Request { id: id ?? return McpMessage.Invalid, method, params }
+}
+
+/// The JSON of an id: text, or a whole number.
+priv fn mcp_id(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(text) { return Option.Some(std.json.encode(text)) }
+    if v.as_i64() is .Some(n) { return Option.Some("$n") }
+    let x = v.as_f64()?
+    // Below this a number written with a point is still exact.
+    if x.abs() < 9007199254740992.0 && x.floor() == x { Option.Some("${x.to_i64()}") } else { Option.None }
+}
+
+priv fn mcp_answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+priv fn mcp_failure(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+/// The answer to `initialize`, or None when the app left out what it must say about itself.
+priv fn mcp_welcome(params: std.json.Value) -> Option<str> {
+    let asked = mcp_text(params, "protocolVersion")?
+    if !params.get_view("capabilities")?.is_object() { return Option.None }
+    let client = params.get_view("clientInfo")?
+    let _ = mcp_text(client, "name")?
+    let _ = mcp_text(client, "version")?
+    let version = MCP_VERSIONS[MCP_VERSIONS.len - 1].clone()
+    for known in MCP_VERSIONS { if known == asked { version = known.clone() } }
+    let about = "\"serverInfo\":{\"name\":\"pawket\",\"version\":\"0.5.0\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}"
+    Option.Some("{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},$about}")
+}
+
+/// Whether `completion/complete` names a prompt or a resource, and what is being typed.
+priv fn mcp_completes(params: std.json.Value) -> bool {
+    let about = params.get_view("ref") ?? return false
+    let typed = params.get_view("argument") ?? return false
+    let named = match mcp_text(about, "type") ?? "" {
+        "ref/prompt" => mcp_text(about, "name") is .Some(_),
+        "ref/resource" => mcp_text(about, "uri") is .Some(_),
+        _ => false,
+    }
+    named && mcp_text(typed, "name") is .Some(_) && mcp_text(typed, "value") is .Some(_)
+}
+
+// ---- results ----
+
+/// The same JSON with the names in every object in order, as the Rust version writes it.
+priv fn mcp_sorted(v: std.json.Value, mut out: str) {
+    match v {
+        std.json.Value.Object { .. } => {
+            out.push("{")
+            let first = true
+            for name in mcp_names(v) {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(name))
+                out.push(":")
+                if v.get_view(name) is .Some(inside) { mcp_sorted(inside, mut out) }
+            }
+            out.push("}")
+        },
+        std.json.Value.List { .. } => {
+            out.push("[")
+            for i in 0..v.len() {
+                if i > 0 { out.push(",") }
+                if v.at_view(i) is .Some(inside) { mcp_sorted(inside, mut out) }
+            }
+            out.push("]")
+        },
+        _ => out.push(v.encode()),
+    }
+}
+
+/// A tool's result: the JSON as text, and as it is.
+priv fn mcp_structured(v: std.json.Value, failed: bool) -> str {
+    let json = ""
+    mcp_sorted(v, mut json)
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json)}}],\"structuredContent\":$json,\"isError\":$failed}"
+}
+
+priv fn mcp_error(error: AgentError) -> str {
+    let json = std.json.object()
+    json.push("code", std.json.Value.Str { value: error.code.clone() })
+    json.push("message", std.json.Value.Str { value: error.message.clone() })
+    let whole = std.json.object()
+    whole.push("error", std.json.ObjectBuilder.finish(move json))
+    mcp_structured(std.json.ObjectBuilder.finish(move whole), true)
+}
+
+priv fn mcp_result<T: std.Json>(done: Result<T, AgentError>) -> str {
+    let value = match done { .Ok(value) => std.json.encode(value), .Err(e) => return mcp_error(e) }
+    let v = std.json.Value.parse(value) ?? return mcp_error(AgentError.new("serialization_error", "The operation finished, but its result could not be encoded."))
+    mcp_structured(v, false)
+}
+
+priv fn mcp_wrong_arguments(why: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(why)}}],\"isError\":true}"
+}
+
+priv fn mcp_busy() -> str {
+    mcp_error(AgentError.new("busy", "Three operations are already running. Try again shortly, or send several links as one pawket_download_batch."))
+}
+
+/// The shared report, and under `limits` what this server allows and what is used of it.
+priv fn mcp_capabilities(a: Agent) -> std.json.Value needs { std.sys.Fs } {
+    let report = std.json.object()
+    if server_capabilities(a.engine) is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { report.push(keys[i], values[i].clone()) }
+    }
+    let limits = std.json.object()
+    let policy = std.json.Value.parse(std.json.encode(a.policy)) ?? std.json.Value.Null
+    if policy is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { limits.push(keys[i], values[i].clone()) }
+    }
+    let (saves, bytes) = a.budget.used()
+    let used = std.json.object()
+    used.push("saves", std.json.Value.from_u64(saves.to_u64()))
+    used.push("bytes", std.json.Value.from_u64(bytes))
+    limits.push("used", std.json.ObjectBuilder.finish(move used))
+    limits.push("can_measure_files", std.json.Value.Bool { value: a.engine.can_measure_files() })
+    report.push("limits", std.json.ObjectBuilder.finish(move limits))
+    std.json.ObjectBuilder.finish(move report)
+}
+
+/// Do the work and say how it went. Stopping `progress` stops its downloads and programs and removes
+/// its temporary files.
+pub fn mcp_do(a: Agent, work: McpWork, progress: Progress) -> str needs { Machine, std.sys.Stdio } {
+    match work {
+        .Inspect { url } => {
+            let seen: Result<MediaInfo, AgentError> = try { Result.Ok(a.inspect(url, progress)?.public()) } catch { e => Result.Err(e) }
+            mcp_result(seen)
+        },
+        .Download { request } => mcp_result(try a.save(request, progress)),
+        .Batch { requests } => mcp_result(try a.save_batch(requests, progress)),
+        .Thumbnail { url } => mcp_result(try a.thumbnail(url, progress)),
+        .Clip { file, start_ms, end_ms } => mcp_result(try a.clip(file, start_ms, end_ms, progress)),
+        .Frame { file, at_ms } => mcp_result(try a.frame(file, at_ms, progress)),
+        .Transcript { url, request } => mcp_result(try a.transcript(url, request, progress)),
+        .Ingest { request } => mcp_result(try a.ingest(request, progress)),
+        .Capabilities => mcp_structured(mcp_capabilities(a), false),
+    }
+}
+
+// ---- calls under way ----
+
+/// A call for a worker.
+priv struct McpCall { number: u64, id: str, work: McpWork, progress: Progress }
+
+/// A call under way. Its answer is `wanted` until the app cancels it or uses its id again.
+priv struct McpRunning { number: u64, id: str, wanted: bool, progress: Progress }
+
+priv struct McpTable { running: Vec<McpRunning>, next: u64 = 0 }
+
+/// What the tasks of one server share.
+priv struct McpDesk {
+    calls: std.sync.Channel<McpCall>,
+    table: Mutex<McpTable>,
+    /// Held while a line is written, so that lines never mix.
+    output: Mutex<bool>,
+    /// Stops the daily look for a newer yt-dlp.
+    updates: Progress,
+    /// Workers and the update task still going.
+    tasks: Atomic<u64>,
+    /// Set once nothing more is read.
+    ended: Atomic<bool>,
+}
+
+priv fn McpDesk.new() -> McpDesk {
+    McpDesk {
+        calls: std.sync.Channel.new<McpCall>(MCP_SLOTS), table: Mutex.new(McpTable { running: Vec.new() }), output: Mutex.new(true),
+        updates: Progress.new(), tasks: Atomic.new(MCP_SLOTS + 1), ended: Atomic.new(false),
+    }
+}
+
+priv fn McpDesk.release(move d: McpDesk) {
+    let McpDesk { calls, table, output, updates, tasks: _, ended: _ } = move d
+    std.sync.Channel.close_drain(move calls) { move call => mcp_drop_call(move call) }
+    let McpTable { running, next: _ } = Mutex.into_inner(move table)
+    std.Vec.drain_with(move running) { move one => mcp_drop_running(move one) }
+    let _ = Mutex.into_inner(move output)
+    Progress.release(move updates)
+}
+
+priv fn mcp_drop_call(move call: McpCall) {
+    let McpCall { number: _, id: _, work: _, progress } = move call
+    Progress.release(move progress)
+}
+
+priv fn mcp_drop_running(move one: McpRunning) {
+    let McpRunning { number: _, id: _, wanted: _, progress } = move one
+    Progress.release(move progress)
+}
+
+/// The app no longer waits for an answer with this id. Says whether it did, and with `stop` ends the
+/// call too.
+priv fn McpDesk.forget(d: McpDesk, id: str, stop: bool) -> bool {
+    d.table.with { mut t =>
+        let found = false
+        for i in 0..t.running.len() {
+            if !t.running[i].wanted || t.running[i].id != id { continue }
+            t.running[i].wanted = false
+            if stop { t.running[i].progress.cancel() }
+            found = true
+        }
+        found
+    }
+}
+
+/// Takes a call that is over off the table.
+priv fn McpDesk.finish(d: McpDesk, number: u64) {
+    let gone: Option<McpRunning> = d.table.with { mut t =>
+        let at: Option<u64> = Option.None
+        for i in 0..t.running.len() { if t.running[i].number == number { at = Option.Some(i) } }
+        match at { .Some(i) => t.running.try_remove(i), .None => Option.None }
+    }
+    match move gone { .Some(one) => mcp_drop_running(move one), .None => () }
+}
+
+/// One whole line to the app. If it no longer listens, nobody misses the line.
+priv fn McpDesk.say(d: McpDesk, line: str) needs { std.sys.Stdio } {
+    d.output.with { mut _ => std.sys.Stdio.write_out("$line\n") ?? () }
+}
+
+/// Answers a request that takes no worker. A call with the same id gets no second answer.
+priv fn McpDesk.reply(d: McpDesk, id: str, line: str) needs { std.sys.Stdio } {
+    let _ = d.forget(id, false)
+    d.say(line)
+}
+
+/// Hands the work to a worker, unless too much is under way.
+priv fn McpDesk.start(d: McpDesk, id: str, move work: McpWork) -> bool {
+    if d.running() >= MCP_SLOTS { return false }
+    // Of two calls with one id, the newer can be cancelled, and the first to end is answered.
+    let _ = d.forget(id, false)
+    let progress = Progress.new()
+    let mine = progress.share()
+    let number = d.table.with { mut t =>
+        t.next += 1
+        t.running.push(McpRunning { number: t.next, id: id.clone(), wanted: true, progress: move mine })
+        t.next
+    }
+    match d.calls.send(McpCall { number, id: id.clone(), work: move work, progress: move progress }) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused { .Full { item } => mcp_drop_call(move item), .Closed { item } => mcp_drop_call(move item) }
+            d.finish(number)
+            false
+        },
+    }
+}
+
+priv fn McpDesk.running(d: McpDesk) -> u64 { d.table.with { mut t => t.running.len() } }
+
+/// Stops every call and gives them no answer, and lets the workers go home.
+priv fn McpDesk.stop(d: McpDesk) {
+    d.table.with { mut t => for i in 0..t.running.len() { t.running[i].wanted = false; t.running[i].progress.cancel() } }
+    d.updates.cancel()
+    d.calls.close()
+}
+
+/// Whether every task was done within `ns`.
+priv fn McpDesk.settled(d: McpDesk, ns: u64) -> bool needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    while d.tasks.load(.Acquire) > 0 {
+        if std.sys.Clock.now() - from >= ns { return false }
+        std.time.sleep(std.time.millis(5))
+    }
+    true
+}
+
+/// Works through calls until the desk closes.
+priv fn mcp_worker(a: Agent, d: McpDesk) needs { Machine, std.sys.Stdio } {
+    loop {
+        let McpCall { number, id, work, progress } = d.calls.recv() ?? break
+        let result = mcp_do(a, work, progress)
+        Progress.release(move progress)
+        // A cancelled call gets no answer. Its place is free before the app hears of it.
+        let wanted = d.forget(id, false)
+        d.finish(number)
+        if wanted { d.say(mcp_answer(id, result)) }
+    }
+    let _ = d.tasks.fetch_sub(1, .AcqRel)
+}
+
+priv fn mcp_updates(a: Agent, d: McpDesk) needs { Machine, std.sys.Stdio } {
+    if a.updater is .Some(updater) { ytdlp_update_spawn(a.engine, updater, d.updates) }
+    let _ = d.tasks.fetch_sub(1, .AcqRel)
+}
+
+// ---- the conversation ----
+
+/// Answers one line. False ends the conversation before it began, for a reason.
+priv fn mcp_line(a: Agent, d: McpDesk, line: [u8], mut ready: bool) needs { std.sys.Fs, std.sys.Stdio } fails { McpProblem } {
+    match mcp_message(line) {
+        .Noise => (),
+        .Invalid => d.say(MCP_INVALID),
+        .Reply => if !ready { fail McpProblem { why: "expect initialized request, but received: an answer" } },
+        .Note { method, params } => {
+            if !ready { fail McpProblem { why: "expect initialized request, but received: $method" } }
+            if method == "notifications/cancelled" {
+                if params.get_view("requestId") is .Some(given) { if mcp_id(given) is .Some(id) { let _ = d.forget(id, true) } }
+            }
+        },
+        .Request { id, method, params } => {
+            if method == "ping" { return d.reply(id, mcp_answer(id, "{}")) }
+            if method == "initialize" {
+                if mcp_welcome(params) is .Some(welcome) {
+                    ready = true
+                    return d.reply(id, mcp_answer(id, welcome))
+                }
+            }
+            if !ready {
+                d.say(mcp_failure(id, -32602, MCP_UNPREPARED))
+                fail McpProblem { why: "connection closed: initialize request" }
+            }
+            if method == "tools/call" { return mcp_call(a, d, id, params) }
+            let result: Option<str> = match method {
+                "tools/list" => Option.Some(mcp_tool_list()),
+                "resources/list" => Option.Some("{\"resources\":[]}"),
+                "resources/templates/list" => Option.Some("{\"resourceTemplates\":[]}"),
+                "prompts/list" => Option.Some("{\"prompts\":[]}"),
+                "completion/complete" => if mcp_completes(params) { Option.Some("{\"completion\":{\"values\":[]}}") } else { Option.None },
+                _ => Option.None,
+            }
+            d.reply(id, match result { .Some(json) => mcp_answer(id, json), .None => mcp_failure(id, -32601, method) })
+        },
+    }
+}
+
+/// Starts a tool call, or says at once what is wrong with it.
+priv fn mcp_call(a: Agent, d: McpDesk, id: str, params: std.json.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    let unknown = mcp_failure(id, -32601, "tools/call")
+    let name = mcp_text(params, "name") ?? return d.reply(id, unknown)
+    let given = std.json.Value.Null
+    if params.get_view("arguments") is .Some(arguments) {
+        if !arguments.is_object() && !arguments.is_null() { return d.reply(id, unknown) }
+        given = arguments.to_owned()
+    }
+    for tool in mcp_tools() {
+        if tool.name != name { continue }
+        let work = try { mcp_work(tool, given)? } catch { e => return d.reply(id, mcp_answer(id, mcp_wrong_arguments("failed to deserialize parameters: ${e.why}"))) }
+        if work is .Capabilities { return d.reply(id, mcp_answer(id, mcp_structured(mcp_capabilities(a), false))) }
+        if !d.start(id, move work) { d.reply(id, mcp_answer(id, mcp_busy())) }
+        return
+    }
+    d.reply(id, mcp_failure(id, -32602, "tool not found"))
+}
+
+/// Reads until the app closes its side, then gives the calls under way a little time. A last line
+/// without its end is not a message.
+priv fn mcp_read(a: Agent, d: McpDesk, waker: std.sys.Waker) -> Option<McpProblem> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let ready = false
+    let line: Vec<u8> = []
+    let problem: Option<McpProblem> = try {
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let got = std.sys.Stdio.read_in(mut chunk) ?? 0
+            if got == 0 { break }
+            for b in chunk.view_of() {
+                if b != '\n' { line.push(b); continue }
+                mcp_line(a, d, line.view_of(), mut ready)?
+                line.clear()
+            }
+        }
+        if ready { Option.None } else { Option.Some(McpProblem { why: "connection closed: initialize request" }) }
+    } catch { e => Option.Some(e) }
+    a.client_left.with { left => left.store(true, .Release) }
+    let from = std.sys.Clock.now()
+    while d.running() > 0 && std.sys.Clock.now() - from < MCP_FINISH_NS { std.time.sleep(std.time.millis(5)) }
+    d.stop()
+    d.ended.store(true, .Release)
+    waker.wake()
+    problem
+}
+
+/// Waits for the end of the conversation or for a signal to stop, and says whether it was a signal.
+priv fn mcp_watch(d: McpDesk, watcher: std.sys.SignalWatcher, mut poller: std.sys.Poller) -> bool needs { std.sys.Signals, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if d.ended.load(.Acquire) { return false }
+        if (std.sys.Signals.try_recv(watcher) ?? Option.None) is .Some(_) { return true }
+        // A watcher without a descriptor of its own has to be asked now and then.
+        let look: Option<u64> = if std.sys.Signals.poll_fd(watcher) is .Some(_) { Option.None } else { Option.Some(20_000_000) }
+        let _ = std.sys.Poll.wait(mut poller, mut events, look) ?? 0
+    }
+}
+
+priv fn mcp_problem(e: std.sys.IoError) -> McpProblem { McpProblem { why: "${e.path}: ${e.kind.message()}" } }
+
+/// Runs the server until the agent's app closes its side or a signal stops it. A signal, or a call
+/// that doesn't stop in time, ends the whole program with status 0. It keeps yt-dlp current by itself
+/// when it is given an `updater`.
+pub fn mcp_run(move engine: Engine, output: str, move policy: Policy, move updater: Option<Updater>)
+    needs { Machine, std.sys.Stdio, std.sys.Signals }
+    fails { McpProblem } {
+    let folder = try {
+        std.sys.Fs.make_dir_all(output)?
+        std.sys.Fs.resolve(output)?
+    } catch { e => {
+        Agent.release(Agent.with_updater(Agent.new(move engine, output, move policy), move updater))
+        fail mcp_problem(e)
+    } }
+    let agent = Agent.with_updater(Agent.new(move engine, folder, move policy), move updater)
+    defer Agent.release(move agent)
+    // The signals are watched before any task starts, so that every task leaves them alone.
+    let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch { e => fail mcp_problem(e) }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let problem = try { mcp_serve(agent, watcher)? } catch { e => fail mcp_problem(e) }
+    if problem is .Some(p) { fail p.clone() }
+}
+
+priv fn mcp_serve(agent: Agent, watcher: std.sys.SignalWatcher) -> Option<McpProblem> needs { Machine, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+    let desk = McpDesk.new()
+    defer McpDesk.release(move desk)
+    scope {
+        let updates = fork { mcp_updates(agent, desk) }
+        let first = fork { mcp_worker(agent, desk) }
+        let second = fork { mcp_worker(agent, desk) }
+        let third = fork { mcp_worker(agent, desk) }
+        let reader = fork { mcp_read(agent, desk, waker) }
+        let stopped = mcp_watch(desk, watcher, mut poller)
+        if stopped { desk.stop() }
+        // Whisper runs in a process group of its own, so the signal that ends this process doesn't
+        // reach it: the calls stop their own programs. After a signal the reader still waits for the
+        // app, and returning would wait for the reader.
+        if !desk.settled(MCP_STOP_NS) || stopped { std.sys.Process.exit(0) }
+        std.tasks.Task.join_ok(move updates)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+        std.tasks.Task.join_ok(move reader)
+    }
+}
+
+// ---- tests ----
+
+/// One call as a worker does it: the arguments checked, the work done.
+priv fn mcp_test_call(a: Agent, tool: str, arguments: str, progress: Progress) -> str needs { Machine, std.sys.Stdio } {
+    let given = std.json.Value.parse(arguments) ?? return "bad arguments"
+    for t in mcp_tools() {
+        if t.name == tool { return mcp_do(a, try { mcp_work(t, given)? } catch { e => return mcp_wrong_arguments(e.why) }, progress) }
+    }
+    "no such tool"
+}
+
+/// The value at a path such as `structuredContent.error.code`, as JSON. Numbers in it are places in
+/// lists.
+priv fn mcp_at(json: str, path: str) -> str {
+    let v = std.json.Value.parse(json) ?? return "not JSON"
+    for step in path.split(".") {
+        let next: Option<std.json.Value> = if v.is_array() {
+            try { Option.Some(v.at(std.text.parse_u64(step)?)?) } catch { _ => Option.None }
+        } else { try { Option.Some(v.get(step)?) } catch { _ => Option.None } }
+        v = next ?? return "nothing"
+    }
+    v.encode()
+}
+
+priv fn mcp_test_check(tool: str, arguments: str) -> str {
+    let given = std.json.Value.parse(arguments) ?? return "bad arguments"
+    for t in mcp_tools() { if t.name == tool { return try { let _ = mcp_work(t, given)?; "fits" } catch { e => e.why } } }
+    "no such tool"
+}
+
+test "tool contracts keep the download destination out of caller control" {
+    let list = mcp_tool_list()
+    let names: Vec<str> = []
+    for i in 0..mcp_tools().len() {
+        let name = mcp_at(list, "tools.$i.name")
+        names.push(name.clone())
+        if name == "\"pawket_download\"" || name == "\"pawket_download_batch\"" || name == "\"pawket_ingest\"" {
+            assert mcp_at(list, "tools.$i.inputSchema.additionalProperties") == "false"
+            assert mcp_at(list, "tools.$i.annotations.readOnlyHint") == "false"
+            assert mcp_at(list, "tools.$i.annotations.idempotentHint") == "false"
+        }
+    }
+    let all = "\"pawket_capabilities\" \"pawket_clip\" \"pawket_download\" \"pawket_download_batch\" \"pawket_frame\" \"pawket_ingest\" \"pawket_inspect\" \"pawket_thumbnail\" \"pawket_transcript\""
+    assert std.text.join(names, " ") == all
+    assert mcp_at(list, "tools.2.inputSchema.required") == "[\"url\"]"
+    assert mcp_names(std.json.Value.parse(mcp_at(list, "tools.2.inputSchema.properties"))?) == ["format_id", "url", "want"]
+    assert mcp_names(std.json.Value.parse(mcp_at(list, "tools.5.inputSchema.properties"))?) == ["from_ms", "lang", "manifest", "max_frames", "url"]
+    assert mcp_at(list, "tools.6.annotations.readOnlyHint") == "true"
+    for smuggled in [
+        r#"{"url":"https://example.com/media.mp4","output":"/somewhere/else"}"#,
+        r#"{"items":[{"url":"https://example.com/a.mp4","path":"/etc"}]}"#,
+    ] {
+        for tool in ["pawket_download", "pawket_download_batch", "pawket_ingest"] { assert mcp_test_check(tool, smuggled).starts_with("unknown field") }
+    }
+}
+
+test "wrong arguments are explained as the Rust version does" {
+    for (tool, arguments, why) in [
+        ("pawket_inspect", "{}", "missing field `url`"),
+        ("pawket_inspect", "null", "missing field `url`"),
+        ("pawket_inspect", r#"{"url":"https://a.com","x":1}"#, "unknown field `x`, expected `url`"),
+        ("pawket_frame", r#"{"x":1}"#, "unknown field `x`, expected `file` or `at_ms`"),
+        ("pawket_download", r#"{"zip":1}"#, "unknown field `zip`, expected one of `url`, `format_id`, `want`"),
+        ("pawket_download", r#"{"url":"a","want":"movie"}"#, "unknown variant `movie`, expected one of `video`, `audio`, `image`"),
+        ("pawket_download", r#"{"url":"a","want":{"video":null}}"#, "fits"),
+        ("pawket_download", r#"{"url":"a","want":{}}"#, "invalid value: map, expected map with a single key"),
+        ("pawket_download", r#"{"url":"a","want":{"video":1}}"#, "invalid type: integer `1`, expected unit"),
+        ("pawket_download", r#"{"url":"a","want":true}"#, "invalid type: boolean `true`, expected string or map"),
+        ("pawket_download", r#"{"url":"a","want":null,"format_id":null}"#, "fits"),
+        ("pawket_clip", r#"{"file":"a","start_ms":-1,"end_ms":5}"#, "invalid value: integer `-1`, expected u64"),
+        ("pawket_clip", r#"{"file":7,"start_ms":1,"end_ms":5}"#, "invalid type: integer `7`, expected a string"),
+        ("pawket_clip", r#"{"file":"a","start_ms":1.0,"end_ms":5}"#, "invalid type: floating point `1.0`, expected u64"),
+        ("pawket_clip", r#"{"file":"a","start_ms":-0,"end_ms":5}"#, "invalid type: floating point `-0.0`, expected u64"),
+        ("pawket_clip", r#"{"file":"a","start_ms":0.00001,"end_ms":5}"#, "invalid type: floating point `0.00001`, expected u64"),
+        ("pawket_clip", r#"{"file":"a","start_ms":0.000001234,"end_ms":5}"#, "invalid type: floating point `1.234e-6`, expected u64"),
+        ("pawket_clip", r#"{"file":"a","start_ms":1e15,"end_ms":5}"#, "invalid type: floating point `1000000000000000.0`, expected u64"),
+        ("pawket_clip", r#"{"file":"a","start_ms":-9223372036854775809,"end_ms":5}"#, "invalid type: floating point `-9.223372036854776e+18`, expected u64"),
+        ("pawket_ingest", r#"{"max_frames":5000000000}"#, "invalid value: integer `5000000000`, expected u32"),
+        ("pawket_ingest", r#"{"max_frames":"3"}"#, "invalid type: string \"3\", expected u32"),
+        ("pawket_transcript", "{\"url\":\"a\",\"timed\":\"a\\n\"}", "invalid type: string \"a\\n\", expected a boolean"),
+        ("pawket_download_batch", r#"{"items":null}"#, "invalid type: null, expected a sequence"),
+        ("pawket_download_batch", r#"{"items":[{"want":"audio"}]}"#, "missing field `url`"),
+        ("pawket_download_batch", r#"{"items":[["a",null,"audio"]]}"#, "fits"),
+        ("pawket_download_batch", r#"{"items":[["a"],7]}"#, "invalid length 1, expected struct SaveRequest with 3 elements"),
+        ("pawket_download_batch", r#"{"items":[["a",null,null,1]]}"#, "invalid length 4, expected fewer elements in array"),
+        ("pawket_download_batch", r#"{"items":[7]}"#, "invalid type: integer `7`, expected struct SaveRequest"),
+        ("pawket_capabilities", r#"{"zzz":1}"#, "fits"),
+    ] { std.r#test.assert_msg(mcp_test_check(tool, arguments) == why, "$tool $arguments: ${mcp_test_check(tool, arguments)}") }
+}
+
+test "a rejected source is a structured tool error" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(Policy {}) { agent, _, progress =>
+            let result = mcp_test_call(agent, "pawket_inspect", r#"{"url":"file:///etc/passwd"}"#, progress)
+            assert mcp_at(result, "isError") == "true"
+            assert mcp_at(result, "structuredContent.error.code") == "\"invalid_url\""
+            let text = std.json.Value.parse(mcp_at(result, "content.0.text"))?.as_str()
+            assert text == Option.Some(mcp_at(result, "structuredContent"))
+        }?
+    }
+}
+
+test "limits are enforced before any network request" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(acquire_sites(["example.com"], false)?) { agent, _, progress =>
+            for (tool, arguments) in [("pawket_inspect", r#"{"url":"https://youtube.com/watch?v=a"}"#), ("pawket_download", r#"{"url":"https://vimeo.com/1"}"#)] {
+                assert mcp_at(mcp_test_call(agent, tool, arguments, progress), "structuredContent.error.code") == "\"site_not_allowed\""
+            }
+        }?
+        with_agent(Policy.new([], false, Option.None, Option.None, Option.Some(2))?) { agent, _, progress =>
+            for (tool, arguments, code) in [
+                ("pawket_download_batch", r#"{"items":[{"url":"https://a.example/1.mp4"},{"url":"https://a.example/1.mp4"},{"url":"https://a.example/1.mp4"}]}"#, "batch_too_large"),
+                ("pawket_download_batch", r#"{"items":[]}"#, "invalid_request"),
+                ("pawket_download", r#"{"url":"https://a.example/1.mp4","want":"audio","format_id":"x"}"#, "invalid_request"),
+            ] {
+                let result = mcp_test_call(agent, tool, arguments, progress)
+                assert mcp_at(result, "isError") == "true"
+                assert mcp_at(result, "structuredContent.error.code") == "\"$code\""
+            }
+        }?
+    }
+}
+
+test "a batch reports each link in order" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(acquire_sites(["example.com"], false)?) { agent, _, progress =>
+            let result = mcp_test_call(agent, "pawket_download_batch", r#"{"items":[{"url":"https://youtube.com/a"},{"url":"file:///etc/passwd"}]}"#, progress)
+            assert mcp_at(result, "isError") == "false"
+            assert mcp_at(result, "structuredContent.saved") == "0" && mcp_at(result, "structuredContent.failed") == "2"
+            assert mcp_at(result, "structuredContent.results.0.error.code") == "\"site_not_allowed\""
+            assert mcp_at(result, "structuredContent.results.1.url") == "\"file:///etc/passwd\""
+            assert mcp_at(result, "structuredContent.results.1.ok") == "false"
+        }?
+    }
+}
+
+test "capabilities add this server's limits to the shared report" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(Policy.new(["x.com"], true, Option.Some(5), Option.None, Option.None)?) { agent, _, progress =>
+            let result = mcp_test_call(agent, "pawket_capabilities", "{}", progress)
+            assert mcp_at(result, "isError") == "false"
+            let report = std.json.Value.parse(mcp_at(result, "structuredContent"))?
+            let shared = server_capabilities(agent.engine)
+            assert report.len() == shared.len() + 1
+            for name in mcp_names(shared) { assert mcp_at(report.encode(), name) == mcp_at({ let s = ""; mcp_sorted(shared, mut s); s }, name) }
+            assert mcp_at(result, "structuredContent.limits.allowed_sites") == "[\"x.com\"]"
+            assert mcp_at(result, "structuredContent.limits.read_only") == "true" && mcp_at(result, "structuredContent.limits.max_saves") == "5"
+            assert mcp_at(result, "structuredContent.limits.used") == "{\"bytes\":0,\"saves\":0}"
+            assert mcp_at(result, "structuredContent.limits.max_session_mb") == "nothing"
+        }?
+    }
+}
+
+priv const MCP_HELLO: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+
+/// Runs a whole server on `lines` and gives what it answered, or `!` and why it ended.
+priv fn mcp_talk(agent: Agent, lines: Vec<str>) -> Vec<str>
+    needs { Machine, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals }
+    fails { std.sys.IoError } {
+    for line in lines { std.sys.Stdio.Capture.feed_text("$line\n") }
+    let watcher = std.sys.Signals.open([std.sys.Signal.Usr2])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let ended = mcp_serve(agent, watcher)?
+    let out: Vec<str> = []
+    for line in (std.sys.Stdio.Capture.stdout_text() ?? "not text").split("\n") { if line.len > 0 { out.push(line.clone()) } }
+    if ended is .Some(problem) { out.push("!${problem.why}") }
+    out
+}
+
+test "the client closing its side is noticed at the end of its input" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(Policy {}) { agent, _, _ =>
+            provide { std.sys.Stdio.Capture } {
+                assert !agent.client_left.with { left => left.load(.Acquire) }
+                let said = mcp_talk(agent, [MCP_HELLO.clone()])?
+                assert said.len() == 1 && mcp_at(said[0], "result.protocolVersion") == "\"2025-06-18\""
+                assert agent.client_left.with { left => left.load(.Acquire) }
+            }
+        }?
+    }
+}
+
+test "a conversation is answered line by line" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        with_agent(Policy {}) { agent, _, _ =>
+            provide { std.sys.Stdio.Capture } {
+                let said = mcp_talk(agent, [
+                    r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#, "{not json", "", "[]", MCP_HELLO.clone(), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    r#"{"jsonrpc":"2.0","id":"a\"b","method":"nope/nope"}"#, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope"}}"#,
+                    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pawket_inspect"}}"#, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call"}"#,
+                    r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}}"#, r#"{"jsonrpc":"2.0","id":-8,"method":"ping","params":{"a":1}}"#,
+                ])?
+                assert said.len() == 9
+                assert said[0] == r#"{"jsonrpc":"2.0","id":0,"result":{}}"#
+                assert said[1] == MCP_INVALID
+                assert said[3] == r#"{"jsonrpc":"2.0","id":"a\"b","error":{"code":-32601,"message":"nope/nope"}}"#
+                assert said[4] == r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"tool not found"}}"#
+                assert said[5] == r#"{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"failed to deserialize parameters: missing field `url`"}],"isError":true}}"#
+                assert said[6] == r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"tools/call"}}"#
+                assert said[7] == MCP_INVALID
+                assert said[8] == r#"{"jsonrpc":"2.0","id":-8,"result":{}}"#
+            }
+        }?
+    }
+}
+
+test "a conversation that doesn't start with initialize ends" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        for (line, ending) in [
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "!connection closed: initialize request"),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "!connection closed: initialize request"),
+            (r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "!expect initialized request, but received: notifications/initialized"),
+            ("", "!connection closed: initialize request"),
+        ] {
+            with_agent(Policy {}) { agent, _, _ =>
+                provide { std.sys.Stdio.Capture } {
+                    // Nothing after the first real message is answered.
+                    let lines: Vec<str> = [line.clone()]
+                    if line != "" { lines.push(MCP_HELLO.clone()) }
+                    let said = mcp_talk(agent, lines)?
+                    assert said[said.len() - 1] == ending
+                    if line.contains("\"id\"") { assert said.len() == 2 && mcp_at(said[0], "error.code") == "-32602" } else { assert said.len() == 1 }
+                }
+            }?
+        }
+    }
+}

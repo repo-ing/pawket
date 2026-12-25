@@ -1,0 +1,877 @@
+/// The local server's answers, asked directly. Nothing here opens a connection to another
+/// computer: the engine is only given links that it refuses.
+namespace pawket_blood
+
+priv const ST_PORT: u16 = 3987
+priv const ST_EXTENSION: str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+
+pub struct Said { status: u16, headers: Vec<(str, str)>, body: str }
+
+pub fn Said.header(s: Said, name: str) -> str {
+    for (n, v) in s.headers { if n.eq_ignore_ascii_case(name) { return v.clone() } }
+    ""
+}
+pub fn Said.code(s: Said) -> str {
+    if s.header("content-type") != "application/json" { return "not json" }
+    let said = std.json.decode<ServerErrorBody>(s.body) ?? return "no error"
+    said.error.code
+}
+pub fn Said.jobs(s: Said) -> Vec<JobView> {
+    let said = std.json.decode<JobsReport>(s.body) ?? return []
+    said.jobs
+}
+
+priv fn st_request(method: str, target: str, origin: Option<str>, token: Option<str>, body: str) -> ServerRequest {
+    let headers: Vec<(str, str)> = [("host", "127.0.0.1:$ST_PORT")]
+    if origin is .Some(value) { headers.push(("origin", value.clone())) }
+    if token is .Some(value) { headers.push(("x-pawket-token", value.clone())) }
+    if body.len > 0 { headers.push(("content-type", "application/json")) }
+    let cut = std.text.find(target, "?") ?? target.len
+    ServerRequest {
+        method: method.clone(),
+        path: target[0..cut].clone(),
+        query: if cut < target.len { target[cut + 1..target.len].clone() } else { "" },
+        headers,
+        body: ServerBody.Whole { bytes: server_bytes(body) },
+    }
+}
+
+priv fn st_ask(state: ServerState, request: ServerRequest) -> Said needs { Machine, std.sys.Stdio } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let reply = server_answer(state, request, progress)
+    let body = match reply.content {
+        .Empty => "",
+        .Text { text } => text.clone(),
+        .Web { index, .. } => std.text.from_utf8_lossy(state.page[index].bytes),
+        .File { file } => std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(file.fd, file.start, file.len) ?? []),
+    }
+    let said = Said { status: reply.status, headers: reply.headers.clone(), body }
+    ServerReply.close(move reply)
+    said
+}
+
+priv fn st_get(state: ServerState, target: str) -> Said needs { Machine, std.sys.Stdio } {
+    st_ask(state, st_request("GET", target, Option.None, Option.Some(state.token.clone()), ""))
+}
+priv fn st_post(state: ServerState, target: str, body: str) -> Said needs { Machine, std.sys.Stdio } {
+    st_ask(state, st_request("POST", target, Option.None, Option.Some(state.token.clone()), body))
+}
+
+priv fn st_state(output: str) -> ServerState needs { Machine, std.sys.Env } fails { ServerProblem } {
+    ServerState.new(Engine.new(), ST_PORT, output, Option.None)?
+}
+
+/// A finished file whose time ends in `seconds` from now, or already has when `over`.
+priv fn st_add_saved(state: ServerState, id: str, seconds: u64, over: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("${state.session}/$id")?
+    let path = "${state.session}/$id/clip.mp4"
+    std.sys.Fs.write(path, b"media")?
+    let expires = if over { std.sys.Clock.now() } else { server_expiry(seconds) }
+    server_keep_file(state, SavedFile { id: id.clone(), path, filename: "clip.mp4", bytes: 5, ticket: "correct-ticket", expires })
+}
+priv fn st_has_file(state: ServerState, id: str) -> bool {
+    state.files.with { files =>
+        for f in files { if f.id == id { return true } }
+        false
+    }
+}
+priv fn st_file_count(state: ServerState) -> u64 { state.files.with { files => files.len() } }
+
+priv fn st_media(url: str, file: str) -> MediaInfo {
+    MediaInfo {
+        source_url: url.clone(), title: "Clip", provider: "",
+        formats: [MediaFormat { id: "source-1", url: file.clone(), extension: "mp4", mime_type: "video/mp4", kind: MediaKind.Video }],
+    }
+}
+priv fn st_spec() -> JobSpec {
+    let info = st_media("https://example.com/watch", "https://example.com/a.mp4")
+    JobSpec { source_url: info.source_url.clone(), selection: Selection.capture(Option.None, info, info.formats[0]), save_to_folder: false }
+}
+priv fn st_queue(state: ServerState, id: str) -> JobRun needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    state.jobs.enqueue(id, "Clip", Option.Some("720p"), "web", st_spec())?
+}
+priv fn st_input(url: str, format_id: Option<str>) -> DownloadInput { DownloadInput { url: url.clone(), format_id: format_id.clone() } }
+priv fn st_result(path: str, bytes: u64) -> DownloadResult {
+    DownloadResult { filename: "clip.mp4", path: path.clone(), bytes, source_url: "https://example.com/watch", note: Option.None }
+}
+/// The code a selection is refused with, or the chosen file's link.
+priv fn st_choose(state: ServerState, input: DownloadInput) -> str needs { Machine } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    try {
+        let (_, format) = server_selection(state, input, progress)?
+        format.url.clone()
+    } catch { ServerRefusal { status, code, .. } => "$status $code" }
+}
+
+test "origins are exact and Chrome ids are checked" {
+    assert server_allowed_origin("http://127.0.0.1:3987", ST_PORT)
+    assert server_allowed_origin("http://localhost:3987", ST_PORT)
+    assert server_allowed_origin("http://[::1]:3987", ST_PORT)
+    assert server_allowed_origin(ST_EXTENSION, ST_PORT)
+    for bad in ["https://evil.example", "http://127.0.0.1:3987.evil.example", "http://localhost:80", "null", "", "chrome-extension://bad",
+        "chrome-extension://", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/evil", "chrome-extension://abcdefghijklmnopabcdefghijklmnoq",
+        "chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP", "http://127.0.0.1:3987/", "https://127.0.0.1:3987", "http://LOCALHOST:3987"] {
+        std.test.assert_msg(!server_allowed_origin(bad, ST_PORT), bad)
+    }
+}
+
+test "a wrong host and an untrusted origin are refused" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for host in ["rebound.example:3987", "127.0.0.1", "127.0.0.1:80", "localhost.evil.example:3987", "", "127.0.0.1:3987 ", "127.1:3987"] {
+            let request = st_request("GET", "/health", Option.None, Option.None, "")
+            request.headers[0] = ("host", host.clone())
+            let said = st_ask(state, request)
+            std.test.assert_msg(said.status == 403 && said.code() == "invalid_host", host)
+        }
+        for host in ["localhost:3987", "[::1]:3987"] {
+            let request = st_request("GET", "/health", Option.None, Option.None, "")
+            request.headers[0] = ("Host", host.clone())
+            std.test.assert_msg(st_ask(state, request).status == 200, host)
+        }
+        let said = st_ask(state, st_request("GET", "/health", Option.Some("https://evil.example"), Option.None, ""))
+        assert said.status == 403
+        assert said.header("access-control-allow-origin") == ""
+        assert said.code() == "origin_denied"
+        // Two of either, even when both are fine by themselves.
+        for name in ["origin", "host"] {
+            let request = st_request("GET", "/health", Option.Some(ST_EXTENSION), Option.None, "")
+            request.headers.push((name.clone(), if name == "host" { "127.0.0.1:3987" } else { ST_EXTENSION }))
+            std.test.assert_msg(st_ask(state, request).status == 403, name)
+        }
+        let no_host = st_request("GET", "/health", Option.None, Option.None, "")
+        no_host.headers = []
+        assert st_ask(state, no_host).code() == "invalid_host"
+    }
+}
+
+test "allowed extensions can read pairing errors" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for token in ["", "wrong-token"] {
+            let given: Option<str> = if token.len == 0 { Option.None } else { Option.Some(token.clone()) }
+            let said = st_ask(state, st_request("POST", "/v1/inspect", Option.Some(ST_EXTENSION), given, "{\"url\":\"https://example.com/file.mp4\"}"))
+            assert said.status == 401
+            assert said.header("access-control-allow-origin") == ST_EXTENSION
+            assert said.header("cache-control") == "no-store"
+            assert said.code() == "pairing_required"
+        }
+    }
+}
+
+test "every answer carries the protective headers, and tokens differ" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state("${dir.path()}/a")?
+        defer ServerState.close(move state)
+        let other = st_state("${dir.path()}/b")?
+        defer ServerState.close(move other)
+        assert state.token.len == 64
+        assert state.token != other.token
+        for target in ["/", "/health", "/nothing", "/v1/jobs", "/style.css", "/v1/files/x"] {
+            let said = st_ask(state, st_request("GET", target, Option.None, Option.None, ""))
+            std.test.assert_msg(said.header("cache-control") == "no-store", target)
+            std.test.assert_msg(said.header("x-content-type-options") == "nosniff", target)
+            std.test.assert_msg(said.header("referrer-policy") == "no-referrer", target)
+            std.test.assert_msg(said.header("x-frame-options") == "DENY", target)
+            std.test.assert_msg(said.header("content-security-policy").contains("frame-ancestors 'none'"), target)
+            std.test.assert_msg(said.header("vary") == "Origin", target)
+            std.test.assert_msg(said.header("access-control-allow-origin") == "", target)
+        }
+        let page = st_ask(state, st_request("GET", "/", Option.None, Option.None, ""))
+        assert page.header("content-type") == "text/html; charset=utf-8"
+        assert page.body.contains(state.token)
+        assert !page.body.contains("__SESSION_TOKEN__")
+    }
+}
+
+test "learned routes need pairing and name the network" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let unpaired = st_ask(state, st_request("GET", "/v1/routes", Option.None, Option.None, ""))
+        assert unpaired.status == 401
+        assert unpaired.code() == "pairing_required"
+        let paired = st_get(state, "/v1/routes")
+        assert paired.status == 200
+        assert paired.body.starts_with("{\"network\":\"")
+        assert paired.body.ends_with("\"entries\":[]}")
+    }
+}
+
+test "another site cannot make the page look a link up" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let shared = "/?url=https%3A%2F%2Fexample.com%2Fa.mp3"
+        // The address bar, a share sheet, the desktop app and old browsers may.
+        for (site, status) in [("cross-site", 303u16), ("same-site", 303), ("none", 200), ("same-origin", 200), ("", 200)] {
+            let request = st_request("GET", shared, Option.None, Option.None, "")
+            if site.len > 0 { request.headers.push(("Sec-Fetch-Site", site.clone())) }
+            let said = st_ask(state, request)
+            std.test.assert_msg(said.status == status, site)
+            std.test.assert_msg(said.header("location") == (if status == 303 { "/" } else { "" }), site)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct StIcon { src: str }
+@derive(std.Json)
+priv struct StShareParams { url: str }
+@derive(std.Json)
+priv struct StShare { action: str, params: StShareParams }
+@derive(std.Json)
+priv struct StManifest { share_target: StShare, icons: Vec<StIcon> }
+
+test "the page can be installed and receive shared links" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let said = st_ask(state, st_request("GET", "/manifest.webmanifest", Option.None, Option.None, ""))
+        assert said.status == 200
+        assert said.header("content-type") == "application/manifest+json"
+        let manifest = std.json.decode<StManifest>(said.body)?
+        assert manifest.share_target.action == "/"
+        assert manifest.share_target.params.url == "url"
+        assert manifest.icons.len() > 0
+        for icon in manifest.icons {
+            let picture = st_ask(state, st_request("GET", icon.src, Option.None, Option.None, ""))
+            std.test.assert_msg(picture.status == 200, icon.src)
+            assert picture.header("content-type") == "image/png"
+            assert picture.body.contains("PNG")
+        }
+        // A shared link arrives as a query on the page itself.
+        assert st_ask(state, st_request("GET", "/?url=https%3A%2F%2Fexample.com%2Fv", Option.None, Option.None, "")).status == 200
+    }
+}
+
+test "an extension cannot read the website's pairing token" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for method in ["GET", "HEAD", "POST"] {
+            let said = st_ask(state, st_request(method, "/", Option.Some(ST_EXTENSION), Option.None, ""))
+            assert said.status == 403
+            assert said.code() == "pairing_required"
+            assert !said.body.contains(state.token)
+        }
+    }
+}
+
+test "a preflight allows the pairing header without asking for a token" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for (method, asked, status) in [("POST", "content-type, x-pawket-token", 204u16), ("GET", "Content-Type,,X-PAWKET-TOKEN ,", 204), ("GET", "", 204),
+            ("DELETE", "", 400), ("", "", 400), ("post", "", 400), ("POST", "authorization", 400), ("POST", "content-type, cookie", 400)] {
+            let request = st_request("OPTIONS", "/v1/inspect", Option.Some(ST_EXTENSION), Option.None, "")
+            if method.len > 0 { request.headers.push(("access-control-request-method", method.clone())) }
+            if asked.len > 0 { request.headers.push(("access-control-request-headers", asked.clone())) }
+            let said = st_ask(state, request)
+            std.test.assert_msg(said.status == status, "$method $asked")
+            assert said.header("access-control-allow-origin") == ST_EXTENSION
+            if status == 400 { assert said.code() == "invalid_preflight" }
+        }
+        let without_origin = st_request("OPTIONS", "/v1/inspect", Option.None, Option.None, "")
+        without_origin.headers.push(("access-control-request-method", "POST"))
+        assert st_ask(state, without_origin).code() == "invalid_preflight"
+    }
+}
+
+test "malformed JSON and unsafe links have structured errors" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let token = Option.Some(state.token.clone())
+        let said = st_ask(state, st_request("POST", "/v1/inspect", Option.Some(ST_EXTENSION), token, "{"))
+        assert said.status == 400
+        assert said.code() == "invalid_request"
+        let unsafe_link = st_ask(state, st_request("POST", "/v1/inspect", Option.Some(ST_EXTENSION), token, "{\"url\":\"file:///private/file.mp4\"}"))
+        assert unsafe_link.status == 422
+        assert unsafe_link.header("access-control-allow-origin") == ST_EXTENSION
+        assert unsafe_link.code() == "invalid_url"
+        for (body, status) in [("[]", 422u16), ("null", 422), ("{}", 422), ("{\"url\":5}", 422), ("{\"url\":null}", 422), ("{\"url\":\"SECRET\",}", 400), ("{\"url\":\"SECRET\"} x", 400), ("\"SECRET\"", 422), ("{\"url\":\"a\",\"format_id\":7}", 422)] {
+            for target in ["/v1/download", "/v1/jobs"] {
+                let odd = st_post(state, target, body)
+                std.test.assert_msg(odd.status == status, body)
+                assert odd.code() == "invalid_request"
+                assert !odd.body.contains("SECRET")
+            }
+        }
+    }
+}
+
+test "a body must be small, whole and say that it is JSON" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let link = "{\"url\":\"http://example.com/\"}"
+        for (kind, status) in [("application/json", 422u16), ("Application/JSON ; charset=utf-8", 422), ("application/ld+json", 422), ("text/plain", 415),
+            ("", 415), ("application/x-www-form-urlencoded", 415), ("text/json", 415), ("application/jsonp", 415), (";", 415)] {
+            let request = st_request("POST", "/v1/inspect", Option.None, Option.Some(state.token.clone()), "")
+            request.body = ServerBody.Whole { bytes: server_bytes(link) }
+            if kind.len > 0 { request.headers.push(("content-type", kind.clone())) }
+            let said = st_ask(state, request)
+            std.test.assert_msg(said.status == status, kind)
+        }
+        let large = st_request("POST", "/v1/inspect", Option.None, Option.Some(state.token.clone()), link)
+        large.body = ServerBody.TooLarge
+        let said = st_ask(state, large)
+        assert said.status == 413
+        assert said.body.contains("The request exceeds the 8 KiB limit.")
+        let not_text = st_request("POST", "/v1/inspect", Option.None, Option.Some(state.token.clone()), link)
+        not_text.body = ServerBody.Whole { bytes: [123, 255, 254, 125] }
+        assert st_ask(state, not_text).status == 400
+        // Deep nesting must be refused, not end the program.
+        let deep = ""
+        for _ in 0..8000 { deep.push("[") }
+        assert st_post(state, "/v1/inspect", deep).status == 400
+    }
+}
+
+test "unknown addresses and methods are named, whatever they look like" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for target in ["", "/nothing", "//", "/v1", "/v1/", "/v1/jobs/", "/v1/jobs//cancel", "/v1/jobs/a/b/c", "/v1/jobs/a/other", "/v1/files", "/v1/files/", "/v1/files/a/b",
+            "/v1/folder/", "/web/index.html", "/pkg/", "/pkg/../server.blood", "/style.css/", "/%2e%2e/etc/passwd", "/index.html", "é", "/v1/jobs/é", "*", "/pkg/pawket_browser.d.ts"] {
+            let said = st_get(state, target)
+            std.test.assert_msg(said.status == 404 && said.code() == "not_found", target)
+        }
+        for (method, target, allowed) in [("POST", "/", "GET, HEAD"), ("DELETE", "/v1/jobs", "GET, HEAD, POST"), ("GET", "/v1/inspect", "POST"), ("PUT", "/style.css", "GET, HEAD"),
+            ("GET", "/v1/jobs/a/cancel", "POST"), ("POST", "/v1/files/a", "GET, HEAD"), ("GET", "/v1/folder/status", "POST"), ("POST", "/health", "GET, HEAD")] {
+            let said = st_ask(state, st_request(method, target, Option.None, Option.Some(state.token.clone()), ""))
+            std.test.assert_msg(said.status == 405 && said.code() == "method_not_allowed", target)
+            std.test.assert_msg(said.header("allow") == allowed, target)
+        }
+        // Ids that can't be decoded, or that decode to something odd.
+        assert st_post(state, "/v1/jobs/%ff/cancel", "").status == 400
+        assert st_post(state, "/v1/jobs/%/cancel", "").status == 400
+        assert st_post(state, "/v1/jobs/..%2f..%2fx/retry", "").code() == "job_not_found"
+    }
+}
+
+test "file tickets are required and the original bytes are sent" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        st_add_saved(state, "one", 60, false)?
+        for (target, status) in [("/v1/files/one", 400u16), ("/v1/files/one?other=1", 400), ("/v1/files/one?ticket=wrong", 401), ("/v1/files/one?ticket=", 401), ("/v1/files/one?ticket=correct-ticket1", 401)] {
+            let said = st_ask(state, st_request("GET", target, Option.None, Option.None, ""))
+            std.test.assert_msg(said.status == status && said.code() == "invalid_ticket", target)
+        }
+        let said = st_ask(state, st_request("GET", "/v1/files/one?ticket=correct-ticket", Option.None, Option.None, ""))
+        assert said.status == 200
+        assert said.header("content-disposition") == "attachment; filename=\"clip.mp4\""
+        assert said.header("content-type") == "application/octet-stream"
+        assert said.body == "media"
+    }
+}
+
+test "a file can be fetched in parts" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        st_add_saved(state, "one", 60, false)?
+        for (range, status, body, place) in [("bytes=1-3", 206u16, "edi", "bytes 1-3/5"), ("bytes=3-", 206, "ia", "bytes 3-4/5"), ("bytes=-2", 206, "ia", "bytes 3-4/5"),
+            ("bytes=5-", 416, "", "bytes */5"), ("bytes=0-1,3-4", 200, "media", ""), ("nonsense", 200, "media", "")] {
+            let request = st_request("GET", "/v1/files/one?ticket=correct-ticket", Option.None, Option.None, "")
+            request.headers.push(("Range", range.clone()))
+            let said = st_ask(state, request)
+            std.test.assert_msg(said.status == status, range)
+            std.test.assert_msg(said.body == body, range)
+            std.test.assert_msg(said.header("content-range") == place, range)
+            assert said.header("accept-ranges") == "bytes"
+        }
+        // Pawket gives out no version to compare with, so a conditional range is the whole file.
+        let conditional = st_request("GET", "/v1/files/one?ticket=correct-ticket", Option.None, Option.None, "")
+        conditional.headers.push(("Range", "bytes=1-3"))
+        conditional.headers.push(("If-Range", "\"x\""))
+        assert st_ask(state, conditional).status == 200
+        let head = st_request("HEAD", "/v1/files/one?ticket=correct-ticket", Option.None, Option.None, "")
+        head.headers.push(("Range", "bytes=1-3"))
+        assert st_ask(state, head).status == 200
+    }
+}
+
+test "a file that was deleted, or became a link, is no longer sent" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        std.sys.Fs.write("${dir.path()}/private.txt", b"private")?
+        for id in ["gone", "link", "outside"] { st_add_saved(state, id, 60, false)? }
+        std.sys.Fs.remove("${state.session}/gone/clip.mp4")?
+        std.sys.Fs.remove("${state.session}/link/clip.mp4")?
+        std.sys.Fs.symlink("${dir.path()}/private.txt", "${state.session}/link/clip.mp4")?
+        server_keep_file(state, SavedFile { id: "outside", path: "${dir.path()}/private.txt", filename: "private.txt", bytes: 7, ticket: "correct-ticket", expires: server_expiry(60) })
+        for id in ["gone", "link", "outside"] {
+            let said = st_get(state, "/v1/files/$id?ticket=correct-ticket")
+            std.test.assert_msg(said.status == 404 && said.code() == "file_expired", id)
+            assert !said.body.contains("private")
+        }
+    }
+}
+
+test "a filename can't write into its header" {
+    assert server_plain_name("a\"; x=\r\nSet-Cookie: b/é.mp4") == "a xSet-Cookie b.mp4"
+    assert server_plain_name("日本") == ""
+}
+
+test "expired files lose their tickets and are removed" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        st_add_saved(state, "old", 0, true)?
+        let said = st_get(state, "/v1/files/old?ticket=correct-ticket")
+        assert said.status == 404
+        assert said.code() == "file_expired"
+        assert !std.sys.Fs.exists("${state.session}/old")?
+        assert std.sys.Fs.exists(state.session)?
+    }
+}
+
+test "retention removes the oldest" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        for i in 0..SERVER_MAX_FILES + 1 { st_add_saved(state, "file-$i", 600 + i, false)? }
+        server_prune_files(state)
+        assert st_file_count(state) == SERVER_MAX_FILES
+        assert !st_has_file(state, "file-0")
+        assert !std.sys.Fs.exists("${state.session}/file-0")?
+        assert std.sys.Fs.exists("${state.session}/file-1/clip.mp4")?
+        st_add_saved(state, "large", 1800, false)?
+        server_prune_files(state)
+        assert st_has_file(state, "large")
+        assert !st_has_file(state, "file-1")
+    }
+}
+
+test "ending a session keeps the person's own folder" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/keep.txt", b"existing file")?
+        let session = {
+            let state = st_state(dir.path())?
+            defer ServerState.close(move state)
+            st_add_saved(state, "one", 60, false)?
+            assert (std.sys.Fs.stat(state.session)?.mode & 0o777) == 0o700
+            state.session.clone()
+        }
+        assert !std.sys.Fs.exists(session)?
+        assert std.sys.Fs.read_text("${dir.path()}/keep.txt")? == "existing file"
+    }
+}
+
+test "a second server on the same folder is refused and leaves nothing behind" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let second: Result<ServerState, ServerProblem> = try { Result.Ok(st_state(dir.path())?) } catch { e => Result.Err(e) }
+        let refused = match move second {
+            .Ok(other) => {
+                ServerState.close(move other)
+                false
+            },
+            .Err(_) => true,
+        }
+        assert refused
+        let sessions = 0u64
+        for entry in std.sys.Fs.list(dir.path())? { if entry.name.starts_with("pawket-session-") { sessions += 1 } }
+        assert sessions == 1
+    }
+}
+
+test "inspected choices do not drift between tabs or later inspections" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let url = "https://example.com/post"
+        let first = server_remember(state, url, st_media(url, "https://example.com/first.mp4")) ?? st_media("", "")
+        let second = server_remember(state, url, st_media(url, "https://example.com/second.mp4")) ?? st_media("", "")
+        assert first.formats[0].id != second.formats[0].id
+        let id = first.formats[0].id.clone()
+        assert st_choose(state, st_input(url, Option.Some(id.clone()))) == "https://example.com/first.mp4"
+        assert st_choose(state, st_input(" $url\n", Option.Some(id.clone()))) == "https://example.com/first.mp4"
+        assert st_choose(state, st_input("https://example.com/other", Option.Some(id.clone()))) == "409 inspection_mismatch"
+        let plan = id[0..id.len - 1]
+        for (odd, said) in [("${plan}1", "422 format_unavailable"), ("${plan}18446744073709551615", "422 format_unavailable"), ("${plan}99999999999999999999999", "409 inspection_required"),
+            ("${plan}-1", "409 inspection_required"), (plan.clone(), "409 inspection_required"), ("plan_", "409 inspection_required"), ("plan__", "409 inspection_required"),
+            ("plan_x_0", "409 inspection_expired"), ("source-1", "409 inspection_required"), ("", "409 inspection_required"), ("plan_é_é", "409 inspection_required")] {
+            std.test.assert_msg(st_choose(state, st_input(url, Option.Some(odd.clone()))) == said, odd)
+        }
+    }
+}
+
+test "only the newest inspections are kept" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let url = "https://example.com/post"
+        let ids: Vec<str> = []
+        for _ in 0..SERVER_MAX_PLANS + 1 {
+            let kept = server_remember(state, url, st_media(url, "https://example.com/a.mp4")) ?? st_media("", "")
+            ids.push(kept.formats[0].id.clone())
+        }
+        assert state.plans.with { plans => plans.len() } == SERVER_MAX_PLANS
+        assert st_choose(state, st_input(url, Option.Some(ids[0].clone()))) == "409 inspection_expired"
+        assert st_choose(state, st_input(url, Option.Some(ids[1].clone()))) == "https://example.com/a.mp4"
+    }
+}
+
+test "an expired inspection asks to press Find again" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let url = "https://example.com/post"
+        let info = server_remember(state, url, st_media(url, "https://example.com/clip.mp4")) ?? st_media("", "")
+        let now = std.sys.Clock.now()
+        state.plans.with { plans => for i in 0..plans.len() { plans[i].expires = now } }
+        assert st_choose(state, st_input(url, Option.Some(info.formats[0].id.clone()))) == "409 inspection_expired"
+    }
+}
+
+test "a surface's tag is short and plain" {
+    for (given, tag) in [("web", "web"), ("", "api"), ("é/..", "api"), ("chrome ext\r\n-1", "chromeext-1"), ("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwx")] {
+        std.test.assert_msg(server_client_tag(DownloadInput { url: "", client: Option.Some(given.clone()) }) == tag, given)
+    }
+    assert server_client_tag(DownloadInput { url: "" }) == "api"
+}
+
+test "history needs pairing, lists saved files and can be cleared" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let unpaired = st_ask(state, st_request("GET", "/v1/history", Option.None, Option.None, ""))
+        assert unpaired.status == 401
+        assert unpaired.code() == "pairing_required"
+        state.history.record(HistoryEntry.now("Clip", "https://example.com/a", "clip.mp4", 42, "x"))?
+        let listed = st_get(state, "/v1/history")
+        assert listed.status == 200
+        let report = std.json.decode<HistoryReport>(listed.body)?
+        assert report.entries[0].filename == "clip.mp4"
+        assert report.entries[0].bytes == 42
+        let cleared = st_post(state, "/v1/history/clear", "")
+        assert cleared.status == 200
+        assert cleared.body == "{\"entries\":[]}"
+        assert state.history.list().len() == 0
+    }
+}
+
+test "jobs need pairing, report progress and can be marked delivered" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        assert st_ask(state, st_request("GET", "/v1/jobs", Option.None, Option.None, "")).status == 401
+        let run = st_queue(state, "job1")?
+        defer JobRun.release(move run)
+        assert state.jobs.start(run)?
+        let listed = st_get(state, "/v1/jobs")
+        assert listed.body.contains("\"bytes_total\":null")
+        let job = listed.jobs()[0].clone()
+        assert job.status == JobStatus.Running
+        assert job.bytes_done == 0
+        assert !job.delivered
+        assert state.jobs.publish(run, "clip.mp4", Option.None, Option.Some("/v1/files/job1?ticket=t"), 123) { Option.None }?
+        let delivered = st_post(state, "/v1/jobs/job1/delivered", "")
+        assert delivered.status == 200
+        assert delivered.body == "{\"claimed\":true}"
+        assert state.jobs.list()[0].delivered
+        assert st_post(state, "/v1/jobs/job1/delivered", "").body == "{\"claimed\":false}"
+        let missing = st_post(state, "/v1/jobs/nope/delivered", "")
+        assert missing.status == 404
+        assert missing.code() == "job_not_found"
+    }
+}
+
+test "starting a job refuses a bad link before it is queued" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let said = st_post(state, "/v1/jobs", "{\"url\":\"http://example.com/a.mp4\"}")
+        assert said.status == 422
+        assert said.code() == "invalid_url"
+        assert state.jobs.list().len() == 0
+    }
+}
+
+test "cancel and retry need pairing and stop queued work" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        state.slots.acquire(3)
+        let run = st_queue(state, "queue")?
+        let info = st_media("https://example.com/watch", "https://example.com/a.mp4")
+        let format = info.formats[0].clone()
+        server_spawn_job(state, JobWork { run: move run, spec: st_spec(), inspected: Option.Some((info, format)) })
+        scope {
+            let worker = fork { server_job_worker(state) }
+            for action in ["cancel", "retry"] {
+                assert st_ask(state, st_request("POST", "/v1/jobs/queue/$action", Option.None, Option.None, "")).status == 401
+            }
+            let cancelled = st_post(state, "/v1/jobs/queue/cancel", "")
+            let retried = st_post(state, "/v1/jobs/queue/retry", "")
+            let queued = state.jobs.list()[0].status
+            let again = st_post(state, "/v1/jobs/queue/cancel", "")
+            let missing = st_post(state, "/v1/jobs/missing/retry", "")
+            state.slots.release(3)
+            state.work.close()
+            std.tasks.Task.join_ok(move worker)
+            assert cancelled.status == 200
+            let job = cancelled.jobs()[0].clone()
+            assert job.status == JobStatus.Cancelled
+            assert job.retryable
+            assert !job.cancellable
+            assert retried.status == 200
+            assert queued == JobStatus.Queued
+            assert again.status == 200
+            assert missing.status == 404
+        }
+        assert st_file_count(state) == 0
+        assert !std.sys.Fs.exists("${state.session}/queue")?
+    }
+}
+
+test "a stopped job cannot publish a prepared file or a local copy" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.r#test.TempDir.with_prefix("pawket-folder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let run = st_queue(state, "prepared")?
+        defer JobRun.release(move run)
+        let stopped = state.jobs.cancel("prepared")?
+        defer JobSignal.release(move stopped)
+        let source = "${state.session}/source.mp4"
+        std.sys.Fs.write(source, b"media")?
+        std.sys.Fs.write("${folder.path()}/staged", b"media")?
+        assert !server_publish_copy(state, run, st_result(source, 5), StagedCopy { path: "${folder.path()}/staged", folder: folder.path() })?
+        assert std.sys.Fs.list(folder.path())?.len() == 0
+        assert !server_publish_file(state, run, st_result(source, 5))?
+        assert st_file_count(state) == 0
+    }
+}
+
+test "cancelling reports a cleanup that keeps failing" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let path = "${state.session}/not-a-directory"
+        std.sys.Fs.write(path, b"cannot remove a regular file with everything in it")?
+        let said = scope {
+            let worker = fork { st_failing_cleanup(state, path) }
+            while state.jobs.list().len() == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            let said = st_post(state, "/v1/jobs/cleanup/cancel", "")
+            std.tasks.Task.join_ok(move worker)
+            said
+        }
+        assert said.status == 200
+        let job = said.jobs()[0].clone()
+        assert job.status == JobStatus.Interrupted
+        assert (job.error ?? JobError { code: "", message: "" }).code == "cleanup_failed"
+        assert job.retryable
+        assert std.sys.Fs.exists(path)?
+    }
+}
+/// Has a job, waits until it is stopped, then fails to clean up after it.
+priv fn st_failing_cleanup(state: ServerState, path: str) needs { Machine, std.sys.Stdio } {
+    let run = st_queue(state, "cleanup") ?? return
+    while !run.progress.stopped() { std.sys.Clock.sleep(std.time.millis(5)) }
+    server_cleanup(state, run, path, 0)
+    JobRun.release(move run)
+}
+
+test "publishing a local copy keeps files that are there, and stays done when cleanup fails" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.r#test.TempDir.with_prefix("pawket-folder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let run = st_queue(state, "collision")?
+        defer JobRun.release(move run)
+        let root = folder.path()
+        std.sys.Fs.write("$root/clip.mp4", b"original")?
+        std.sys.Fs.write("$root/staged", b"new media")?
+        assert server_publish_copy(state, run, st_result("$root/staged", 9), StagedCopy { path: "$root/staged", folder: root.clone() })?
+        assert std.sys.Fs.read_text("$root/clip.mp4")? == "original"
+        assert std.sys.Fs.read_text("$root/clip (2).mp4")? == "new media"
+        assert !std.sys.Fs.exists("$root/staged")?
+        let path = "${state.session}/not-a-directory"
+        std.sys.Fs.write(path, b"cleanup failure fixture")?
+        server_cleanup(state, run, path, 0)
+        let job = state.jobs.list()[0].clone()
+        assert job.filename == Option.Some("clip (2).mp4")
+        assert job.status == JobStatus.Done
+        assert job.delivered && job.url is .None
+        assert !job.retryable && job.error is .None
+    }
+}
+
+test "names for a copy never leave the folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-folder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for bad in ["", ".", "..", "a/b.mp4", "../b.mp4", "/etc/passwd", "a/"] {
+            let named = try { server_available_filename(dir.path(), bad)? } catch { ServerProblem { message } => message }
+            std.test.assert_msg(named == "Invalid media filename", bad)
+        }
+        for (name, second) in [("a.b.mp4", "a.b (2).mp4"), ("clip", "clip (2)"), (".hidden", ".hidden (2)"), ("é.mp3", "é (2).mp3")] {
+            std.sys.Fs.write("${dir.path()}/$name", b"x")?
+            assert (server_available_filename(dir.path(), name) ?? "none") == second
+        }
+    }
+}
+
+test "a restarted server shows interrupted jobs without their old tickets" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        {
+            let state = st_state(dir.path())?
+            defer ServerState.close(move state)
+            let run = st_queue(state, "restored")?
+            defer JobRun.release(move run)
+            assert state.jobs.start(run)?
+        }
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let said = st_get(state, "/v1/jobs")
+        let job = said.jobs()[0].clone()
+        assert job.status == JobStatus.Interrupted
+        assert job.retryable
+        assert !said.body.contains("\"url\":")
+    }
+}
+
+test "removing an expired attempt cannot take a retry's folder" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let old = "${state.session}/same/1"
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write("$old/old.mp4", b"old")?
+        server_keep_file(state, SavedFile { id: "same", path: "$old/old.mp4", filename: "old.mp4", bytes: 3, ticket: "old-ticket", expires: std.sys.Clock.now() })
+        let first = st_queue(state, "same")?
+        let published = state.jobs.publish(first, "old.mp4", Option.None, Option.Some("old-ticket"), 3) { Option.None } ?? false
+        JobRun.release(move first)
+        assert published
+        state.jobs.expire_prepared(["same"])?
+        let (retry, _) = state.jobs.retry("same")?
+        defer JobRun.release(move retry)
+        let new = "${state.session}/same/2"
+        std.sys.Fs.make_dir_all(new)?
+        std.sys.Fs.write("$new/new.part", b"keep")?
+        server_prune_files(state)
+        assert !std.sys.Fs.exists(old)?
+        assert std.sys.Fs.read_text("$new/new.part")? == "keep"
+        assert state.jobs.list()[0].status == JobStatus.Queued
+    }
+}
+
+test "work slots limit one-shot requests, but kept inspections still queue" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        state.slots.acquire(3)
+        for target in ["/v1/jobs", "/v1/inspect", "/v1/download"] {
+            let busy = st_post(state, target, "{\"url\":\"https://8.8.8.8/file.mp4\"}")
+            std.test.assert_msg(busy.status == 429 && busy.code() == "busy", target)
+        }
+        assert state.jobs.list().len() == 0
+        let source = "https://example.com/watch?source=saved#fragment-not-saved"
+        let info = server_remember(state, source, st_media(source, "https://8.8.8.8/file.mp4")) ?? st_media("", "")
+        let queued = st_post(state, "/v1/jobs", "{\"url\":\"$source\",\"format_id\":\"${info.formats[0].id}\"}")
+        assert queued.status == 200
+        let job = state.jobs.list()[0].clone()
+        assert job.source_url == "https://example.com/watch?source=saved"
+        assert job.client == "api"
+        scope {
+            let worker = fork { server_job_worker(state) }
+            let cancelled = st_post(state, "/v1/jobs/${job.id}/cancel", "")
+            state.slots.release(3)
+            state.work.close()
+            std.tasks.Task.join_ok(move worker)
+            assert cancelled.status == 200
+        }
+        assert state.slots.available_permits() == 3
+    }
+}
+
+test "what Pawket can do is written like the Rust version" {
+    provide { std.sys.Host } {
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let text = server_capability_text(engine)
+        assert text.starts_with("{\"name\":\"pawket\",\"version\":\"0.5.0\",\"providers\":[\"direct_https\",\"html_media\",\"x\"],\"ytdlp_version\":null,\"playlists\":false,\"accounts\":null,\"streaming_formats\":false,\"unsupported_providers\":[\"youtube\",\"tiktok\"],\"preview_providers\":[],")
+        assert text.contains("\"speech\":{\"available\":false,\"model\":null},\"conversion_outputs\":[],\"max_media_bytes\":null,\"inspection_ttl_seconds\":600,\"file_ttl_seconds\":1800,\"max_retained_files\":20,\"max_retained_bytes\":null,")
+        engine.ffmpeg = Option.Some("/usr/bin/ffmpeg")
+        engine.youtube_preview = true
+        let more = server_capability_text(engine)
+        assert more.contains("\"hls\",\"soundcloud\"]")
+        assert more.contains("\"unsupported_providers\":[\"tiktok\"],\"preview_providers\":[\"youtube\"]")
+        assert more.contains("\"conversion_outputs\":[\"mp3\",\"mp4\"]")
+    }
+}

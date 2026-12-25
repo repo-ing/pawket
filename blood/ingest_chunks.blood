@@ -1,0 +1,207 @@
+/// Timed segments joined into chunks an agent can read, search and cite.
+namespace pawket_blood
+
+/// A chunk this long ends at the next sentence end.
+const CHUNK_LONG_ENOUGH_MS: u64 = 30_000
+/// A chunk ends before the segment that would take it past this.
+const CHUNK_TOO_LONG_MS: u64 = 60_000
+/// When no sentence ends in the second half, an earlier end will do if the
+/// chunk still has some length.
+const CHUNK_WORTH_KEEPING_MS: u64 = 15_000
+
+/// About 30 to 60 seconds of what was said, and the pictures from then.
+@derive(std.Json, Eq, Show)
+pub struct IngestChunk {
+    pub index: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: str,
+    /// Filenames of the key pictures taken during this chunk.
+    pub frames: Vec<str>,
+}
+
+/// A key picture's filename and its time.
+pub struct IngestShot { pub filename: str, pub at_ms: u64 }
+
+/// Join segments, which are in order of time, into chunks. Every segment is
+/// in one chunk, whole. Each chunk starts later than the one before it, so a
+/// start time is enough to continue from.
+pub fn ingest_chunks_build(segments: Vec<Segment>) -> Vec<IngestChunk> {
+    let chunks: Vec<IngestChunk> = Vec.new()
+    let from = 0u64
+    while from < segments.len() {
+        let to = chunk_end(segments, from)
+        let end_ms = 0u64
+        let text = ""
+        for i in from..to {
+            if segments[i].end_ms > end_ms { end_ms = segments[i].end_ms }
+            if i > from { text.push(" ") }
+            text.push(segments[i].text)
+        }
+        chunks.push(IngestChunk { index: chunks.len(), start_ms: segments[from].start_ms, end_ms, text, frames: Vec.new() })
+        from = to
+    }
+    chunks
+}
+
+/// Where the chunk that starts at segment `from` ends: the first segment that isn't in it.
+priv fn chunk_end(segments: Vec<Segment>, from: u64) -> u64 {
+    let start_ms = segments[from].start_ms
+    let end_ms = start_ms
+    // Where the chunk could end: after a sentence, or after any segment. A sentence end's length
+    // says whether it is long enough or only better than nothing.
+    let sentence: Option<u64> = Option.None
+    let sentence_ms = 0u64
+    let any: Option<u64> = Option.None
+    for i in from..segments.len() {
+        if segments[i].end_ms > end_ms { end_ms = segments[i].end_ms }
+        let length_ms = end_ms - start_ms
+        if length_ms > CHUNK_TOO_LONG_MS {
+            if sentence is .Some(end) { return end }
+            if any is .Some(end) { return end }
+        }
+        // Segments that start together stay together.
+        if i + 1 < segments.len() && segments[i + 1].start_ms <= segments[i].start_ms { continue }
+        any = Option.Some(i + 1)
+        // The first end past `CHUNK_LONG_ENOUGH_MS`, or the last before it.
+        if chunk_ends_sentence(segments[i].text) && length_ms >= CHUNK_WORTH_KEEPING_MS && (sentence is .None || sentence_ms < CHUNK_LONG_ENOUGH_MS) {
+            sentence = any
+            sentence_ms = length_ms
+        }
+    }
+    // What is left fits in one chunk.
+    segments.len()
+}
+
+/// Whether the text closes a sentence, before any quote or bracket.
+priv fn chunk_ends_sentence(text: str) -> bool {
+    let rest = std.text.trim_end(text)
+    loop {
+        let before = rest.len
+        for close in ["\"", "'", "”", "’", "»", ")", "]", "」", "』"] {
+            if rest.ends_with(close) {
+                rest = rest[0..rest.len - close.len].clone()
+                break
+            }
+        }
+        if rest.len == before { break }
+    }
+    for stop in [".", "!", "?", "…", "。", "！", "？", "।", "؟"] {
+        if rest.ends_with(stop) { return true }
+    }
+    false
+}
+
+/// Give each picture to the chunk under way then, or to the first chunk when
+/// nothing had been said yet.
+pub fn ingest_chunks_place_frames(mut chunks: Vec<IngestChunk>, frames: Vec<IngestShot>) {
+    if chunks.len() == 0 { return }
+    for shot in frames {
+        let at = 0u64
+        for i in 0..chunks.len() {
+            if chunks[i].start_ms <= shot.at_ms { at = i }
+        }
+        chunks[at].frames.push(shot.filename.clone())
+    }
+}
+
+priv fn chunk_segment(start_s: u64, end_s: u64, text: str) -> Segment {
+    Segment { start_ms: start_s * 1000, end_ms: end_s * 1000, text: text.clone() }
+}
+
+priv fn chunk_times(chunks: Vec<IngestChunk>) -> Vec<(u64, u64)> {
+    let times: Vec<(u64, u64)> = Vec.new()
+    for c in chunks { times.push((c.start_ms / 1000, c.end_ms / 1000)) }
+    times
+}
+
+test "chunks end at the first sentence end past half a minute" {
+    // A sentence of 12 s, three segments each, for two minutes.
+    let segments: Vec<Segment> = Vec.new()
+    for n in 0u64..30 {
+        segments.push(chunk_segment(n * 4, n * 4 + 4, if n % 3 == 2 { "end.\u{201d}" } else { "word" }))
+    }
+    let chunks = ingest_chunks_build(segments)
+    // The last 48 s fit in one chunk, so no scrap is left over.
+    assert chunk_times(chunks) == [(0, 36), (36, 72), (72, 120)]
+    assert chunks[1].index == 1
+}
+
+test "a long sentence ends the chunk at the sentence before it" {
+    let segments: Vec<Segment> = [chunk_segment(0, 10, "One."), chunk_segment(10, 22, "Two.")]
+    for n in 0u64..12 { segments.push(chunk_segment(22 + n * 5, 27 + n * 5, "on and on")) }
+    assert chunk_times(ingest_chunks_build(segments)) == [(0, 22), (22, 82)]
+}
+
+test "without punctuation chunks end at a minute" {
+    let segments: Vec<Segment> = Vec.new()
+    for n in 0u64..40 { segments.push(chunk_segment(n * 4, n * 4 + 4, "words")) }
+    assert chunk_times(ingest_chunks_build(segments)) == [(0, 60), (60, 120), (120, 160)]
+}
+
+test "long segments, gaps and shared starts are never split" {
+    let segments: Vec<Segment> = [
+        chunk_segment(0, 200, "one very long segment"),
+        chunk_segment(200, 203, "after it."),
+        chunk_segment(900, 903, "after a silence"),
+        chunk_segment(960, 963, "first voice."),
+        chunk_segment(960, 965, "second voice."),
+    ]
+    let chunks = ingest_chunks_build(segments)
+    assert chunk_times(chunks) == [(0, 200), (200, 203), (900, 903), (960, 965)]
+    assert chunks[3].text == "first voice. second voice."
+    // All at once, as in lyrics without times: one chunk.
+    let together: Vec<Segment> = Vec.new()
+    for _ in 0u64..500 { together.push(chunk_segment(0, 0, "la.")) }
+    assert ingest_chunks_build(together).len() == 1
+    assert ingest_chunks_build(Vec.new()).len() == 0
+}
+
+priv fn chunk_random(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % below
+}
+
+/// Whatever the timing and punctuation: every text once, in order, and
+/// starts that only go up.
+test "every segment is in the chunks once and in order" {
+    let seed = 7u64
+    for round in 0u64..300 {
+        let start_ms = 0u64
+        let segments: Vec<Segment> = Vec.new()
+        let all = ""
+        for n in 0..chunk_random(mut seed, 120) {
+            let steps: Vec<u64> = [0, 900, 4_000, 45_000]
+            start_ms += steps[chunk_random(mut seed, 4)]
+            let stop = if chunk_random(mut seed, 3) == 0 { "." } else { "" }
+            segments.push(Segment { start_ms, end_ms: start_ms + chunk_random(mut seed, 9_000), text: "s$n$stop" })
+            all.push("s$n$stop ")
+        }
+        let chunks = ingest_chunks_build(segments)
+        let read = ""
+        for c in chunks { read.push("${c.text} ") }
+        std.r#test.assert_msg(read == all, "round $round")
+        for i in 1..chunks.len() { assert chunks[i - 1].start_ms < chunks[i].start_ms }
+    }
+}
+
+test "a picture goes with what is being said" {
+    let chunks = ingest_chunks_build([chunk_segment(5, 40, "One."), chunk_segment(40, 80, "Two."), chunk_segment(300, 340, "Three.")])
+    let frames: Vec<IngestShot> = [
+        IngestShot { filename: "a", at_ms: 0 },
+        IngestShot { filename: "b", at_ms: 39_999 },
+        IngestShot { filename: "c", at_ms: 40_000 },
+        IngestShot { filename: "d", at_ms: 200_000 },
+        IngestShot { filename: "e", at_ms: 999_000 },
+    ]
+    ingest_chunks_place_frames(mut chunks, frames)
+    let placed = ""
+    for c in chunks {
+        for f in c.frames { placed.push(f) }
+        placed.push("|")
+    }
+    assert placed == "ab|cd|e|"
+    let none: Vec<IngestChunk> = Vec.new()
+    ingest_chunks_place_frames(mut none, frames)
+    assert none.len() == 0
+}

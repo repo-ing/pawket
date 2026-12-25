@@ -1,0 +1,213 @@
+/// Finding and checking the programs Pawket works with: FFmpeg, yt-dlp and Whisper.
+///
+/// A path given on the command line must work. A program found on PATH is used only if it passes
+/// the same checks; otherwise Pawket carries on without it.
+namespace pawket_blood
+
+/// The variables Pawket reads, in one place: only `main` may look at the environment.
+pub struct Surroundings {
+    pub path: Option<str> = Option.None,
+    pub home: Option<str> = Option.None,
+    pub local_app_data: Option<str> = Option.None,
+    pub user_profile: Option<str> = Option.None,
+    pub xdg_data_home: Option<str> = Option.None,
+    pub temp: Option<str> = Option.None,
+    /// The processor, as yt-dlp's downloads name it.
+    pub arch: str = "x86_64",
+}
+
+pub fn Surroundings.read() -> Surroundings needs { std.sys.Env } {
+    Surroundings {
+        path: std.sys.Env.var("PATH"), home: std.sys.Env.var("HOME"), local_app_data: std.sys.Env.var("LOCALAPPDATA"),
+        user_profile: std.sys.Env.var("USERPROFILE"), xdg_data_home: std.sys.Env.var("XDG_DATA_HOME"), temp: std.sys.Env.var("TMPDIR"),
+        arch: if std.os.host_arch() == Option.Some(std.os.CpuArch.Aarch64) { "aarch64" } else { "x86_64" },
+    }
+}
+
+/// An on/off variable: only `true` and `false` count, as for the Rust version.
+pub fn setup_switch(given: bool, name: str, option: str) -> bool needs { std.sys.Env } fails { cli.Usage } {
+    let value = std.sys.Env.var(name) ?? return given
+    match value {
+        "true" => true,
+        "false" => given,
+        "" => fail cli.refuse("error: a value is required for '$option' but none was supplied\n  [possible values: true, false]\n\nFor more information, try '--help'.\n"),
+        _ => fail cli.refuse("error: invalid value '$value' for '$option'\n  [possible values: true, false]\n\nFor more information, try '--help'.\n"),
+    }
+}
+
+/// What `setup` found: the engine, lines for the person starting a server, and the updater.
+pub struct Ready {
+    pub engine: Engine,
+    pub lines: Vec<str>,
+    pub updater: Option<Updater>,
+    pub checks: Option<YtdlpChecks>,
+}
+
+pub fn Ready.release(move r: Ready) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let Ready { engine, lines: _, updater, checks: _ } = move r
+    Engine.release(move engine)
+    setup_drop(move updater)
+}
+
+priv fn setup_drop(move updater: Option<Updater>) {
+    match move updater { .Some(u) => Updater.release(move u), .None => () }
+}
+
+/// Where yt-dlp and FFmpeg checks are remembered, and whether this run may reuse one.
+priv struct CheckUse { store: Option<YtdlpChecks>, reuse: bool }
+
+priv fn setup_os() -> str {
+    match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", .Wasm => "wasm" }
+}
+
+pub fn setup(c: Cli, around: Surroundings) -> Ready needs { Machine } fails { PawketError } {
+    let e = Engine.new()
+    e.youtube_preview = c.youtube_preview
+    e.temp = match around.temp { .Some(t) => t.clone(), .None => "/tmp" }
+    let lines: Vec<str> = []
+    let updater: Option<Updater> = Option.None
+    // Pawket's own folder remembers the checks, unless --no-detect asks it to use only what it's
+    // given and no folder is named.
+    let own = ytdlp_update_default_dir(setup_os(), around.home, around.local_app_data, around.user_profile, around.xdg_data_home)
+    let dir: Option<str> = match c.ytdlp_dir { .Some(d) => Option.Some(d.clone()), .None => if c.no_detect { Option.None } else { own.clone() } }
+    let checks: Option<YtdlpChecks> = match dir { .Some(d) => Option.Some(YtdlpChecks.new(d)), .None => Option.None }
+    let using = CheckUse { store: checks.clone(), reuse: c.command.is_one_shot() }
+    let wrong: Option<PawketError> = try {
+        setup_programs(mut e, c, around, using, mut lines, mut updater, dir)?
+        Option.None
+    } catch { why => Option.Some(why) }
+    if wrong is .Some(why) {
+        Ready.release(Ready { engine: e, lines, updater, checks })
+        fail why
+    }
+    Ready { engine: e, lines, updater, checks }
+}
+
+priv fn setup_programs(mut e: Engine, c: Cli, around: Surroundings, using: CheckUse, mut lines: Vec<str>, mut updater: Option<Updater>, dir: Option<str>)
+    needs { Machine }
+    fails { PawketError } {
+    let path: Option<str> = if c.no_detect { Option.None } else { around.path.clone() }
+    match c.ffmpeg {
+        .Some(given) => use_ffmpeg(mut e, given, using)?,
+        .None => if tools_find(path, "ffmpeg") is .Some(found) {
+            try {
+                use_ffmpeg(mut e, found, using)?
+                lines.push("FFmpeg: $found")
+            } catch { _ => lines.push("FFmpeg at $found lacks needed encoders; conversions are off") }
+        },
+    }
+    if c.ytdlp is .Some(given) {
+        // Used as given, and never replaced.
+        use_ytdlp(e, given, using)?
+    } else {
+        let found = tools_find(path, "yt-dlp")
+        let kept: Option<Updater> = if c.no_detect || c.no_ytdlp_update { Option.None } else { setup_updater(c, around.arch, dir) }
+        let updated: Option<(str, str)> = setup_installed(kept)
+        if choose_ytdlp(e, found, updated, using, mut lines) is .Some(broken) {
+            setup_discard(kept, broken)
+        }
+        // Only keep yt-dlp current where the computer has one to begin with.
+        let wanted = found is .Some(_) || updated is .Some(_)
+        match move kept { .Some(u) => if wanted { setup_drop(std.mem.replace(mut updater, Option.Some(u))) } else { Updater.release(move u) }, .None => () }
+    }
+    if c.cookies_from_browser is .Some(browser) { e.set_cookies(CookieSource.browser(browser)?)? } else if c.cookies is .Some(file) { e.set_cookies(CookieSource.file(file)?)? }
+    let whisper: Option<str> = match c.whisper { .Some(w) => Option.Some(w.clone()), .None => tools_find(path, "whisper-cli") }
+    e.set_whisper(whisper, c.whisper_model)?
+}
+
+priv fn setup_discard(updater: Option<Updater>, version: str) needs { std.sys.Fs } {
+    match updater { .Some(u) => u.discard(version) ?? (), .None => () }
+}
+
+priv fn setup_installed(updater: Option<Updater>) -> Option<(str, str)> needs { std.sys.Fs } {
+    match updater { .Some(u) => u.installed(), .None => Option.None }
+}
+
+priv fn setup_updater(c: Cli, arch: str, dir: Option<str>) -> Option<Updater> {
+    let asset = ytdlp_update_asset_for(setup_os(), arch, false)?
+    let u = Updater.new(dir?, asset)
+    if c.ytdlp_releases is .Some(mirror) { return Option.Some(Updater.with_releases(move u, mirror)) }
+    Option.Some(u)
+}
+
+/// A one-off command reuses an earlier check of the same, unchanged file. The file is identified
+/// before it's asked, so one replaced meanwhile is never paired with the old answer.
+priv fn CheckUse.look(using: CheckUse, executable: str) -> (str, Option<YtdlpFingerprint>, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let store = using.store ?? return (executable.clone(), Option.None, Option.None)
+    let file = YtdlpFingerprint.of(executable) ?? return (executable.clone(), Option.None, Option.None)
+    let known: Option<str> = if using.reuse { store.known(file) } else { Option.None }
+    (file.path(), Option.Some(file.clone()), known)
+}
+
+priv fn use_ytdlp(e: Engine, executable: str, using: CheckUse) needs { Machine } fails { PawketError } {
+    let (target, file, known) = using.look(executable)
+    if known is .Some(version) {
+        let fine = try { e.set_ytdlp_known(target, version)?; true } catch { _ => false }
+        if fine { return }
+    }
+    let version = try { e.replace_ytdlp(target)? } catch {
+        why => {
+            if using.store is .Some(store) { store.forget(target) }
+            fail why
+        },
+    }
+    if using.store is .Some(store) { if file is .Some(f) { store.remember(f.clone(), version) } }
+}
+
+/// What a passed FFmpeg check is remembered as: it has what Pawket needs, and whether it also has
+/// libopus.
+const FFMPEG_CHECKED: str = "ffmpeg"
+const FFMPEG_CHECKED_OPUS: str = "ffmpeg+opus"
+
+/// Checking FFmpeg starts it twice, about 40 ms in all.
+priv fn use_ffmpeg(mut e: Engine, executable: str, using: CheckUse) needs { Machine } fails { PawketError } {
+    let (target, file, known) = using.look(executable)
+    if known is .Some(answer) {
+        if answer == FFMPEG_CHECKED || answer == FFMPEG_CHECKED_OPUS {
+            let fine = try { e.set_ffmpeg_known(target, answer == FFMPEG_CHECKED_OPUS)?; true } catch { _ => false }
+            if fine { return }
+        }
+    }
+    try { e.set_ffmpeg(target)? } catch {
+        why => {
+            if using.store is .Some(store) { store.forget(target) }
+            fail why
+        },
+    }
+    if using.store is .Some(store) {
+        if file is .Some(f) { store.remember(f.clone(), if e.encoders.opus { FFMPEG_CHECKED_OPUS } else { FFMPEG_CHECKED }) }
+    }
+}
+
+/// Uses the newer of the yt-dlp found on PATH and the copy the updater installed; one that fails
+/// to run is skipped in favour of the other. Gives the version of an updated copy that didn't run.
+priv fn choose_ytdlp(e: Engine, found: Option<str>, updated: Option<(str, str)>, using: CheckUse, mut lines: Vec<str>) -> Option<str> needs { Machine } {
+    let shipped: Option<str> = match found { .Some(path) => try { use_ytdlp(e, path, using)?; e.ytdlp_version() } catch { _ => Option.None }, .None => Option.None }
+    let (path, _) = updated ?? {
+        setup_found_line(found, shipped, mut lines)
+        return Option.None
+    }
+    let before = e.ytdlp()
+    let newer: Option<str> = try { use_ytdlp(e, path, using)?; e.ytdlp_version() } catch { _ => Option.None }
+    let version = newer ?? {
+        ytdlp_release_some(move before)
+        if shipped is .Some(_) { lines.push("The updated yt-dlp at $path didn't run; using the one Pawket found") }
+        setup_found_line(found, shipped, mut lines)
+        return Option.Some(updated?.1.clone())
+    }
+    let better = match shipped { .Some(old) => ytdlp_update_is_newer(version, old), .None => true }
+    if better {
+        ytdlp_release_some(move before)
+        lines.push("yt-dlp: $path (updated)")
+    } else {
+        match move before { .Some(b) => e.slot.replace(move b), .None => {} }
+        setup_found_line(found, shipped, mut lines)
+    }
+    Option.None
+}
+
+priv fn setup_found_line(found: Option<str>, shipped: Option<str>, mut lines: Vec<str>) {
+    if found is .Some(path) {
+        lines.push(if shipped is .Some(_) { "yt-dlp: $path" } else { "yt-dlp at $path didn't run; more sites are off until an update installs" })
+    }
+}

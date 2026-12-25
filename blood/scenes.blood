@@ -1,0 +1,129 @@
+/// When the picture of a saved video changes, for choosing key frames.
+///
+/// FFmpeg compares each picture with the one before it and prints the time and score of the ones
+/// that stand out. It runs with the same protection as for clips and frames (`Engine.reading`), and
+/// saves nothing.
+namespace pawket_blood
+
+/// Scene changes closer together than this count as one.
+pub const SCENE_GAP_MS: u64 = 2000
+/// The score, from 0 to 1, above which a picture starts a new scene.
+const SCENES_THRESHOLD: f64 = 0.3
+/// Longer videos are judged by their keyframes alone, about thirty times faster: an hour would
+/// otherwise take a minute or more to decode.
+const SCENES_LONG_VIDEO_MS: u64 = 600_000
+
+/// What a look through a video found.
+@derive(Eq, Show)
+pub struct Scenes {
+    /// When a new scene starts, each at least `SCENE_GAP_MS` after the opening and after the one
+    /// before it.
+    pub changes_ms: Vec<u64> = [],
+    /// How far the picture goes, to about a second.
+    pub seen_ms: u64 = 0,
+}
+
+priv fn scenes_note(mut s: Scenes, at_ms: u64, score: f64) {
+    if at_ms > s.seen_ms { s.seen_ms = at_ms }
+    let last = if s.changes_ms.len() > 0 { s.changes_ms[s.changes_ms.len() - 1] } else { 0 }
+    if score > SCENES_THRESHOLD && at_ms >= last + SCENE_GAP_MS { s.changes_ms.push(at_ms) }
+}
+
+/// Looks through a saved video for scene changes. `duration_ms`, when known, decides whether to look
+/// at every picture or only keyframes.
+pub fn Engine.scenes(e: Engine, source: str, duration_ms: Option<u64>, progress: Progress) -> Scenes
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let keyframes: Vec<str> = []
+    if duration_ms is .Some(length) && length > SCENES_LONG_VIDEO_MS { keyframes = ["-skip_frame", "nokey"] }
+    let run = e.reading(source, keyframes)?
+    // Besides scene changes, print a picture a second. It says how long the picture really is, and
+    // a video without scene changes would otherwise count as empty output, which is an error.
+    let filter = "scale=320:-2,select='gt(scene,0.3)+isnan(prev_selected_t)+gte(t-prev_selected_t,1)',metadata=print:file=-"
+    for a in ["-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filter, "-f", "null", "-"] { run.args.push(a.clone()) }
+    let reader = ScenesReader {}
+    let tool = run.tool(EDIT_TIMEOUT_MS)
+    tool.max_out = std.u64.MAX
+    let done = try { run_tool_with(tool, progress, false, { bytes => scenes_read(mut reader, bytes) })? } catch {
+        ToolError.DidNotStart => fail PawketError.ConverterUnavailable,
+        _ => fail PawketError.ConversionFailed,
+    }
+    if convert_never_started(done) { fail PawketError.ConverterUnavailable }
+    // A video damaged halfway still gets the scenes before the damage.
+    scenes_finish(move reader) ?? fail PawketError.ConversionFailed
+}
+
+/// Reads what the `metadata` filter prints: a line with `pts_time:` for each picture, then one with
+/// its score.
+priv struct ScenesReader {
+    /// The start of a line whose end has not come yet.
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at_ms: Option<u64> = Option.None,
+    found: Option<Scenes> = Option.None,
+}
+
+priv fn scenes_read(mut r: ScenesReader, bytes: [u8]) {
+    for b in bytes {
+        if b == '\n' {
+            scenes_line(mut r)
+            r.line.clear()
+        } else { r.line.push_byte(b) }
+    }
+}
+
+priv fn scenes_line(mut r: ScenesReader) {
+    let line = std.text.from_utf8_lossy(r.line.view_of())
+    let time = line.find("pts_time:") ?? line.len()
+    if time < line.len() {
+        let words = std.text.split_whitespace(line[time + 9..line.len()].clone())
+        r.at_ms = if words.len() > 0 { scenes_milliseconds(words[0]) } else { Option.None }
+        return
+    }
+    if !line.starts_with("lavfi.scene_score=") { return }
+    let at_ms = r.at_ms
+    r.at_ms = Option.None
+    if at_ms is .Some(at) {
+        let score: Option<f64> = try { Option.Some(std.num.parse_f64(line[18..line.len()].trim())?) } catch { _ => Option.None }
+        if score is .Some(high) {
+            let scenes = std.mem.replace(mut r.found, Option.None) ?? Scenes {}
+            scenes_note(mut scenes, at, high)
+            r.found = Option.Some(move scenes)
+        }
+    }
+}
+
+/// None when there was no picture at all.
+priv fn scenes_finish(move r: ScenesReader) -> Option<Scenes> {
+    if r.line.len() > 0 { scenes_line(mut r) }
+    r.found
+}
+
+/// FFmpeg writes six significant digits, so a time past 1,000 s may be rounded down to a picture of
+/// the scene before. Adding 1/100,000 of it makes up for that, and changes nothing in the first 100
+/// seconds.
+priv fn scenes_milliseconds(seconds: str) -> Option<u64> {
+    let value = try { std.num.parse_f64(seconds)? } catch { _ => return Option.None }
+    // Anything longer than thirty thousand years isn't a time.
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0e12 { return Option.None }
+    let ms = (value * 1000.0 + 0.001).to_u64()
+    Option.Some(ms + ms / 100_000)
+}
+
+priv fn scenes_test_read(printed: str) -> Option<Scenes> {
+    let reader = ScenesReader {}
+    // In pieces, as a pipe gives it.
+    let raw: [u8] = printed
+    loop (at: u64 = 0) {
+        if at >= raw.len { break }
+        let end = std.num.min(at + 7, raw.len)
+        scenes_read(mut reader, raw[at..end])
+        continue(end)
+    }
+    scenes_finish(move reader)
+}
+
+test "reads times and scores and keeps changes apart" {
+    let printed = "frame:0    pts:0       pts_time:0\nlavfi.scene_score=0.000000\nframe:1    pts:1  pts_time:1.5\nlavfi.scene_score=0.900000\nframe:2    pts:2  pts_time:8.04\nlavfi.scene_score=0.943710\nframe:3    pts:3  pts_time:9\nlavfi.scene_score=1.000000\nframe:4    pts:4  pts_time:10.04\nlavfi.scene_score=0.310000\nframe:5    pts:5  pts_time:11.04\nlavfi.scene_score=0.300000\nframe:6    pts:6  pts_time:nan\nlavfi.scene_score=0.900000\nframe:7    pts:7  pts_time:12345.7\nlavfi.scene_score=0.900000\nframe:8  pts_ti"
+    assert scenes_test_read(printed) == Option.Some(Scenes { changes_ms: [8040, 10_040, 12_345_823], seen_ms: 12_345_823 })
+    assert scenes_test_read("") is .None
+}

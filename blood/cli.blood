@@ -1,0 +1,140 @@
+/// The command line: what `pawket` takes, and finding the programs it works with.
+namespace pawket_blood
+
+/// Everything `pawket` takes. Options may stand before or after the command.
+@derive(cli.Command)
+@cli.Command(name: "pawket", about: "One media engine. Web, browser, terminal, and agents.", version: "pawket 0.5.0")
+pub struct Cli {
+    @cli.Command(env: "PAWKET_FFMPEG", help: "Enable conversion of supported media using this local FFmpeg executable. Found on PATH automatically when not given")
+    ffmpeg: Option<str>,
+    @cli.Command(help: "Try YouTube videos that expose direct files in their public player [env: PAWKET_YOUTUBE_PREVIEW]")
+    youtube_preview: bool,
+    @cli.Command(long: "yt-dlp", env: "PAWKET_YTDLP", help: "Use this local yt-dlp executable for other sites, DASH streams and playlists. Found on PATH automatically when not given")
+    ytdlp: Option<str>,
+    @cli.Command(env: "PAWKET_COOKIES_FROM_BROWSER", help: "Use your logins from this browser (chrome, firefox, safari, brave, edge, chromium, opera, vivaldi, whale; add :PROFILE for a specific profile)")
+    cookies_from_browser: Option<str>,
+    @cli.Command(env: "PAWKET_COOKIES", help: "Use logins from this Netscape-format cookies file. yt-dlp refreshes it in place")
+    cookies: Option<str>,
+    @cli.Command(env: "PAWKET_WHISPER", help: "Write down speech for `ingest` with this whisper.cpp executable. `whisper-cli` is found on PATH automatically when not given")
+    whisper: Option<str>,
+    @cli.Command(env: "PAWKET_WHISPER_MODEL", help: "The whisper.cpp model file for that, such as ggml-base.bin. Pawket doesn't download models")
+    whisper_model: Option<str>,
+    @cli.Command(help: "Don't look for FFmpeg, yt-dlp and whisper-cli on PATH; use only the paths given [env: PAWKET_NO_DETECT]")
+    no_detect: bool,
+    @cli.Command(long: "no-yt-dlp-update", help: "Don't update yt-dlp. Otherwise, when Pawket finds yt-dlp, it keeps a current copy in its own folder and falls back to the found copy if that one fails [env: PAWKET_NO_YTDLP_UPDATE]")
+    no_ytdlp_update: bool,
+    @cli.Command(long: "yt-dlp-dir", env: "PAWKET_YTDLP_DIR", hidden: true, help: "Where Pawket keeps the yt-dlp it updates")
+    ytdlp_dir: Option<str>,
+    @cli.Command(long: "yt-dlp-releases", env: "PAWKET_YTDLP_RELEASES", hidden: true, help: "Fetch yt-dlp updates from this mirror of its GitHub releases")
+    ytdlp_releases: Option<str>,
+    command: Command,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Inspect the real downloadable formats available at a public HTTPS URL")
+    Inspect { @cli.Command(positional: true) url: str },
+    @cli.Command(help: "Save an original file or explicitly select an offered conversion")
+    Get {
+        @cli.Command(positional: true) url: str,
+        @cli.Command(short: "o") output: str = "downloads",
+        @cli.Command(help: "A format ID from `inspect` (such as ytdlp-1080p), or `mp3` for a quick 128 kbps MP3. Without it, the first format inspect lists")
+        format: Option<str>,
+    },
+    @cli.Command(help: "Turn a link into text and key pictures an AI agent can use, saved as a JSON file with the pictures beside it")
+    Ingest {
+        @cli.Command(positional: true) url: Option<str>,
+        @cli.Command(short: "o") output: str = "downloads",
+        @cli.Command(value_name: "FILE", help: "Read an earlier ingest in the output folder instead of a link")
+        manifest: Option<str>,
+        @cli.Command(help: "The language to read, such as en or pt-BR")
+        lang: Option<str>,
+        @cli.Command(value_name: "N", help: "The most key pictures to save (default 12, 0 for none, at most 50)")
+        max_frames: Option<u32>,
+        @cli.Command(value_name: "MS", help: "Print the text from this time on. The saved file always has all of it")
+        from_ms: Option<u64>,
+        @cli.Command(value_name: "N", help: "The most minutes of speech to write down")
+        max_speech_minutes: u32 = 30,
+    },
+    @cli.Command(help: "Start the local website and authenticated HTTP API")
+    Serve {
+        host: str = "127.0.0.1",
+        port: u16 = 3987,
+        output: str = ".local/transfers",
+        @cli.Command(help: "Serve a web asset directory instead of the embedded interface")
+        assets: Option<str>,
+        @cli.Command(help: "Open the local Pawket page in the default browser")
+        open: bool,
+    },
+    @cli.Command(help: "Run an MCP server over stdio. Stdout contains protocol messages only")
+    Mcp {
+        @cli.Command(short: "o") output: str = "downloads",
+        @cli.Command(long: "allow-site", value_name: "SITE", help: "Only allow links on this site and its subdomains. Repeat for more sites; leave out to allow any public site")
+        allow_sites: Vec<str>,
+        @cli.Command(help: "Let the agent inspect links but never save")
+        read_only: bool,
+        @cli.Command(value_name: "N", help: "The most files this session may save")
+        max_saves: Option<u32>,
+        @cli.Command(value_name: "MB", help: "The most megabytes this session may save in all")
+        max_session_mb: Option<u64>,
+        @cli.Command(value_name: "N", help: "The most links one batch may hold (default 10, at most 50)")
+        max_batch: Option<u64>,
+        @cli.Command(value_name: "N", help: "The most minutes of one link's speech pawket_ingest writes down")
+        max_speech_minutes: u32 = 30,
+    },
+    @cli.Command(help: "Report supported inputs and the boundaries of this release")
+    Capabilities,
+}
+
+/// Commands that do one thing and exit, where starting yt-dlp just to ask its version is a large
+/// share of the time.
+pub fn Command.is_one_shot(c: Command) -> bool { c is .Inspect { .. } | .Get { .. } | .Ingest { .. } | .Capabilities }
+
+/// The options that belong to `pawket` itself, wherever they stand; true for those with a value.
+priv fn cli_global(name: str) -> Option<bool> {
+    match name {
+        "--youtube-preview" | "--no-detect" | "--no-yt-dlp-update" => Option.Some(false),
+        "--ffmpeg" | "--yt-dlp" | "--cookies-from-browser" | "--cookies" | "--whisper" | "--whisper-model" | "--yt-dlp-dir" | "--yt-dlp-releases" => Option.Some(true),
+        _ => Option.None,
+    }
+}
+
+/// Moves `pawket`'s own options in front of the command, where the parser looks for them.
+pub fn cli_globals_first(args: Vec<str>) -> Vec<str> {
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { break }
+        let name = match arg.find("=") catch { _ => arg.len } { end => arg[0..end].clone() }
+        match cli_global(name) {
+            .Some(takes) => {
+                first.push(arg.clone())
+                if takes && name.len == arg.len && i + 1 < args.len() { i += 1; first.push(args[i].clone()) }
+            },
+            .None => rest.push(arg),
+        }
+        i += 1
+    }
+    for r in rest { first.push(r.clone()) }
+    while i < args.len() { first.push(args[i].clone()); i += 1 }
+    first
+}
+
+test "options may follow the command" {
+    assert cli_globals_first(["get", "https://a.b/c", "--ffmpeg", "/x", "-o", "d", "--no-detect"]) == ["--ffmpeg", "/x", "--no-detect", "get", "https://a.b/c", "-o", "d"]
+    assert cli_globals_first(["get", "--ffmpeg=/x", "--", "--no-detect"]) == ["--ffmpeg=/x", "get", "--", "--no-detect"]
+}
+
+test "the command line reads as the Rust one does" {
+    let c = cli.parse<Cli>(cli_globals_first(["get", "https://a.b/c", "--format", "mp3", "--yt-dlp", "/y", "-o", "out"]))?
+    assert c.ytdlp == Option.Some("/y") && !c.no_detect
+    assert c.command is .Get { url: "https://a.b/c", output: "out", format: .Some("mp3") }
+    let s = cli.parse<Cli>(["serve", "--port", "0", "--open"])?
+    assert s.command is .Serve { host: "127.0.0.1", port: 0, output: ".local/transfers", assets: .None, open: true }
+    let m = cli.parse<Cli>(["mcp", "--allow-site", "a.com", "--allow-site", "b.com", "--read-only"])?
+    match m.command { Command.Mcp { allow_sites, read_only, .. } => { assert allow_sites == ["a.com", "b.com"] && read_only }, _ => { assert false } }
+    let refused = try { let _ = cli.parse<Cli>(["get"])?; 0u8 } catch { u => u.code }
+    assert refused == 2
+}

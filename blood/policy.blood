@@ -1,0 +1,422 @@
+/// Limits the person running `pawket mcp` puts on an agent.
+///
+/// The agent can read the limits through `pawket_capabilities` but can't change them: they come
+/// from the command line, never from a tool call.
+namespace pawket_blood
+
+/// Links in one batch when the operator doesn't say.
+pub const DEFAULT_MAX_BATCH: u64 = 10
+/// The most links a batch can ever hold.
+pub const MAX_BATCH_LIMIT: u64 = 50
+/// Minutes of speech transcribed when the operator doesn't say. An agent's client gives up on a
+/// call that takes much longer.
+pub const DEFAULT_MAX_SPEECH_MINUTES: u32 = 30
+pub const BYTES_PER_MB: u64 = 1024 * 1024
+priv const POLICY_NO_LIMIT: u32 = 4294967295
+
+/// The defaults set no limits beyond the batch size and speech length.
+@derive(std.Json, Eq, Show)
+pub struct Policy {
+    /// Sites the agent may use, each with its subdomains, in ASCII form. Empty means any public site.
+    pub allowed_sites: Vec<str> = [],
+    /// Inspect only: every save is refused.
+    pub read_only: bool = false,
+    /// Files this session may save.
+    @std.Json(omit_empty) pub max_saves: Option<u32> = Option.None,
+    /// Megabytes this session may download or create in all, failed downloads included.
+    @std.Json(omit_empty) pub max_session_mb: Option<u64> = Option.None,
+    pub max_batch: u64 = DEFAULT_MAX_BATCH,
+    /// How much of one link's speech pawket_ingest transcribes.
+    pub max_speech_minutes: u32 = DEFAULT_MAX_SPEECH_MINUTES,
+}
+
+/// Why a request was refused, with an error code for agents.
+@derive(Eq, Show)
+pub struct Refusal { pub code: str, pub message: str }
+
+/// A command-line limit that makes no sense, in words for the person who typed it.
+@derive(Eq, Show)
+pub struct PolicyProblem { pub message: str }
+
+/// The policy from command-line values. Fails on a site that isn't a plain domain name, so a typo
+/// can never quietly allow every site.
+pub fn Policy.new(allowed_sites: Vec<str>, read_only: bool, max_saves: Option<u32>, max_session_mb: Option<u64>, max_batch: Option<u64>) -> Policy fails { PolicyProblem } {
+    let sites: Vec<str> = []
+    for site in allowed_sites { sites.push(policy_site_name(site)?) }
+    let batch = max_batch ?? DEFAULT_MAX_BATCH
+    Policy {
+        allowed_sites: sites,
+        read_only,
+        max_saves,
+        max_session_mb,
+        max_batch: if batch == 0 { 1 } else if batch > MAX_BATCH_LIMIT { MAX_BATCH_LIMIT } else { batch },
+    }
+}
+
+/// The same policy with another limit on speech, at least a minute.
+pub fn Policy.with_max_speech_minutes(move p: Policy, minutes: u32) -> Policy {
+    p.max_speech_minutes = if minutes == 0 { 1 } else { minutes }
+    p
+}
+
+/// Refuse a link outside the allowed sites. Links that don't parse are left for the engine, which
+/// explains what is wrong with them.
+pub fn Policy.check_site(p: Policy, link: str) fails { Refusal } {
+    if p.allowed_sites.len() == 0 { return }
+    let host = try { std.url.parse(link.trim())?.host } catch { std.Malformed { .. } => return }
+    if host.len == 0 { return }
+    let bare = policy_without_dots(host)
+    for site in p.allowed_sites {
+        if bare == site || bare.ends_with(".$site") { return }
+    }
+    let names = ""
+    for i in 0..p.allowed_sites.len() {
+        if i > 0 { names.push(", ") }
+        names.push(p.allowed_sites[i])
+    }
+    fail Refusal {
+        code: "site_not_allowed",
+        message: "This Pawket only works with $names. The person running it chooses the sites.",
+    }
+}
+
+pub fn Policy.session_byte_limit(p: Policy) -> Option<u64> {
+    match p.max_session_mb {
+        .Some(mb) => Option.Some(mb.saturating_mul(BYTES_PER_MB)),
+        .None => Option.None,
+    }
+}
+
+priv fn policy_without_dots(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '.' { end -= 1 }
+    name[0..end].clone()
+}
+
+/// A site as the URL parser writes hosts: lowercase ASCII, Unicode names in punycode, without a
+/// leading `*.` or `www.`.
+priv fn policy_site_name(input: str) -> str fails { PolicyProblem } {
+    let refusal = PolicyProblem { message: "--allow-site ${std.json.encode(input)} is not a site name such as youtube.com." }
+    let trimmed = policy_without_dots(input.trim())
+    if trimmed.starts_with("*.") { trimmed = trimmed[2..].clone() }
+    if trimmed.len == 0 { fail refusal }
+    let raw: [u8] = trimmed
+    for b in raw {
+        if b == '/' || b == ':' || b == '@' || b == '?' || b == '#' || b == '*' || b == ' ' { fail refusal }
+    }
+    // The URL parser spells hosts the same way here and in `check_site`.
+    let domain = try { std.url.parse("https://$trimmed/")?.host } catch { std.Malformed { .. } => fail refusal }
+    if !domain.contains(".") || domain.starts_with("[") || http.parse_ip(domain) is .Some(_) { fail refusal }
+    if domain.starts_with("www.") { domain[4..].clone() } else { domain }
+}
+
+/// What this session has used of its limits. Shares count together; each `new` and `share` ends
+/// in one `release`.
+pub struct Budget { priv counts: Shared<Mutex<PolicyCounts>> }
+
+/// One lock over all three, so every check sees them as one moment.
+@derive(Copy)
+priv struct PolicyCounts {
+    /// Files saved, plus saves under way.
+    saves: u32 = 0,
+    /// Bytes downloaded, failed saves included.
+    bytes: u64 = 0,
+    /// Bytes that saves under way said they would download.
+    pending: u64 = 0,
+}
+
+/// Bytes downloaded plus bytes that saves under way expect.
+priv fn PolicyCounts.committed(c: PolicyCounts) -> u64 { c.bytes.saturating_add(c.pending) }
+
+/// A save allowed to start. It ends in `finish`, or in `release` when it failed or its call was
+/// cancelled: that gives back its place and its claimed bytes, and charges what the download it
+/// watches had fetched.
+pub struct Reservation {
+    priv budget: Budget,
+    /// Places held among the saves: one, or none for a temporary file.
+    priv places: u32,
+    priv claimed: u64,
+    priv download: Progress,
+}
+
+pub fn Budget.new() -> Budget { Budget { counts: Shared.new_mutex(PolicyCounts {}) } }
+pub fn Budget.share(b: Budget) -> Budget { Budget { counts: b.counts.share() } }
+
+pub fn Budget.release(move b: Budget) {
+    let Budget { counts } = move b
+    Shared.release_mutex(move counts)
+}
+
+priv fn Budget.reservation(b: Budget, places: u32) -> Reservation {
+    Reservation { budget: b.share(), places, claimed: 0, download: Progress.new() }
+}
+
+/// Allow one save to start, if the policy has room. Checked before any network request.
+pub fn Budget.reserve(b: Budget, policy: Policy) -> Reservation fails { Refusal } {
+    if policy.read_only {
+        fail Refusal { code: "read_only", message: "This Pawket can inspect links but not save them. The person running it chose that." }
+    }
+    let byte_limit = policy.session_byte_limit()
+    let most = policy.max_saves ?? POLICY_NO_LIMIT
+    // 0: allowed. 1: no megabytes left. 2: no saves left.
+    let (answer, committed) = b.counts.with_mutex { counts =>
+        let committed = counts.committed()
+        if byte_limit is .Some(limit) && committed >= limit {
+            (1u64, committed)
+        } else if counts.saves >= most {
+            (2u64, committed)
+        } else {
+            counts.saves += 1
+            (0u64, committed)
+        }
+    }
+    if answer == 1 { fail policy_mb_refusal(policy, byte_limit ?? 0, committed) }
+    if answer == 2 {
+        fail Refusal { code: "budget_exhausted", message: "This session may save $most files and has used them all." }
+    }
+    b.reservation(1)
+}
+
+/// Room for a download that is deleted after use. It takes no save, but its bytes count and it
+/// needs megabytes left.
+pub fn Budget.reserve_temporary(b: Budget, policy: Policy) -> Reservation fails { Refusal } {
+    let committed = b.counts.with_mutex { counts => counts.committed() }
+    if policy.session_byte_limit() is .Some(limit) && committed >= limit { fail policy_mb_refusal(policy, limit, committed) }
+    b.reservation(0)
+}
+
+/// Count bytes downloaded outside a save, such as captions.
+pub fn Budget.charge(b: Budget, bytes: u64) {
+    b.counts.with_mutex { counts => counts.bytes = counts.bytes.saturating_add(bytes) }
+}
+
+/// How many more files this session may save right now.
+pub fn Budget.saves_left(b: Budget, policy: Policy) -> u32 {
+    let (saves, _) = b.used()
+    (policy.max_saves ?? POLICY_NO_LIMIT).saturating_sub(saves)
+}
+
+/// What the session has used, for capabilities: files and bytes.
+pub fn Budget.used(b: Budget) -> (u32, u64) {
+    b.counts.with_mutex { counts => (counts.saves, counts.bytes) }
+}
+
+priv fn policy_mb_refusal(policy: Policy, limit: u64, committed: u64) -> Refusal {
+    let most = policy.max_session_mb ?? 0
+    let left = limit.saturating_sub(committed) / BYTES_PER_MB
+    Refusal { code: "budget_exhausted", message: "This session may download or create $most MB in all and has $left MB left." }
+}
+
+/// Claim the size the site states for this save, so saves running at the same time can't together
+/// pass the megabyte limit.
+pub fn Reservation.claim(mut r: Reservation, policy: Policy, stated_bytes: Option<u64>) fails { Refusal } {
+    let .Some(limit) = policy.session_byte_limit() else { return }
+    let .Some(stated) = stated_bytes else { return }
+    let (fits, committed) = r.budget.counts.with_mutex { counts =>
+        let committed = counts.committed()
+        let fits = committed.saturating_add(stated) <= limit
+        if fits { counts.pending += stated }
+        (fits, committed)
+    }
+    if !fits { fail policy_mb_refusal(policy, limit, committed) }
+    r.claimed += stated
+}
+
+/// The progress to report this save's download in; the caller releases it. However the download
+/// ends, what it fetched is charged.
+pub fn Reservation.watch(r: Reservation) -> Progress { r.download.share() }
+
+/// The save ended: charge the bytes received, and keep the save's place only if a file was kept.
+pub fn Reservation.finish(move r: Reservation, kept_file: bool, received: u64) {
+    Reservation.settle(move r, kept_file, Option.Some(received))
+}
+
+/// The save failed or its call was cancelled.
+pub fn Reservation.release(move r: Reservation) { Reservation.settle(move r, false, Option.None) }
+
+priv fn Reservation.settle(move r: Reservation, kept: bool, received: Option<u64>) {
+    let Reservation { budget, places, claimed, download } = move r
+    let bytes = received ?? download.written()
+    Progress.release(move download)
+    budget.counts.with_mutex { counts =>
+        counts.pending = counts.pending.saturating_sub(claimed)
+        counts.bytes = counts.bytes.saturating_add(bytes)
+        if !kept { counts.saves = counts.saves.saturating_sub(places) }
+    }
+    Budget.release(move budget)
+}
+
+priv fn policy_test_sites(names: Vec<str>) -> Policy fails { PolicyProblem } {
+    Policy.new(names, false, Option.None, Option.None, Option.None)?
+}
+
+priv fn policy_test_limits(max_saves: Option<u32>, max_session_mb: Option<u64>) -> Policy fails { PolicyProblem } {
+    Policy.new([], false, max_saves, max_session_mb, Option.None)?
+}
+
+priv fn policy_test_site_code(policy: Policy, link: str) -> str {
+    try {
+        policy.check_site(link)?
+        "ok"
+    } catch { Refusal { code, .. } => code }
+}
+
+/// The refusal of one more save, or `ok` (and the save is given back).
+priv fn policy_test_reserve(budget: Budget, policy: Policy) -> Refusal {
+    try {
+        let r = budget.reserve(policy)?
+        Reservation.release(move r)
+        Refusal { code: "ok", message: "" }
+    } catch { e => e }
+}
+
+test "allowed sites include their subdomains and nothing else" {
+    let policy = policy_test_sites(["YouTube.com", "*.vimeo.com", "www.x.com", "münchen.de"])?
+    let want: Vec<str> = ["youtube.com", "vimeo.com", "x.com", "xn--mnchen-3ya.de"]
+    assert policy.allowed_sites == want
+    for allowed in ["https://www.youtube.com/watch?v=a", "https://m.youtube.com/a", "https://vimeo.com/1",
+        "https://player.vimeo.com/1", "https://x.com/a/status/1", "https://YOUTUBE.COM./a", "https://münchen.de/video"] {
+        std.test.assert_msg(policy_test_site_code(policy, allowed) == "ok", allowed)
+    }
+    for refused in ["https://youtu.be/a", "https://notyoutube.com/a", "https://youtube.com.evil.example/a",
+        "https://x.com@evil.example/a", "https://twitter.com/a"] {
+        std.test.assert_msg(policy_test_site_code(policy, refused) == "site_not_allowed", refused)
+    }
+}
+
+test "a site that is not a plain domain stops startup instead of allowing everything" {
+    for bad in ["", "www.", "*.", ".", "https://x.com", "x.com/path", "x.com:443", "1.2.3.4", "localhost", "a b.com"] {
+        let accepted = try {
+            let _ = Policy.new([bad.clone()], false, Option.None, Option.None, Option.None)?
+            true
+        } catch { PolicyProblem { .. } => false }
+        std.test.assert_msg(!accepted, bad)
+    }
+}
+
+test "no list means any site, and bad links are left to the engine" {
+    assert policy_test_site_code(policy_test_sites([])?, "https://example.com/a.mp4") == "ok"
+    assert policy_test_site_code(policy_test_sites(["x.com"])?, "not a link") == "ok"
+}
+
+test "the default policy limits nothing but batch size" {
+    assert Policy {} == Policy.new([], false, Option.None, Option.None, Option.None)?
+    assert std.json.encode(Policy {}) == "{\"allowed_sites\":[],\"read_only\":false,\"max_batch\":10,\"max_speech_minutes\":30}"
+}
+
+test "batch size is bounded" {
+    assert Policy.new([], false, Option.None, Option.None, Option.None)?.max_batch == DEFAULT_MAX_BATCH
+    assert Policy.new([], false, Option.None, Option.None, Option.Some(0))?.max_batch == 1
+    assert Policy.new([], false, Option.None, Option.None, Option.Some(999))?.max_batch == MAX_BATCH_LIMIT
+    assert Policy {}.with_max_speech_minutes(0).max_speech_minutes == 1
+}
+
+test "read only refuses every save" {
+    let policy = Policy.new([], true, Option.None, Option.None, Option.None)?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    assert policy_test_reserve(budget, policy).code == "read_only"
+}
+
+test "only kept files use up saves" {
+    let policy = policy_test_limits(Option.Some(2), Option.None)?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    Reservation.release(budget.reserve(policy)?)
+    Reservation.finish(budget.reserve(policy)?, false, 0)
+    Reservation.finish(budget.reserve(policy)?, true, 10)
+    let second = budget.reserve(policy)?
+    let refused = policy_test_reserve(budget, policy)
+    Reservation.finish(move second, true, 10)
+    assert refused.code == "budget_exhausted"
+    assert budget.used() == (2u32, 20u64)
+}
+
+test "failed downloads still cost their bytes" {
+    let policy = policy_test_limits(Option.None, Option.Some(10))?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    for _ in 0u64..2 { Reservation.finish(budget.reserve(policy)?, false, 5 * BYTES_PER_MB) }
+    assert budget.used() == (0u32, 10 * BYTES_PER_MB)
+    assert policy_test_reserve(budget, policy).code == "budget_exhausted"
+}
+
+test "saves running at once cannot together pass the megabyte limit" {
+    let policy = policy_test_limits(Option.None, Option.Some(10))?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    let first = budget.reserve(policy)?
+    defer Reservation.finish(move first, true, 2 * BYTES_PER_MB)
+    let second = budget.reserve(policy)?
+    first.claim(policy, Option.Some(6 * BYTES_PER_MB)) ?? {}
+    let refusal = try {
+        second.claim(policy, Option.Some(6 * BYTES_PER_MB))?
+        ""
+    } catch { Refusal { message, .. } => message }
+    Reservation.release(move second)
+    assert refusal.contains("4 MB left")
+}
+
+test "a claim is released when its save ends, and replaced by what arrived" {
+    let policy = policy_test_limits(Option.None, Option.Some(10))?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    let first = budget.reserve(policy)?
+    first.claim(policy, Option.Some(6 * BYTES_PER_MB)) ?? {}
+    Reservation.finish(move first, true, 2 * BYTES_PER_MB)
+    let third = budget.reserve(policy)?
+    let fits = try {
+        third.claim(policy, Option.Some(8 * BYTES_PER_MB))?
+        true
+    } catch { Refusal { .. } => false }
+    // A save under way holds its place until it ends.
+    let during = budget.used()
+    Reservation.release(move third)
+    assert fits
+    assert during == (2u32, 2 * BYTES_PER_MB)
+    assert budget.used() == (1u32, 2 * BYTES_PER_MB)
+}
+
+test "a cancelled save still charges what its download fetched" {
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    let save = budget.reserve(Policy {})?
+    let progress = save.watch()
+    progress.add(7)
+    Progress.release(move progress)
+    Reservation.release(move save)
+    assert budget.used() == (0u32, 7u64)
+}
+
+test "a temporary download costs its bytes but no save" {
+    let policy = policy_test_limits(Option.Some(1), Option.Some(10))?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    let kept = budget.reserve(policy)?
+    let left = budget.saves_left(policy)
+    let temporary = budget.reserve_temporary(policy) catch { Refusal { .. } => { Reservation.release(move kept); fail std.Malformed { at: 0 } } }
+    temporary.claim(policy, Option.Some(6 * BYTES_PER_MB)) ?? {}
+    Reservation.finish(move temporary, false, 6 * BYTES_PER_MB)
+    budget.charge(4 * BYTES_PER_MB)
+    let used = budget.used()
+    let code = try {
+        Reservation.release(budget.reserve_temporary(policy)?)
+        "ok"
+    } catch { Refusal { code, .. } => code }
+    Reservation.release(move kept)
+    assert left == 0
+    assert used == (1u32, 10 * BYTES_PER_MB)
+    assert code == "budget_exhausted"
+    assert budget.saves_left(policy) == 1
+    assert budget.saves_left(Policy {}) == POLICY_NO_LIMIT
+}
+
+test "an unstated size that runs past the limit stops the next save" {
+    let policy = policy_test_limits(Option.None, Option.Some(10))?
+    let budget = Budget.new()
+    defer Budget.release(move budget)
+    let save = budget.reserve(policy)?
+    save.claim(policy, Option.None) ?? {}
+    Reservation.finish(move save, true, 14 * BYTES_PER_MB)
+    assert policy_test_reserve(budget, policy).message.contains("0 MB left")
+}

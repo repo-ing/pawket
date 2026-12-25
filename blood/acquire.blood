@@ -1,0 +1,543 @@
+/// Saving links for an agent: one at a time or in a batch, within the operator's limits, each ending
+/// in a typed artifact or a coded error.
+namespace pawket_blood
+
+/// Links of one batch saved at the same time.
+pub const BATCH_CONCURRENCY: u64 = 3
+/// No saved media is this long: a week, in milliseconds.
+priv const ACQUIRE_MAX_TIME_MS: u64 = 604_800_000
+/// Names Windows reserves for devices, with or without an extension.
+priv const ACQUIRE_WINDOWS_DEVICES: str = "con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9"
+
+/// A kind of file to save, for agents that don't want to pick a format.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum Want {
+    /// The best video, with sound when there is a version with sound.
+    Video,
+    /// The best sound on its own.
+    Audio,
+    /// A picture: a photo, or a GIF from X.
+    Image,
+}
+
+@derive(Eq, Show)
+pub struct SaveRequest {
+    /// A public link: a media file, a page, a post or a video.
+    pub url: str,
+    /// A format ID from pawket_inspect. Leave out to use `want`, or the first format.
+    pub format_id: Option<str> = Option.None,
+    /// Save the best file of this kind without inspecting first. Can't be used with format_id.
+    pub want: Option<Want> = Option.None,
+}
+
+/// A failure an agent can act on: a stable code and a plain message. `ToolError` in the Rust version.
+@derive(std.Json, Eq, Show)
+pub struct AgentError { pub code: str, pub message: str }
+
+pub fn AgentError.new(code: str, message: str) -> AgentError { AgentError { code: code.clone(), message: message.clone() } }
+pub fn AgentError.cancelled() -> AgentError { AgentError.new("cancelled", "The call was cancelled.") }
+pub fn AgentError.from_pawket(e: PawketError) -> AgentError { AgentError { code: e.code(), message: e.message() } }
+pub fn AgentError.from_refusal(r: Refusal) -> AgentError { AgentError { code: r.code.clone(), message: r.message.clone() } }
+
+/// One line of a batch result, in the order the links were given.
+@derive(std.Json)
+pub struct BatchItem {
+    pub url: str,
+    pub ok: bool,
+    @std.Json(omit_empty) pub artifact: Option<Artifact> = Option.None,
+    @std.Json(omit_empty) pub error: Option<AgentError> = Option.None,
+}
+
+@derive(std.Json)
+pub struct BatchResult { pub saved: u64, pub failed: u64, pub results: Vec<BatchItem> }
+
+/// What the agent works within: the engine, its folder and its limits.
+pub struct Agent {
+    pub engine: Engine,
+    /// The output folder, without links in its path.
+    pub output: str,
+    pub policy: Policy,
+    pub budget: Budget,
+    /// Gets a newer yt-dlp when an old one fails. None when the person chose the copy to use, or
+    /// turned updates off.
+    pub updater: Option<Updater>,
+    /// Set once the agent's app has closed its side: nobody waits for long work any more.
+    pub client_left: Shared<Atomic<bool>>,
+}
+
+pub fn Agent.new(move engine: Engine, output: str, move policy: Policy) -> Agent {
+    Agent { engine: move engine, output: output.clone(), policy: move policy, budget: Budget.new(), updater: Option.None, client_left: Shared.new_atomic(false) }
+}
+
+/// The same agent, keeping yt-dlp current with `updater`.
+pub fn Agent.with_updater(move a: Agent, move updater: Option<Updater>) -> Agent {
+    let Agent { engine, output, policy, budget, updater: before, client_left } = move a
+    match move before { .Some(old) => Updater.release(move old), .None => {} }
+    Agent { engine: move engine, output, policy: move policy, budget: move budget, updater: move updater, client_left: move client_left }
+}
+
+/// Every `new` ends in one `release`: `defer Agent.release(move a)`.
+pub fn Agent.release(move a: Agent) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let Agent { engine, output: _, policy: _, budget, updater, client_left } = move a
+    Engine.release(move engine)
+    Budget.release(move budget)
+    match move updater { .Some(one) => Updater.release(move one), .None => {} }
+    Shared.release_atomic(move client_left)
+}
+
+/// Fails with `cancelled` once the call has been told to stop.
+priv fn acquire_go_on(progress: Progress) fails { AgentError } {
+    if progress.stopped() { fail AgentError.cancelled() }
+}
+
+priv fn agent_allow(a: Agent, link: str) fails { AgentError } {
+    try { a.policy.check_site(link)? } catch { e => fail AgentError.from_refusal(e) }
+}
+
+priv fn agent_reserve(a: Agent) -> Reservation fails { AgentError } {
+    try { a.budget.reserve(a.policy)? } catch { e => fail AgentError.from_refusal(e) }
+}
+
+/// Inspect a link on an allowed site. The page it ends up on, after any redirect, must be on an
+/// allowed site too.
+pub fn Agent.inspect(a: Agent, url: str, progress: Progress) -> MediaInfo needs { Machine } fails { AgentError } {
+    agent_allow(a, url)?
+    let info = try { a.engine.inspect(url, progress)? } catch { e => fail AgentError.from_pawket(e) }
+    agent_allow(a, info.source_url)?
+    acquire_go_on(progress)?
+    info
+}
+
+/// Save one link and describe what was saved.
+pub fn Agent.save(a: Agent, request: SaveRequest, progress: Progress) -> Artifact needs { Machine } fails { AgentError } {
+    if request.format_id is .Some(_) && request.want is .Some(_) {
+        fail AgentError.new("invalid_request", "Give a format_id or a want, not both.")
+    }
+    // Limits that need no network are checked before any request.
+    agent_allow(a, request.url)?
+    let reservation = agent_reserve(a)?
+    let (info, format) = try {
+        let info = a.inspect(request.url, progress)?
+        let format = acquire_pick(info, request.format_id, request.want)?
+        (info, format)
+    } catch { e => { Reservation.release(move reservation); fail e } }
+    a.keep(info, format, move reservation, progress)?
+}
+
+/// Save one format of an inspected link to the output folder, in the place reserved for it, and
+/// describe the file.
+pub fn Agent.keep(a: Agent, info: MediaInfo, format: MediaFormat, move reservation: Reservation, progress: Progress) -> Artifact
+    needs { Machine }
+    fails { AgentError } {
+    let saved = a.download(info, format, a.output, true, move reservation, progress)?
+    let (sha256, measured) = a.describe_file(saved, progress)?
+    artifact_build(info, format, move saved, sha256, measured)
+}
+
+/// Download one format into `directory` within `reservation`. What it fetched is charged however it
+/// ends, and the place among the saves is only used up when the file is `kept`.
+pub fn Agent.download(a: Agent, info: MediaInfo, format: MediaFormat, directory: str, kept: bool, move reservation: Reservation, progress: Progress) -> DownloadResult
+    needs { Machine }
+    fails { AgentError } {
+    try { reservation.claim(a.policy, format.size_bytes)? } catch { e => { Reservation.release(move reservation); fail AgentError.from_refusal(e) } }
+    let own = reservation.watch()
+    defer Progress.release(move own)
+    match acquire_followed(a.engine, info, format, directory, own, progress) {
+        .Ok(saved) => {
+            let written = own.written()
+            Reservation.finish(move reservation, kept, if written > saved.bytes { written } else { saved.bytes })
+            saved
+        }
+        .Err(e) => {
+            Reservation.release(move reservation)
+            fail if progress.stopped() { AgentError.cancelled() } else { AgentError.from_pawket(e) }
+        }
+    }
+}
+
+/// Downloads with a count of its own, which stops as soon as the call does.
+priv fn acquire_followed(engine: Engine, info: MediaInfo, format: MediaFormat, directory: str, own: Progress, progress: Progress) -> Result<DownloadResult, PawketError>
+    needs { Machine } {
+    let ended = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ended)
+    scope {
+        let follower = fork { acquire_follow(progress, own, ended) }
+        let done = try engine.download_format_tracked(info, format, directory, own)
+        ended.notify_all()
+        std.tasks.Task.join_ok(move follower)
+        done
+    }
+}
+
+priv fn acquire_follow(progress: Progress, own: Progress, ended: std.sync.WaitFlag) {
+    while !ended.wait_timeout(20_000_000) {
+        if progress.stopped() { own.cancel(); return }
+    }
+}
+
+/// Save the picture the site shows for a link.
+pub fn Agent.thumbnail(a: Agent, url: str, progress: Progress) -> Artifact needs { Machine } fails { AgentError } {
+    agent_allow(a, url)?
+    let reservation = agent_reserve(a)?
+    let (info, saved) = try {
+        let info = a.inspect(url, progress)?
+        if info.thumbnail_url is .None {
+            fail AgentError.new("no_thumbnail", "This link has no picture of its own. Save the video, then use pawket_frame.")
+        }
+        let saved = acquire_thumbnail(a.engine, info, a.output)?
+        (info, saved)
+    } catch { e => { Reservation.release(move reservation); fail e } }
+    Reservation.finish(move reservation, true, saved.bytes)
+    let (sha256, measured) = a.describe_file(saved, progress)?
+    artifact_build_thumbnail(info, move saved, sha256, measured)
+}
+
+priv fn acquire_thumbnail(engine: Engine, info: MediaInfo, directory: str) -> DownloadResult needs { Machine } fails { AgentError } {
+    provide { http.tls.Live } {
+        try { engine.save_thumbnail(info, directory)? } catch { e => fail AgentError.from_pawket(e) }
+    }
+}
+
+/// Cut part of a saved video or sound file into a new file.
+pub fn Agent.clip(a: Agent, file: str, start_ms: u64, end_ms: u64, progress: Progress) -> Artifact needs { Machine } fails { AgentError } {
+    if end_ms <= start_ms { fail AgentError.new("invalid_request", "end_ms must be after start_ms.") }
+    acquire_check_time(end_ms)?
+    let source = a.resolve_file(file)?
+    let reservation = agent_reserve(a)?
+    let end = end_ms
+    let (saved, kind) = try {
+        let facts = a.source_facts(source, progress)
+        if facts.is_image { fail AgentError.new("invalid_request", "A picture has no length to clip.") }
+        if facts.duration_ms is .Some(duration) {
+            if start_ms >= duration { fail acquire_past_the_end(start_ms, duration) }
+            if end > duration { end = duration }
+        }
+        let output = ClipOutput.for_source(facts.has_picture, acquire_extension(source))
+        let kind = if output is .Video { MediaKind.Video } else { MediaKind.Audio }
+        (acquire_clip(a.engine, source, a.output, output, start_ms, end, progress)?, kind)
+    } catch { e => { Reservation.release(move reservation); fail e } }
+    let derived = Derivation { file: file.clone(), start_ms: Option.Some(start_ms), end_ms: Option.Some(end) }
+    a.finish_made(move reservation, move saved, kind, move derived, progress)?
+}
+
+priv fn acquire_clip(engine: Engine, source: str, directory: str, output: ClipOutput, start_ms: u64, end_ms: u64, progress: Progress) -> DownloadResult needs { Machine } fails { AgentError } {
+    try { engine.clip_file(source, directory, output, start_ms, end_ms, progress)? } catch { e => fail acquire_stopped_or(e, progress) }
+}
+
+/// Save the picture at one moment of a saved video as a JPEG.
+pub fn Agent.frame(a: Agent, file: str, at_ms: u64, progress: Progress) -> Artifact needs { Machine } fails { AgentError } {
+    acquire_check_time(at_ms)?
+    let source = a.resolve_file(file)?
+    let reservation = agent_reserve(a)?
+    let saved = try {
+        let facts = a.source_facts(source, progress)
+        if !facts.has_picture || facts.is_image { fail AgentError.new("invalid_request", "Only a saved video has frames to take.") }
+        if facts.duration_ms is .Some(duration) && at_ms >= duration { fail acquire_past_the_end(at_ms, duration) }
+        acquire_frame(a.engine, source, a.output, at_ms, progress)?
+    } catch { e => { Reservation.release(move reservation); fail e } }
+    let derived = Derivation { file: file.clone(), at_ms: Option.Some(at_ms) }
+    a.finish_made(move reservation, move saved, MediaKind.Image, move derived, progress)?
+}
+
+priv fn acquire_frame(engine: Engine, source: str, directory: str, at_ms: u64, progress: Progress) -> DownloadResult needs { Machine } fails { AgentError } {
+    try { engine.frame_file(source, directory, at_ms, progress)? } catch { e => fail acquire_stopped_or(e, progress) }
+}
+
+priv fn acquire_stopped_or(e: PawketError, progress: Progress) -> AgentError {
+    if progress.stopped() { AgentError.cancelled() } else { AgentError.from_pawket(e) }
+}
+
+priv fn Agent.finish_made(a: Agent, move reservation: Reservation, move saved: DownloadResult, kind: MediaKind, move derived: Derivation, progress: Progress) -> Artifact
+    needs { Machine }
+    fails { AgentError } {
+    // A new file counts against the megabytes too: clips can be large.
+    Reservation.finish(move reservation, true, saved.bytes)
+    let (sha256, measured) = a.describe_file(saved, progress)?
+    artifact_build_derived(move saved, sha256, measured, kind, move derived)
+}
+
+priv fn Agent.describe_file(a: Agent, saved: DownloadResult, progress: Progress) -> (str, Option<FileFacts>) needs { Machine } fails { AgentError } {
+    let sha256 = try { artifact_sha256_file(saved.path)? } catch { e =>
+        fail AgentError.new("storage_error", "Saved ${saved.filename}, but couldn't read it back to describe it: ${e.kind.message()}")
+    }
+    (sha256, a.engine.measure_file(saved.path, progress))
+}
+
+/// What a saved file holds, measured when possible and otherwise guessed from its extension.
+priv fn Agent.source_facts(a: Agent, source: str, progress: Progress) -> AcquireFacts needs { Machine } {
+    let extension = acquire_extension(source)
+    let still = match extension { "jpg" | "jpeg" | "png" | "webp" | "gif" => true, _ => false }
+    let .Some(facts) = a.engine.measure_file(source, progress) else {
+        return AcquireFacts { has_picture: !edit_is_audio_extension(extension), is_image: still, duration_ms: Option.None }
+    }
+    AcquireFacts {
+        has_picture: facts.width is .Some(_),
+        // A missing length doesn't make a picture: recordings often have none. The codec says what it is.
+        is_image: still || acquire_is_image_codec(facts.video_codec ?? ""),
+        duration_ms: facts.duration_ms,
+    }
+}
+
+/// A file in the output folder, by its name alone. Paths, hidden files and links that lead outside
+/// the folder are refused.
+pub fn Agent.resolve_file(a: Agent, name: str) -> str needs { std.sys.Fs } fails { AgentError } {
+    let refusal = AgentError.new("file_not_found", "There is no saved file named ${agent_quoted(name)}. Use a filename from a saved artifact.")
+    if !acquire_is_plain_name(name) { fail refusal }
+    let path = std.sys.Fs.resolve(std.path.join(a.output, name)) ?? fail refusal
+    let real = std.path.file_name(path) ?? fail refusal
+    // A link inside the folder must not lead to a hidden or partial file.
+    if path != std.path.join(a.output, real) || !acquire_is_plain_name(real) { fail refusal }
+    // `resolve` answers for a missing file too.
+    let seen = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail refusal
+    if !(seen.kind is .File) { fail refusal }
+    path
+}
+
+/// Save several links, a few at a time. One link failing doesn't stop the others.
+pub fn Agent.save_batch(a: Agent, requests: Vec<SaveRequest>, progress: Progress) -> BatchResult needs { Machine } fails { AgentError } {
+    if requests.len() == 0 { fail AgentError.new("invalid_request", "Give at least one link.") }
+    if requests.len() > a.policy.max_batch {
+        fail AgentError.new("batch_too_large", "A batch can hold ${a.policy.max_batch} links here; this one has ${requests.len()}. Split it up.")
+    }
+    let results = std.tasks.for_n_bounded(requests.len(), BATCH_CONCURRENCY) { i => a.batch_item(requests[i], progress) }
+    acquire_go_on(progress)?
+    let saved = 0u64
+    for item in results { if item.ok { saved += 1 } }
+    BatchResult { saved, failed: results.len() - saved, results }
+}
+
+priv fn Agent.batch_item(a: Agent, request: SaveRequest, progress: Progress) -> BatchItem needs { Machine } {
+    let url = request.url.clone()
+    if progress.stopped() { return BatchItem { url, ok: false, error: Option.Some(AgentError.cancelled()) } }
+    try {
+        let artifact = a.save(request, progress)?
+        BatchItem { url: url.clone(), ok: true, artifact: Option.Some(artifact) }
+    } catch { e => BatchItem { url, ok: false, error: Option.Some(e) } }
+}
+
+/// Do `work`, and do it once more if yt-dlp failed at it and a newer yt-dlp could be had: sites
+/// change, and old copies stop working.
+pub fn Agent.with_working_ytdlp<T>(a: Agent, progress: Progress, work: || -> Result<T, AgentError>) -> T
+    needs { Machine, std.sys.Stdio }
+    fails { AgentError } {
+    let used = a.engine.ytdlp_version()
+    let failures = a.engine.ytdlp_failure_count()
+    match work() {
+        .Ok(done) => return done,
+        .Err(error) => {
+            if a.engine.ytdlp_failure_count() <= failures || !acquire_replaced(a, used, progress) { fail error }
+        }
+    }
+    match work() { .Ok(done) => done, .Err(error) => fail error }
+}
+
+priv fn acquire_replaced(a: Agent, used: Option<str>, progress: Progress) -> bool needs { Machine, std.sys.Stdio } {
+    match a.updater {
+        .Some(updater) => ytdlp_update_replaced(a.engine, updater, used, progress),
+        .None => false,
+    }
+}
+
+/// Codecs of still pictures, as ffprobe names them.
+priv fn acquire_is_image_codec(codec: str) -> bool {
+    match codec { "mjpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" => true, _ => false }
+}
+
+/// A plain, visible file name that means the same on every system.
+priv fn acquire_is_plain_name(name: str) -> bool {
+    if name.len == 0 || name.starts_with(".") || name.ends_with(".") || name.ends_with(" ") { return false }
+    let raw: [u8] = name
+    for b in raw { if b == '/' || b == '\\' || b == 0 || b == ':' { return false } }
+    let device = std.text.ascii_lower_str(name[0..name.find(".") ?? name.len].clone())
+    for reserved in ACQUIRE_WINDOWS_DEVICES.split(" ") { if device == reserved { return false } }
+    true
+}
+
+priv fn acquire_check_time(ms: u64) fails { AgentError } {
+    if ms > ACQUIRE_MAX_TIME_MS { fail AgentError.new("invalid_request", "$ms ms is longer than any saved file can be.") }
+}
+
+priv struct AcquireFacts { has_picture: bool, is_image: bool, duration_ms: Option<u64> }
+
+priv fn acquire_extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+
+priv fn acquire_past_the_end(at_ms: u64, duration_ms: u64) -> AgentError {
+    AgentError.new("invalid_request", "The file is $duration_ms ms long, so $at_ms ms is past its end.")
+}
+
+/// Text in quotes, with what can't be seen spelled out, as the Rust version's messages have it.
+pub fn agent_quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let n: u32 = c
+        if n == 0x22 { out.push("\\\"") }
+        else if n == 0x5C { out.push("\\\\") }
+        else if n == 0x0A { out.push("\\n") }
+        else if n == 0x0D { out.push("\\r") }
+        else if n == 0x09 { out.push("\\t") }
+        else if n == 0 { out.push("\\0") }
+        else if n < 0x20 || (n >= 0x7F && n < 0xA0) || n == 0xAD || (n >= 0x200B && n <= 0x200F) || (n >= 0x2028 && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF {
+            out.push("\\u{")
+            out.push_hex_u64(n.to_u64(), 1)
+            out.push("}")
+        } else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The format to save: the one named, the best of the wanted kind, or the first. Formats come best
+/// first, so the first match is the best.
+pub fn acquire_pick(info: MediaInfo, format_id: Option<str>, want: Option<Want>) -> MediaFormat fails { AgentError } {
+    if format_id is .Some(id) {
+        for f in info.formats { if f.id == id { return f.clone() } }
+        fail AgentError.new("format_unavailable", "This link has no format ${agent_quoted(id)}. Use an ID from pawket_inspect.")
+    }
+    let .Some(kind) = want else {
+        for f in info.formats { return f.clone() }
+        fail AgentError.from_pawket(PawketError.FormatUnavailable)
+    }
+    let (wanted, name) = match kind {
+        Want.Video => (MediaKind.Video, "video"),
+        Want.Audio => (MediaKind.Audio, "audio"),
+        Want.Image => (MediaKind.Image, "image"),
+    }
+    if kind is .Video {
+        for f in info.formats { if artifact_saved_kind(f) == wanted && acquire_has_sound(f) { return f.clone() } }
+    }
+    for f in info.formats { if artifact_saved_kind(f) == wanted { return f.clone() } }
+    fail AgentError.new("format_unavailable", "This link has no $name to save.")
+}
+
+pub fn acquire_has_sound(format: MediaFormat) -> bool {
+    match format.choice {
+        .Some(choice) => choice.sound,
+        .None => format.has_audio == Option.Some(true),
+    }
+}
+
+// ---- tests ----
+
+priv fn acquire_test_format(id: str, mode: MediaKind, sound: bool) -> MediaFormat {
+    MediaFormat {
+        id: id.clone(), url: "https://example.com/$id", kind: mode, choice: Option.Some(Choice { mode, sound }),
+        extension: match mode { MediaKind.Video => "mp4", MediaKind.Audio => "mp3", MediaKind.Image => "jpg" },
+        mime_type: match mode { MediaKind.Video => "video/mp4", MediaKind.Audio => "audio/mpeg", MediaKind.Image => "image/jpeg" },
+    }
+}
+
+priv fn acquire_test_post() -> MediaInfo {
+    MediaInfo {
+        source_url: "https://example.com/post", title: "A post", provider: "html_media",
+        formats: [
+            acquire_test_format("silent-1080", MediaKind.Video, false),
+            acquire_test_format("sound-720", MediaKind.Video, true),
+            acquire_test_format("original-as-mp3", MediaKind.Audio, false),
+            acquire_test_format("photo", MediaKind.Image, false),
+        ],
+    }
+}
+
+/// The code of a failed call, or `ok`.
+priv fn agent_code<T>(done: Result<T, AgentError>) -> str {
+    match done { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+}
+
+priv fn agent_message<T>(done: Result<T, AgentError>) -> str {
+    match done { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn acquire_sites(names: Vec<str>, read_only: bool) -> Policy fails { PolicyProblem } {
+    Policy.new(names, read_only, Option.None, Option.None, Option.None)?
+}
+
+test "only plain names of files in the folder resolve" {
+    provide { std.sys.Host } {
+        with_agent(Policy {}) { agent, engine, _ =>
+            let out = agent.output.clone()
+            std.sys.write_text("$out/clip.mp4", "x")?
+            std.sys.write_text("$out/.pawket-part-1", "x")?
+            std.sys.Fs.make_dir_all("$out/sub")?
+            std.sys.write_text("$engine/secret.mp4", "x")?
+            std.sys.Fs.symlink("$engine/secret.mp4", "$out/link.mp4")?
+            std.sys.Fs.symlink("$out/.pawket-part-1", "$out/hidden.mp4")?
+            std.sys.Fs.symlink("$out/gone.mp4", "$out/dangling.mp4")?
+            assert agent.resolve_file("clip.mp4")? == "$out/clip.mp4"
+            for refused in [
+                "", ".", "..", "../secret.mp4", "sub", "sub/clip.mp4", ".pawket-part-1", "missing.mp4", "gone.mp4", "dangling.mp4", "link.mp4", "clip.mp4:stream",
+                "CON", "con.mp4", "Lpt1.txt", "clip.mp4.", "clip.mp4 ", "hidden.mp4", "/etc/passwd", "clip.mp4\0", "..\\clip.mp4",
+            ] {
+                std.r#test.assert_msg(agent_code(try agent.resolve_file(refused)) == "file_not_found", refused)
+            }
+            assert agent_code(try agent.resolve_file("$engine/secret.mp4")) == "file_not_found"
+            assert agent_message(try agent.resolve_file("a\"\n")) == "There is no saved file named \"a\\\"\\n\". Use a filename from a saved artifact."
+        }?
+    }
+}
+
+test "edits check their request and the policy before working" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, LinkPolicy.Public } {
+        let most: u64 = 18446744073709551615
+        with_agent(Policy {}) { agent, _, progress =>
+            std.sys.write_text("${agent.output}/clip.mp4", "x")?
+            assert agent_code(try agent.clip("clip.mp4", 5000, 5000, progress)) == "invalid_request"
+            assert agent_code(try agent.clip("../x.mp4", 0, 1000, progress)) == "file_not_found"
+            assert agent_code(try agent.clip("clip.mp4", 0, most, progress)) == "invalid_request"
+            assert agent_code(try agent.frame("clip.mp4", most, progress)) == "invalid_request"
+        }?
+        with_agent(acquire_sites([], true)?) { agent, _, progress =>
+            std.sys.write_text("${agent.output}/clip.mp4", "x")?
+            assert agent_code(try agent.clip("clip.mp4", 0, 1000, progress)) == "read_only"
+            assert agent_code(try agent.frame("clip.mp4", 0, progress)) == "read_only"
+            assert agent_code(try agent.thumbnail("https://example.com/a", progress)) == "read_only"
+        }?
+        with_agent(acquire_sites(["x.com"], false)?) { agent, _, progress =>
+            assert agent_code(try agent.thumbnail("https://example.com/a", progress)) == "site_not_allowed"
+        }?
+    }
+}
+
+test "want picks the best of each kind, preferring video with sound" {
+    let info = acquire_test_post()
+    let no: Option<str> = Option.None
+    assert acquire_pick(info, no, Option.Some(Want.Video))?.id == "sound-720"
+    assert acquire_pick(info, no, Option.Some(Want.Audio))?.id == "original-as-mp3"
+    assert acquire_pick(info, no, Option.Some(Want.Image))?.id == "photo"
+    assert acquire_pick(info, no, Option.None)?.id == "silent-1080"
+    assert acquire_pick(info, Option.Some("photo"), Option.None)?.id == "photo"
+}
+
+test "silent video is used when nothing has sound" {
+    let info = acquire_test_post()
+    info.formats = [acquire_test_format("gif", MediaKind.Video, false)]
+    assert acquire_pick(info, Option.None, Option.Some(Want.Video))?.id == "gif"
+}
+
+test "missing kinds and ids explain themselves" {
+    let info = acquire_test_post()
+    info.formats = [acquire_test_format("photo", MediaKind.Image, false)]
+    let none = try acquire_pick(info, Option.None, Option.Some(Want.Audio))
+    assert agent_code(none) == "format_unavailable"
+    assert agent_message(none) == "This link has no audio to save."
+    assert agent_message(try acquire_pick(info, Option.Some("nope"), Option.None)).contains("\"nope\"")
+}
+
+test "text in messages shows what can't be seen" {
+    assert agent_quoted("a\"b\\c\td\0é日") == "\"a\\\"b\\\\c\\td\\0é日\""
+    assert agent_quoted("\u{1}\u{7f}\u{200b}") == "\"\\u{1}\\u{7f}\\u{200b}\""
+}
+
+/// Runs `body` with an agent on an engine without tools, in a folder of its own beside an empty one.
+priv fn with_agent(policy: Policy, body: |Agent, str, Progress| -> () fails E) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net } fails { std.sys.IoError, E } {
+    let tmp = std.r#test.TempDir.with_prefix("pawket-agent")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.sys.Fs.resolve(tmp.path())?
+    std.sys.Fs.make_dir_all("$root/beside")?
+    std.sys.Fs.make_dir_all("$root/out")?
+    let agent = Agent.new(Engine.new(), "$root/out", policy.clone())
+    defer Agent.release(move agent)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    body(agent, "$root/beside", progress)?
+}

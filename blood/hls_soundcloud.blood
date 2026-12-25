@@ -1,0 +1,281 @@
+/// SoundCloud tracks. A track's public page holds, as JSON, everything SoundCloud's own player
+/// starts from: the title, the streams on offer and the ID that asks for one. So a save takes one
+/// request for the page and one for the stream's address, with no login, and the engine does the
+/// rest.
+///
+/// Tracks SoundCloud only previews without a paid account, and tracks it encrypts, are refused.
+namespace pawket_blood
+
+pub const HLS_SOUNDCLOUD: str = "soundcloud"
+priv const HLS_SC_DOMAIN: str = "soundcloud.com"
+/// The page's data follows this, as a JSON array.
+priv const HLS_SC_DATA: str = "window.__sc_hydration = "
+/// The answer with a stream's address holds little else.
+priv const HLS_SC_ANSWER_LIMIT: u64 = 65_536
+priv const HLS_SC_PREVIEW: str = "SoundCloud plays only a preview of this track without a paid account, so Pawket can’t save it."
+
+/// First parts of a path that aren't someone's name.
+priv fn hls_sc_is_site_page(part: str) -> bool {
+    part is "discover" | "search" | "stream" | "you" | "upload" | "charts" | "stations" | "pages" | "settings" | "messages"
+        | "tags" | "terms-of-use" | "jobs" | "feed"
+}
+
+/// Second parts that list tracks instead of naming one.
+priv fn hls_sc_is_list(part: str) -> bool {
+    part is "tracks" | "albums" | "sets" | "reposts" | "likes" | "followers" | "following" | "popular-tracks" | "toptracks" | "comments"
+}
+
+/// Whether a link names one track: `soundcloud.com/<name>/<track>`, and a third part when it was
+/// shared by a private link.
+priv fn hls_sc_is_track(url: std.url.Url) -> bool {
+    let host = std.text.ascii_lower_str(url.host)
+    if !(host is "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com") { return false }
+    let parts = hls_path_parts(url.path)
+    if parts.len() < 2 || parts.len() > 3 { return false }
+    if hls_sc_is_site_page(parts[0]) || hls_sc_is_list(parts[1]) { return false }
+    parts.len() == 2 || parts[2].starts_with("s-")
+}
+
+/// The parts of a path that hold something.
+priv fn hls_path_parts(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") { if part.len() > 0 { parts.push(part.clone()) } }
+    parts
+}
+
+/// What a track's page says about it.
+priv struct HlsSoundPage {
+    title: str,
+    duration_ms: Option<u64>,
+    artwork: Option<str>,
+    /// AAC at this many kbps, or MP3.
+    kbps: u32,
+    is_mp3: bool,
+    /// Where to ask for the stream's address.
+    ask: std.url.Url,
+}
+
+@derive(std.Json)
+priv struct HlsScHydrated { hydratable: str, data: Option<std.json.Value> = Option.None }
+
+@derive(std.Json)
+priv struct HlsScClient { id: str }
+
+@derive(std.Json)
+priv struct HlsScTrack {
+    title: str,
+    duration: Option<u64> = Option.None,
+    artwork_url: Option<str> = Option.None,
+    track_authorization: Option<str> = Option.None,
+    media: HlsScMedia = HlsScMedia {},
+}
+
+@derive(std.Json)
+priv struct HlsScMedia { transcodings: Vec<HlsScStream> = [] }
+
+@derive(std.Json)
+priv struct HlsScStream {
+    url: str,
+    preset: str = "",
+    /// Only the first seconds, for people without a paid account.
+    snipped: bool = false,
+    quality: Option<str> = Option.None,
+    format: HlsScFormat,
+}
+
+@derive(std.Json)
+priv struct HlsScFormat { protocol: str, mime_type: str = "" }
+
+/// AAC before MP3, then the higher rate. None for what the engine can't read, or SoundCloud doesn't
+/// give everyone.
+priv fn hls_sc_rank(s: HlsScStream) -> Option<(bool, u32)> {
+    let is_mp3 = s.format.mime_type.starts_with("audio/mpeg") && !s.format.mime_type.contains("mpegurl")
+    let is_aac = s.format.mime_type.contains("mp4a")
+    let open = s.format.protocol == "hls" && !s.snipped && s.quality != .Some("hq")
+    if !open || !(is_aac || is_mp3) { return .None }
+    // "aac_160k"
+    let parts = s.preset.split("_")
+    let last = parts[parts.len() - 1].clone()
+    while last.ends_with("k") { last = last[0..last.len() - 1].clone() }
+    .Some((is_aac, hls_u32(last) ?? 0))
+}
+
+/// The JSON value `text` starts with, up to its closing bracket.
+priv fn hls_json_start(text: str) -> Option<view str> from { text } {
+    let raw: [u8] = text
+    let depth: u64 = 0
+    let quoted = false
+    let at: u64 = 0
+    while at < raw.len {
+        let b = raw[at]
+        if quoted {
+            if b == '\\' { at += 1 } else if b == '"' { quoted = false }
+        } else if b == '"' { quoted = true } else if b == '[' || b == '{' { depth += 1 } else if b == ']' || b == '}' {
+            if depth <= 1 { return .Some(text[0..at + 1]) }
+            depth -= 1
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn hls_sc_find(all: Vec<HlsScHydrated>, name: str) -> Option<str> {
+    for one in all {
+        if one.hydratable == name && one.data is .Some(data) { return .Some(std.json.encode(data)) }
+    }
+    .None
+}
+
+priv fn hls_sc_parse(html: str) -> HlsSoundPage fails { PawketError } {
+    // A page that isn't a track's, or one in a shape not known here.
+    let from = std.text.find(html, HLS_SC_DATA) ?? fail PawketError.NotMedia
+    let data: str = (hls_json_start(html[from + HLS_SC_DATA.len..]) ?? fail PawketError.NotMedia).to_owned()
+    let all = std.json.decode<Vec<HlsScHydrated>>(data) ?? fail PawketError.NotMedia
+    let sound = hls_sc_find(all, "sound") ?? fail PawketError.NotMedia
+    let track = std.json.decode<HlsScTrack>(sound) ?? fail PawketError.NotMedia
+    let streams = track.media.transcodings.clone()
+    let best: Option<u64> = .None
+    let top: (bool, u32) = (false, 0)
+    for at in 0..streams.len() {
+        let .Some(rank) = hls_sc_rank(streams[at]) else { continue }
+        let below = (!rank.0 && top.0) || (rank.0 == top.0 && rank.1 < top.1)
+        if best is .Some(_) && below { continue }
+        best = .Some(at)
+        top = rank
+    }
+    let .Some(chosen) = best else {
+        if streams.any({ s => s.snipped }) { fail PawketError.SourceUnavailable { why: HLS_SC_PREVIEW } }
+        if streams.any({ s => s.format.protocol.contains("encrypted") }) { fail hls_drm() }
+        fail PawketError.Unsupported
+    }
+    let id = hls_sc_find(all, "apiClient") ?? fail PawketError.Unsupported
+    let client = std.json.decode<HlsScClient>(id) ?? fail PawketError.Unsupported
+    let place = std.url.parse(streams[chosen].url) ?? fail PawketError.Unsupported
+    // The page says where to ask; the ID and token are only for SoundCloud.
+    if !providers_host_matches(place.host, HLS_SC_DOMAIN) { fail PawketError.Unsupported }
+    let ask = "${place.scheme}://${place.host}${place.path}?"
+    if place.port is .Some(_) { fail PawketError.Unsupported }
+    if place.query is .Some(query) && query.len() > 0 { ask.push("$query&") }
+    ask.push("client_id=")
+    std.url.encode_form(mut ask, client.id)
+    if track.track_authorization is .Some(token) {
+        ask.push("&track_authorization=")
+        std.url.encode_form(mut ask, token)
+    }
+    // "large" is 100 pixels wide.
+    let artwork: Option<str> = if track.artwork_url is .Some(url) { .Some(url.replace("-large.", "-t500x500.")) } else { .None }
+    HlsSoundPage {
+        title: track.title.clone(), duration_ms: track.duration, artwork, kbps: top.1, is_mp3: !top.0,
+        ask: std.url.parse(ask) ?? fail PawketError.Unsupported,
+    }
+}
+
+/// Reads a track's page.
+priv fn hls_sc_read(mut p: HlsPipe, link: std.url.Url) -> HlsSoundPage needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    // How the link was shared, which the page doesn't need, is left out.
+    let page = std.url.parse("${link.scheme}://${link.host}${link.path}") ?? fail PawketError.InvalidUrl
+    if link.port is .Some(_) || link.userinfo.len() > 0 { fail PawketError.InvalidUrl }
+    let html = hls_read_small(mut p, page, MAX_HTML_BYTES)?
+    hls_sc_parse(std.text.from_utf8_lossy(html))?
+}
+
+@derive(std.Json)
+priv struct HlsScAnswer { url: str }
+
+/// Asks for the stream's playlist. Its links work for a while only, and so does this page's token:
+/// read the page again for fresh ones.
+priv fn hls_sc_playlist(mut p: HlsPipe, page: HlsSoundPage) -> std.url.Url needs { HlsLine, std.sys.Clock } fails { PawketError } {
+    let body = hls_read_small(mut p, page.ask, HLS_SC_ANSWER_LIMIT)?
+    let answer = std.json.decode_bytes<HlsScAnswer>(body) ?? fail PawketError.Unsupported
+    std.url.parse(answer.url) ?? fail PawketError.Unsupported
+}
+
+priv fn hls_sc_track(page: HlsSoundPage) -> YtdlpTrack {
+    YtdlpTrack {
+        audio_only: true, has_audio: .Some(true), extension: .Some(if page.is_mp3 { "mp3" } else { "m4a" }),
+        audio_rate: page.kbps.to_f64(),
+    }
+}
+
+/// A track's page, cut down to what is read from it.
+priv fn hls_test_page(streams: Vec<str>) -> str {
+    let list = std.text.join(streams, ",")
+    "<html><script>window.__sc_hydration = [{\"hydratable\":\"anonymousId\",\"data\":\"1-2-3\"},{\"hydratable\":\"apiClient\",\"data\":{\"id\":\"client\",\"isExpiring\":true}},{\"hydratable\":\"sound\",\"data\":{\"id\":293,\"kind\":\"track\",\"title\":\"Flickermood; \\\"live\\\"\",\"duration\":6000,\"policy\":\"ALLOW\",\"track_authorization\":\"a.b-c\",\"artwork_url\":\"https://i1.sndcdn.com/artworks-000-large.jpg\",\"media\":{\"transcodings\":[$list]}}}];</script><p>[</p></html>"
+}
+
+priv fn hls_test_offer(preset: str, protocol: str, mime: str, url: str, quality: str, snipped: bool) -> str {
+    "{\"url\":\"$url\",\"preset\":\"$preset\",\"duration\":6000,\"snipped\":$snipped,\"quality\":\"$quality\",\"format\":{\"protocol\":\"$protocol\",\"mime_type\":\"$mime\"}}"
+}
+
+priv fn hls_test_open_offer(preset: str, protocol: str, mime: str, url: str) -> str { hls_test_offer(preset, protocol, mime, url, "sq", false) }
+
+priv const HLS_TEST_SC_AAC: str = "audio/mp4; codecs=\\\"mp4a.40.2\\\""
+priv const HLS_TEST_SC_ASK: str = "https://api-v2.soundcloud.com/media/1/stream/hls"
+
+test "hls soundcloud: a track link is told from the rest of the site" {
+    let links: Vec<(str, bool)> = [
+        ("https://soundcloud.com/nasa/searching-for-impact-flashes", true),
+        ("https://m.soundcloud.com/forss/flickermood?si=1&utm_source=x", true),
+        ("https://www.soundcloud.com/a/b/s-AbC123", true),
+        ("https://soundcloud.com/nasa", false),
+        ("https://soundcloud.com/nasa/tracks", false),
+        ("https://soundcloud.com/nasa/sets/earth", false),
+        ("https://soundcloud.com/a/b/recommended", false),
+        ("https://soundcloud.com/discover/sets", false),
+        ("https://soundcloud.com/you/library", false),
+        ("https://notsoundcloud.com/a/b", false),
+        ("https://soundcloud.com.evil.example/a/b", false),
+    ]
+    for (link, expected) in links { std.test.assert_msg(hls_sc_is_track(std.url.parse(link)?) == expected, link) }
+}
+
+test "hls soundcloud: the best open stream is chosen and asked for" {
+    let best = "https://api-v2.soundcloud.com/media/best/stream/hls"
+    let page = hls_sc_parse(hls_test_page([
+        hls_test_offer("aac_256k", "hls", HLS_TEST_SC_AAC, HLS_TEST_SC_ASK, "hq", false),
+        hls_test_open_offer("mp3_1_0", "hls", "audio/mpeg", HLS_TEST_SC_ASK),
+        hls_test_open_offer("mp3_1_0", "progressive", "audio/mpeg", HLS_TEST_SC_ASK),
+        hls_test_open_offer("aac_96k", "hls", HLS_TEST_SC_AAC, HLS_TEST_SC_ASK),
+        hls_test_open_offer("aac_160k", "hls", HLS_TEST_SC_AAC, best),
+        hls_test_open_offer("aac_160k", "ctr-encrypted-hls", HLS_TEST_SC_AAC, HLS_TEST_SC_ASK),
+        hls_test_open_offer("opus_0_0", "hls", "audio/ogg; codecs=\\\"opus\\\"", HLS_TEST_SC_ASK),
+        hls_test_open_offer("abr_sq", "hls", "audio/mpegurl", HLS_TEST_SC_ASK),
+    ]))?
+    assert page.title == "Flickermood; \"live\""
+    assert page.kbps == 160 && !page.is_mp3
+    assert page.duration_ms == .Some(6000)
+    assert page.ask.text == "$best?client_id=client&track_authorization=a.b-c"
+    assert page.artwork == .Some("https://i1.sndcdn.com/artworks-000-t500x500.jpg")
+}
+
+/// Why a page is refused.
+priv fn hls_test_refusal(html: str) -> PawketError {
+    try { let _ = hls_sc_parse(html)?; PawketError.RedirectLimit } catch { e => e.clone() }
+}
+
+test "hls soundcloud: previews and encrypted tracks are refused" {
+    let refused = hls_test_refusal(hls_test_page([hls_test_offer("aac_160k", "hls", HLS_TEST_SC_AAC, HLS_TEST_SC_ASK, "sq", true)]))
+    assert refused.message().contains("only a preview")
+    assert !hls_falls_back(refused)
+    let locked = hls_test_refusal(hls_test_page([hls_test_open_offer("aac_160k", "cbc-encrypted-hls", HLS_TEST_SC_AAC, HLS_TEST_SC_ASK)]))
+    assert locked.message().contains("DRM")
+    assert !hls_falls_back(locked)
+}
+
+test "hls soundcloud: a page without a track is left to yt-dlp" {
+    for html in [
+        "<html>nothing</html>",
+        "window.__sc_hydration = [{\"hydratable\":\"user\",\"data\":{}}];",
+        "window.__sc_hydration = [{\"hydra",
+        hls_test_page([]),
+        hls_test_page([hls_test_open_offer("mp3_1_0", "progressive", "audio/mpeg", HLS_TEST_SC_ASK)]),
+    ] {
+        let why = hls_test_refusal(html)
+        assert hls_falls_back(why) && !(why is .RedirectLimit)
+    }
+}
+
+test "hls soundcloud: the token goes to soundcloud alone" {
+    let page = hls_test_page([hls_test_open_offer("aac_160k", "hls", HLS_TEST_SC_AAC, "https://soundcloud.com.evil.example/x")])
+    assert hls_test_refusal(page) is .Unsupported
+}

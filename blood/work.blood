@@ -1,0 +1,55 @@
+/// What every long job shares: how far it is, and whether it has been told to stop.
+namespace pawket_blood
+
+/// Cheap to copy between tasks. Long loops look at `stopped` between steps.
+pub struct Progress {
+    priv written: Shared<Atomic<u64>>,
+    /// Zero means the source did not state a size.
+    priv total: Shared<Atomic<u64>>,
+    priv stop: Shared<Atomic<bool>>,
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { written: Shared.new_atomic(0u64), total: Shared.new_atomic(0u64), stop: Shared.new_atomic(false) }
+}
+
+pub fn Progress.share(p: Progress) -> Progress {
+    Progress { written: p.written.share(), total: p.total.share(), stop: p.stop.share() }
+}
+
+/// Every `new` and `share` ends in one `release`: `defer Progress.release(move p)`.
+pub fn Progress.release(move p: Progress) {
+    let Progress { written, total, stop } = move p
+    Shared.release_atomic(move written)
+    Shared.release_atomic(move total)
+    Shared.release_atomic(move stop)
+}
+
+pub fn Progress.written(p: Progress) -> u64 { p.written.with { a => a.load(.Relaxed) } }
+pub fn Progress.add(p: Progress, bytes: u64) { let _ = p.written.with { a => a.fetch_add(bytes, .Relaxed) } }
+pub fn Progress.set_written(p: Progress, bytes: u64) { p.written.with { a => a.store(bytes, .Relaxed) } }
+
+pub fn Progress.total(p: Progress) -> Option<u64> {
+    let n = p.total.with { a => a.load(.Relaxed) }
+    if n > 0 { Option.Some(n) } else { Option.None }
+}
+
+pub fn Progress.set_total(p: Progress, bytes: Option<u64>) { p.total.with { a => a.store(bytes ?? 0, .Relaxed) } }
+pub fn Progress.cancel(p: Progress) { p.stop.with { a => a.store(true, .Release) } }
+pub fn Progress.stopped(p: Progress) -> bool { p.stop.with { a => a.load(.Acquire) } }
+
+test "copies of a progress count together" {
+    let a = Progress.new()
+    defer Progress.release(move a)
+    let b = a.share()
+    defer Progress.release(move b)
+    b.add(5)
+    b.add(7)
+    assert a.written() == 12
+    assert a.total() is .None
+    a.set_total(Option.Some(40))
+    assert b.total() == Option.Some(40)
+    assert !b.stopped()
+    a.cancel()
+    assert b.stopped()
+}

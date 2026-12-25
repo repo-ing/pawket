@@ -1,0 +1,115 @@
+/// Running FFmpeg, yt-dlp and Whisper: a time limit, a size limit on what they print, and a stop
+/// that also ends whatever they started.
+namespace pawket_blood
+
+pub enum ToolError { DidNotStart, TimedOut, Stopped, TooMuchOutput, Broke }
+
+pub struct ToolOutput { pub ok: bool, pub code: Option<u8>, pub out: Vec<u8>, pub err: Vec<u8> }
+
+pub struct ToolRun {
+    pub program: str,
+    pub args: Vec<str>,
+    pub cwd: str = "",
+    /// None inherits the environment. `KEY=VALUE` entries replace it.
+    pub env: Option<Vec<str>> = Option.None,
+    pub timeout_ms: u64 = 60_000,
+    /// Output past this ends the run.
+    pub max_out: u64 = 8_388_608,
+    /// Only the last this many bytes of what it complains about are kept.
+    pub max_err: u64 = 65_536,
+}
+
+const TOOL_LOOK_NS: u64 = 50_000_000
+
+/// Starts `run`, hands each piece of its output to `on_out`, and waits for it to finish.
+/// With `keep`, the output is also collected in the result.
+pub fn run_tool_with(run: ToolRun, progress: Progress, keep: bool, on_out: |[u8]| -> ()) -> ToolOutput
+    needs { std.sys.Process, std.sys.Clock }
+    fails { ToolError } {
+    let cmd = std.sys.command(run.program)
+    for a in run.args { cmd.args.push(a.clone()) }
+    cmd.cwd = run.cwd.clone()
+    if run.env is .Some(entries) { cmd.env = Option.Some(entries.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { _ => fail ToolError.DidNotStart }
+    let end = std.sys.Clock.now() + run.timeout_ms * 1_000_000
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let err = std.bytes.Bytes.with_capacity(4096)
+    let kept = std.bytes.Bytes.new()
+    let seen = 0u64
+    let trouble: Option<ToolError> = Option.None
+    let talking = true
+    loop {
+        if progress.stopped() { trouble = Option.Some(ToolError.Stopped); break }
+        if std.sys.Clock.now() > end { trouble = Option.Some(ToolError.TimedOut); break }
+        if talking {
+            out.clear()
+            // Some(0) is the end of its output. None means nothing came within the wait.
+            let got: Option<u64> = try { Option.Some(child.read_stdout_within(mut out, TOOL_LOOK_NS)?) } catch {
+                e => { if !(e.kind is .TimedOut || e.kind is .WouldBlock) { trouble = Option.Some(ToolError.Broke) }; Option.None }
+            }
+            if trouble is .Some(_) { break }
+            if got is .Some(n) {
+                if n == 0 { talking = false }
+                seen += n
+                if seen > run.max_out { trouble = Option.Some(ToolError.TooMuchOutput); break }
+                if n > 0 { on_out(out.view_of()) }
+                if keep { kept.push_bytes(out.view_of()) }
+            }
+        } else {
+            let ended = child.wait_within(TOOL_LOOK_NS) ?? Option.None
+            if ended is .Some(_) { break }
+        }
+        let _ = child.read_stderr_within(mut err, 0) ?? 0
+        if err.len() > run.max_err * 2 { err.consume(err.len() - run.max_err) }
+    }
+    if trouble is .Some(why) {
+        std.sys.IoChild.abort(move child)
+        fail why
+    }
+    let rest = try { std.sys.IoChild.close(move child)? } catch { _ => fail ToolError.Broke }
+    err.push_str(rest.stderr)
+    let code: Option<u8> = match rest.status { std.sys.Exit.Code { code } => Option.Some(code), _ => Option.None }
+    ToolOutput { ok: code == Option.Some(0u8), code, out: (move kept).into_vec(), err: (move err).into_vec() }
+}
+
+pub fn run_tool(run: ToolRun, progress: Progress) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    run_tool_with(run, progress, true, { _ => () })?
+}
+
+priv fn shell(script: str, timeout_ms: u64) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    run_tool(ToolRun { program: "/bin/sh", args: ["-c", script.clone()], timeout_ms, max_out: 100_000 }, progress)?
+}
+
+priv fn shell_trouble(script: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    try { let _ = shell(script, timeout_ms)?; "none" } catch {
+        ToolError.DidNotStart => "did not start",
+        ToolError.TimedOut => "timed out",
+        ToolError.Stopped => "stopped",
+        ToolError.TooMuchOutput => "too much",
+        ToolError.Broke => "broke",
+    }
+}
+
+test "a tool's output, complaints and exit code come back" {
+    provide { std.sys.Host } {
+        let done = shell("printf hello; printf oops >&2; exit 3", 5000)?
+        assert std.sys.decode_utf8_lossy(done.out) == "hello"
+        assert std.sys.decode_utf8_lossy(done.err) == "oops"
+        assert done.code == Option.Some(3u8)
+        assert !done.ok
+        assert shell("sleep 0.2; echo late", 5000)?.ok
+    }
+}
+
+test "a tool that takes too long or says too much is ended" {
+    provide { std.sys.Host } {
+        assert shell_trouble("sleep 30", 200) == "timed out"
+        assert shell_trouble("exec >/dev/null; sleep 30", 200) == "timed out"
+        assert shell_trouble("yes", 5000) == "too much"
+        assert shell_trouble("true", 5000) == "none"
+    }
+}

@@ -1,0 +1,68 @@
+/// A structured description of each format, so interfaces can offer simple pickers (video or audio,
+/// quality, sound, format) instead of long lists. The types are in types.blood.
+namespace pawket_blood
+
+pub fn Choice.video(height: Option<u32>, sound: bool, compatible: bool) -> Choice {
+    Choice { mode: MediaKind.Video, height, sound, compatible }
+}
+
+pub fn Choice.audio(audio: AudioFormat, kbps: Option<u32>) -> Choice {
+    Choice { mode: MediaKind.Audio, sound: true, audio: Option.Some(audio), kbps }
+}
+
+/// The audio file a conversion makes; None for the ones that make video.
+pub fn Conversion.audio_format(c: Conversion) -> Option<AudioFormat> {
+    match c {
+        .Mp3 => Option.Some(AudioFormat.Mp3),
+        .Wav => Option.Some(AudioFormat.Wav),
+        .Flac => Option.Some(AudioFormat.Flac),
+        .Opus => Option.Some(AudioFormat.Opus),
+        .Mp4 | .Mute => Option.None,
+    }
+}
+
+/// Describe a format from the fields its provider already filled in.
+pub fn choice_infer(format: MediaFormat, provider: str) -> Choice {
+    match format.kind {
+        .Image => Choice { mode: MediaKind.Image },
+        .Audio => {
+            let audio = AudioFormat.Original
+            if format.conversion is .Some(c) { audio = c.audio_format() ?? AudioFormat.Original }
+            let kbps: Option<u32> = Option.None
+            if audio == AudioFormat.Mp3 && format.bitrate is .Some(bits) { kbps = Option.Some((bits / 1000).to_u32()) }
+            Choice.audio(audio, kbps)
+        },
+        .Video => {
+            let sound = format.has_audio != Option.Some(false) && format.conversion != Option.Some(Conversion.Mute)
+            // X serves H.264/AAC MP4s; an explicit MP4 conversion encodes to it.
+            let compatible = format.conversion == Option.Some(Conversion.Mp4) || (provider == "x" && format.extension == "mp4")
+            Choice.video(format.height, sound, compatible)
+        },
+    }
+}
+
+/// A format with only what these tests look at.
+priv fn choice_sample(kind: MediaKind, extension: str) -> MediaFormat {
+    MediaFormat { id: "", url: "", extension: extension.clone(), mime_type: "", kind }
+}
+
+test "describes videos, audio and photos" {
+    let video = MediaFormat { height: Option.Some(720), ..choice_sample(MediaKind.Video, "mp4") }
+    assert choice_infer(video, "x") == Choice.video(Option.Some(720), true, true)
+    assert choice_infer(video, "html_media") == Choice.video(Option.Some(720), true, false)
+    let muted = MediaFormat { conversion: Option.Some(Conversion.Mute), ..video.clone() }
+    assert !choice_infer(muted, "x").sound
+    let mp3 = MediaFormat {
+        conversion: Option.Some(Conversion.Mp3),
+        bitrate: Option.Some(320_000),
+        ..choice_sample(MediaKind.Audio, "")
+    }
+    assert choice_infer(mp3, "x") == Choice.audio(AudioFormat.Mp3, Option.Some(320))
+    assert choice_infer(choice_sample(MediaKind.Audio, ""), "x").audio == Option.Some(AudioFormat.Original)
+    assert choice_infer(choice_sample(MediaKind.Image, ""), "x").mode == MediaKind.Image
+}
+
+test "a choice serializes compactly for clients" {
+    let text = std.json.encode(Choice.audio(AudioFormat.Flac, Option.None))
+    assert text == "{\"mode\":\"audio\",\"sound\":true,\"compatible\":false,\"audio\":\"flac\"}"
+}

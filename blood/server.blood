@@ -1,0 +1,1021 @@
+/// The local web app: the page, the JSON API, background jobs and finished files, for this computer
+/// only. The checks in `server_answer` keep other websites out and run before anything else.
+namespace pawket_blood
+
+pub const SERVER_VERSION: str = "0.5.0"
+priv const FILE_TTL_SECONDS: u64 = 1800
+priv const PLAN_TTL_SECONDS: u64 = 600
+priv const SERVER_MAX_FILES: u64 = 20
+priv const SERVER_MAX_PLANS: u64 = 64
+/// Inspections and downloads at the same time.
+priv const SERVER_SLOTS: u64 = 3
+/// More than the jobs that can be active, so a stopped one that is still cleaning up holds none up.
+priv const SERVER_JOB_WORKERS: u64 = 16
+priv const SERVER_CLEANUP_MS: u64 = 2000
+priv const SERVER_MAX_CLIENT_CHARS: u64 = 24
+priv const SERVER_ROUTES_FILE: str = "routes.json"
+priv const SERVER_CONTENT_POLICY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+/// Why the server could not start.
+pub struct ServerProblem { pub message: str }
+
+/// A finished file that waits for the browser. Times are readings of the monotonic clock.
+priv struct SavedFile { id: str, path: str, filename: str, bytes: u64, ticket: str, expires: u64 }
+
+/// What an inspection found, kept so that a later choice means exactly that file.
+priv struct InspectionPlan { id: str, original_url: str, media: MediaInfo, expires: u64 }
+
+/// One attempt of a job, for a worker to do.
+priv struct JobWork { run: JobRun, spec: JobSpec, inspected: Option<(MediaInfo, MediaFormat)> }
+
+pub struct ServerState {
+    priv folder: Folder,
+    priv engine: Engine,
+    priv token: str,
+    /// Only this freshly made folder is ever removed with everything in it.
+    priv session: str,
+    priv files: Mutex<Vec<SavedFile>>,
+    priv plans: Mutex<Vec<InspectionPlan>>,
+    priv slots: std.sync.Semaphore,
+    priv history: History,
+    priv jobs: JobStore,
+    priv work: std.sync.Channel<JobWork>,
+    priv port: u16,
+    /// A folder to serve `/pkg` and `/bootstrap.js` from instead of the built-in ones.
+    priv assets: Option<str>,
+    pub page: Vec<WebFile>,
+    pub gate: ServerGate,
+}
+
+/// Takes the engine: `close` releases it, and so does a failure here.
+pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Option<str>) -> ServerState
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Net }
+    fails { ServerProblem } {
+    let (name, token) = try { (server_id()?, "${server_id()?}${server_id()?}") } catch { ServerRefusal { message, .. } => {
+        Engine.release(move engine)
+        fail ServerProblem { message }
+    } }
+    let session = try {
+        std.sys.Fs.make_dir_all(output)?
+        let path = "$output/pawket-session-${name[0..12]}"
+        // Readable by this person only.
+        std.sys.Fs.create_dir_mode(path, 448)?
+        path
+    } catch { e => {
+        Engine.release(move engine)
+        fail ServerProblem { message: "Could not use the folder $output: ${e.kind.message()}" }
+    } }
+    let jobs: Result<JobStore, StoreError> = try { Result.Ok(JobStore.load(output)?) } catch { e => Result.Err(e) }
+    match move jobs {
+        .Ok(store) => ServerState {
+            folder: Folder.new(output),
+            engine: move engine,
+            token,
+            session,
+            files: Mutex.new([]),
+            plans: Mutex.new([]),
+            slots: std.sync.Semaphore.new(SERVER_SLOTS),
+            history: History.load(output),
+            jobs: move store,
+            work: std.sync.Channel.unbounded(),
+            port,
+            assets: assets.clone(),
+            page: web_page(),
+            gate: ServerGate.new(),
+        },
+        .Err(e) => {
+            std.sys.Fs.remove_tree(session) ?? {}
+            Engine.release(move engine)
+            fail ServerProblem { message: e.why() }
+        },
+    }
+}
+
+/// Removes the session's folder and lets go of the rest. The person's own files stay.
+pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let ServerState { session, history, jobs, work, gate, files, plans, engine, .. } = move s
+    std.sync.Channel.close_drain(move work) { move left =>
+        let JobWork { run, .. } = move left
+        JobRun.release(move run)
+    }
+    std.sys.Fs.remove_tree(session) ?? {}
+    JobStore.close(move jobs)
+    History.close(move history)
+    let _ = files.into_inner()
+    let _ = plans.into_inner()
+    ServerGate.close(move gate)
+    Engine.release(move engine)
+}
+
+/// 32 random hexadecimal digits. Without chance there is no token worth having, so it fails.
+priv fn server_id() -> str needs { std.sys.Random } fails { ServerRefusal } {
+    let raw = try { std.sys.Random.bytes(16)? } catch { _ => fail server_refuse(500, "internal_error", "This computer gave Pawket no random numbers.") }
+    server_hex(raw)
+}
+
+priv fn server_expiry(seconds: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + seconds * 1_000_000_000 }
+
+/// Why a request is refused, before it becomes an answer.
+priv struct ServerRefusal { status: u16, code: str, message: str }
+
+priv fn server_refuse(status: u16, code: str, message: str) -> ServerRefusal {
+    ServerRefusal { status, code: code.clone(), message: message.clone() }
+}
+
+priv fn server_engine_refusal(e: PawketError) -> ServerRefusal { ServerRefusal { status: 422, code: e.code(), message: e.message() } }
+
+// ---- capabilities
+
+@derive(std.Json)
+priv struct SpeechReport { available: bool, model: Option<str> }
+
+@derive(std.Json)
+priv struct CapabilityReport {
+    name: str,
+    version: str,
+    providers: Vec<str>,
+    ytdlp_version: Option<str>,
+    playlists: bool,
+    accounts: Option<str>,
+    streaming_formats: bool,
+    unsupported_providers: Vec<str>,
+    preview_providers: Vec<str>,
+    surfaces: Vec<str>,
+    transcoding: bool,
+    speech: SpeechReport,
+    conversion_outputs: Vec<str>,
+    max_media_bytes: Option<u64>,
+    inspection_ttl_seconds: u64,
+    file_ttl_seconds: u64,
+    max_retained_files: u64,
+    max_retained_bytes: Option<u64>,
+    notes: Vec<str>,
+}
+
+priv fn server_capability_text(engine: Engine) -> str {
+    let can_convert = engine.can_convert()
+    let youtube_preview = engine.youtube_preview_enabled()
+    let has_ytdlp = engine.has_ytdlp()
+    let providers: Vec<str> = []
+    for name in PROVIDERS {
+        // Joining a stream's pieces takes FFmpeg.
+        if can_convert || (name != "hls" && name != "soundcloud") { providers.push(name.clone()) }
+    }
+    if has_ytdlp { providers.push("ytdlp") }
+    let unsupported: Vec<str> = if has_ytdlp { [] } else if youtube_preview { ["tiktok"] } else { ["youtube", "tiktok"] }
+    let preview: Vec<str> = if youtube_preview && !has_ytdlp { ["youtube"] } else { [] }
+    let notes: Vec<str> = [
+        "Original formats preserve source bytes. A configured FFmpeg enables explicit conversion of supported sources.",
+        "HTML support covers video, audio, source, and direct Open Graph media.",
+        "X posts: progressive MP4 variants, GIFs (labelled video-only, no audio) and original photos via X's public embed endpoint.",
+        "The opt-in YouTube preview only handles usable direct URLs from the public player response. Encrypted media, HLS, DASH and live streams from YouTube are outside this preview.",
+    ]
+    if can_convert {
+        notes.push("Links to HLS playlists (.m3u8) and SoundCloud tracks are saved by Pawket’s own engine. When it can’t read a stream, a configured yt-dlp saves it instead and the result’s note says so. DRM and live streams are refused.")
+    }
+    if has_ytdlp {
+        notes.push("A configured yt-dlp handles YouTube, TikTok, Instagram, Vimeo, SoundCloud playlists and its other supported sites, including their HLS and DASH streams and playlists (first 50 entries). DRM and live streams are not supported.")
+    }
+    if engine.can_transcribe() {
+        notes.push("pawket_ingest and `pawket ingest` write down speech with the configured Whisper model, on this computer.")
+    }
+    if engine.cookies_kind() is .Some(source) {
+        notes.push(if source == "file" { "Signed-in media: yt-dlp uses the configured cookies file." }
+            else { "Signed-in media: yt-dlp uses the logins from the configured browser." })
+    }
+    std.json.encode(CapabilityReport {
+        name: "pawket",
+        version: SERVER_VERSION,
+        providers,
+        ytdlp_version: engine.ytdlp_version(),
+        playlists: has_ytdlp,
+        accounts: engine.cookies_kind(),
+        streaming_formats: has_ytdlp || can_convert,
+        unsupported_providers: unsupported,
+        preview_providers: preview,
+        surfaces: ["web", "chrome_wasm", "cli", "mcp_stdio", "http_api"],
+        transcoding: can_convert,
+        speech: SpeechReport { available: engine.can_transcribe(), model: engine.speech_model() },
+        conversion_outputs: if can_convert { ["mp3", "mp4"] } else { [] },
+        max_media_bytes: Option.None,
+        inspection_ttl_seconds: PLAN_TTL_SECONDS,
+        file_ttl_seconds: FILE_TTL_SECONDS,
+        max_retained_files: SERVER_MAX_FILES,
+        max_retained_bytes: Option.None,
+        notes,
+    })
+}
+
+/// What this Pawket can do, for the API, the CLI and the agent tools.
+pub fn server_capabilities(engine: Engine) -> std.json.Value {
+    std.json.Value.parse(server_capability_text(engine)) ?? std.json.Value.Null
+}
+
+// ---- the checks
+
+priv fn server_allowed_origin(origin: str, port: u16) -> bool {
+    if origin == "http://127.0.0.1:$port" || origin == "http://localhost:$port" || origin == "http://[::1]:$port" { return true }
+    let scheme = "chrome-extension://"
+    if !origin.starts_with(scheme) || origin.len != scheme.len + 32 { return false }
+    for i in scheme.len..origin.len { if origin.byte(i) < 'a' || origin.byte(i) > 'p' { return false } }
+    true
+}
+
+/// Adds the headers every answer carries, and lets an allowed origin read it.
+pub fn server_response_headers(move reply: ServerReply, allowed_origin: Option<str>) -> ServerReply {
+    reply.headers.push(("Cache-Control", "no-store"))
+    reply.headers.push(("X-Content-Type-Options", "nosniff"))
+    reply.headers.push(("Referrer-Policy", "no-referrer"))
+    reply.headers.push(("X-Frame-Options", "DENY"))
+    reply.headers.push(("Content-Security-Policy", SERVER_CONTENT_POLICY))
+    reply.headers.push(("Vary", "Origin"))
+    if allowed_origin is .Some(origin) {
+        reply.headers.push(("Access-Control-Allow-Origin", origin.clone()))
+        reply.headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"))
+        reply.headers.push(("Access-Control-Allow-Headers", "content-type, x-pawket-token"))
+    }
+    reply
+}
+
+/// A link handed to the page by another website. The address bar, share sheets and the desktop app
+/// send `none`; browsers too old to say are let through, as a lookup saves nothing.
+priv fn server_shared_from_another_site(request: ServerRequest) -> bool {
+    if request.method != "GET" || request.path != "/" || request.query.len == 0 { return false }
+    let site = request.header("sec-fetch-site") ?? ""
+    site == "cross-site" || site == "same-site"
+}
+
+/// Answers one request. Work it starts looks at `progress` to know when to stop.
+pub fn server_answer(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } {
+    let origin = request.header("origin")
+    let origin_is_valid = request.header_count("origin") <= 1 && (match origin {
+        .Some(value) => server_allowed_origin(value, state.port),
+        .None => true,
+    })
+    let cors: Option<str> = if origin_is_valid { origin.clone() } else { Option.None }
+    let host = request.header("host") ?? ""
+    let port = state.port
+    if request.header_count("host") != 1 || (host != "127.0.0.1:$port" && host != "localhost:$port" && host != "[::1]:$port") {
+        return server_response_headers(ServerReply.error(403, "invalid_host", "Use the local Pawket address."), cors)
+    }
+    if !origin_is_valid {
+        return server_response_headers(ServerReply.error(403, "origin_denied", "This origin is not allowed."), Option.None)
+    }
+    if server_shared_from_another_site(request) {
+        // Load the page without the link: another site may not start lookups.
+        return server_response_headers(ServerReply { status: 303, headers: [("Location", "/")], content: ServerContent.Empty }, Option.None)
+    }
+    if request.method == "OPTIONS" { return server_response_headers(server_preflight(request, origin), cors) }
+    // History and jobs list what the person saved, so reading them needs pairing too. Learned
+    // routes name the sites the person visited.
+    let path = request.path.clone()
+    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/jobs") || path.starts_with("/v1/routes")
+    if path.starts_with("/v1/") && (request.method == "POST" || private_read) && !server_same_secret(request.header("x-pawket-token") ?? "", state.token) {
+        // Keep CORS headers on errors so extensions can display pairing help.
+        return server_response_headers(ServerReply.error(401, "pairing_required", "Pawket needs pairing. Open Connection and paste your pairing code."), cors)
+    }
+    if path == "/" && (origin ?? "").starts_with("chrome-extension://") {
+        return server_response_headers(ServerReply.error(403, "pairing_required", "Copy the pairing code from the Pawket website."), cors)
+    }
+    let answered: Result<ServerReply, ServerRefusal> = try { Result.Ok(server_route(state, request, progress)?) } catch { e => Result.Err(e) }
+    match move answered {
+        .Ok(reply) => server_response_headers(move reply, cors),
+        .Err(e) => server_response_headers(ServerReply.error(e.status, e.code, e.message), cors),
+    }
+}
+
+priv fn server_preflight(request: ServerRequest, origin: Option<str>) -> ServerReply {
+    let method = request.header("access-control-request-method") ?? ""
+    if origin is .None || (method != "GET" && method != "POST") {
+        return ServerReply.error(400, "invalid_preflight", "Use a permitted origin and GET or POST.")
+    }
+    for piece in std.text.split(request.header("access-control-request-headers") ?? "", ",") {
+        let name = std.text.trim(piece)
+        if name.len > 0 && !name.eq_ignore_ascii_case("content-type") && !name.eq_ignore_ascii_case("x-pawket-token") {
+            return ServerReply.error(400, "invalid_preflight", "The requested headers are not allowed.")
+        }
+    }
+    ServerReply { status: 204, headers: [], content: ServerContent.Empty }
+}
+
+/// Compares without telling by its duration how much was right.
+priv fn server_same_secret(given: str, real: str) -> bool {
+    let a: [u8] = given
+    let b: [u8] = real
+    std.crypto.ct_eq(a, b)
+}
+
+// ---- routes
+
+@derive(std.Json)
+priv struct HealthReport { status: str, version: str, providers: Vec<str> }
+@derive(std.Json)
+priv struct PathReport { path: str }
+@derive(std.Json)
+priv struct JobsReport { jobs: Vec<JobView> }
+@derive(std.Json)
+priv struct JobReport { id: str, jobs: Vec<JobView> }
+@derive(std.Json)
+priv struct ClaimReport { claimed: bool }
+@derive(std.Json)
+priv struct HistoryReport { entries: Vec<HistoryEntry> }
+@derive(std.Json)
+priv struct SavedReport {
+    id: str,
+    filename: str,
+    bytes: u64,
+    url: str,
+    source_url: str,
+    @std.Json(omit_empty) note: Option<str> = Option.None,
+}
+
+priv fn server_route(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let path = request.path.clone()
+    let reads = request.method == "GET" || request.method == "HEAD"
+    let posts = request.method == "POST"
+    if path == "/v1/jobs" {
+        if posts { return server_start_job(state, request, progress)? }
+        if !reads { return server_wrong_method("GET, HEAD, POST") }
+        server_prune_files(state)
+        return ServerReply.json(std.json.encode(JobsReport { jobs: state.jobs.list() }))
+    }
+    if path == "/v1/inspect" || path == "/v1/download" || path == "/v1/jobs/clear" || path == "/v1/history/clear" {
+        if !posts { return server_wrong_method("POST") }
+        if path == "/v1/inspect" { return server_inspect(state, request, progress)? }
+        if path == "/v1/download" { return server_download(state, request, progress)? }
+        if path == "/v1/jobs/clear" {
+            try { state.jobs.clear_finished()? } catch { e => fail server_job_refusal(e) }
+            return ServerReply.json(std.json.encode(JobsReport { jobs: state.jobs.list() }))
+        }
+        try { state.history.clear()? } catch { e => fail server_refuse(500, "storage_error", "Could not clear the download history: ${e.kind.message()}") }
+        return ServerReply.json(std.json.encode(HistoryReport { entries: [] }))
+    }
+    if server_one_piece(path, "/v1/folder/") is .Some(action) {
+        if !posts { return server_wrong_method("POST") }
+        return server_folder_action(state, action, progress)?
+    }
+    if path.starts_with("/v1/jobs/") {
+        let pieces = std.text.split_once(path["/v1/jobs/".len..path.len], "/") ?? return server_not_found()
+        let id = pieces.before.clone()
+        let action = pieces.after.clone()
+        if id.len == 0 { return server_not_found() }
+        if action != "delivered" && action != "cancel" && action != "retry" { return server_not_found() }
+        if !posts { return server_wrong_method("POST") }
+        return server_job_action(state, server_decoded(id)?, action, progress)?
+    }
+    if server_one_piece(path, "/v1/files/") is .Some(id) {
+        if !reads { return server_wrong_method("GET, HEAD") }
+        return server_file(state, server_decoded(id)?, request)?
+    }
+    // Everything left is only read.
+    if !reads { return if server_is_page(state, path) { server_wrong_method("GET, HEAD") } else { server_not_found() } }
+    server_read(state, path, request)
+}
+
+priv fn server_from_assets(state: ServerState, path: str) -> bool {
+    state.assets is .Some(_) && (path == "/bootstrap.js" || path.starts_with("/pkg/"))
+}
+
+priv fn server_is_page(state: ServerState, path: str) -> bool {
+    path == "/" || path == "/health" || path == "/v1/capabilities" || path == "/v1/history" || path == "/v1/routes"
+        || server_from_assets(state, path) || web_find(state.page, path) is .Some(_)
+}
+
+/// Addresses that only answer with something.
+priv fn server_read(state: ServerState, path: str, request: ServerRequest) -> ServerReply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if path == "/" { return ServerReply.text(200, "text/html; charset=utf-8", std.text.replace(WEB_INDEX, "__SESSION_TOKEN__", state.token)) }
+    if path == "/health" {
+        let providers: Vec<str> = []
+        for name in PROVIDERS { providers.push(name.clone()) }
+        return ServerReply.json(std.json.encode(HealthReport { status: "ok", version: SERVER_VERSION, providers }))
+    }
+    if path == "/v1/capabilities" { return ServerReply.json(server_capability_text(state.engine)) }
+    if path == "/v1/history" { return ServerReply.json(std.json.encode(HistoryReport { entries: state.history.list() })) }
+    if path == "/v1/routes" { return ServerReply.json(std.json.encode(state.engine.route_summary())) }
+    if server_from_assets(state, path) {
+        return server_asset(state.assets ?? "", path[1..path.len], server_wanted_range(request))
+    }
+    let .Some(index) = web_find(state.page, path) else { return server_not_found() }
+    ServerReply {
+        status: 200,
+        headers: [("Content-Type", state.page[index].content_type.clone())],
+        content: ServerContent.Web { index, len: state.page[index].bytes.len() },
+    }
+}
+
+/// A `Range` counts for GET only, and not when it depends on a version Pawket never gave out.
+priv fn server_wanted_range(request: ServerRequest) -> Option<str> {
+    if request.method != "GET" || request.header("if-range") is .Some(_) { return Option.None }
+    request.header("range")
+}
+
+priv fn server_wrong_method(allowed: str) -> ServerReply {
+    let reply = ServerReply.error(405, "method_not_allowed", "Use the documented HTTP method for this endpoint.")
+    reply.headers.push(("Allow", allowed.clone()))
+    reply
+}
+
+/// What follows `prefix` when that is one non-empty piece of a path.
+priv fn server_one_piece(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) || path.len == prefix.len { return Option.None }
+    let rest = path[prefix.len..path.len].clone()
+    if rest.contains("/") { Option.None } else { Option.Some(rest) }
+}
+
+priv fn server_decoded(piece: str) -> str fails { ServerRefusal } {
+    try {
+        let text = ""
+        std.url.decode_component(piece, mut text)?
+        text
+    } catch { _ => fail server_refuse(400, "invalid_request", "Pawket could not read this request.") }
+}
+
+/// The request's body as `T`. Never repeats what was sent: a media link may contain a token.
+priv fn server_input<T: std.Json>(request: ServerRequest) -> T fails { ServerRefusal } {
+    let kind = std.text.lower(request.header("content-type") ?? "")
+    let end = std.text.find(kind, ";") ?? kind.len
+    let essence = std.text.trim(kind[0..end])
+    if essence != "application/json" && !(essence.starts_with("application/") && essence.ends_with("+json")) {
+        fail server_refuse(415, "invalid_request", "Send the request as application/json.")
+    }
+    let shape = "Send a JSON object with a URL string and, for downloads, an optional format_id string."
+    match request.body {
+        .TooLarge => fail server_refuse(413, "invalid_request", "The request exceeds the 8 KiB limit."),
+        .Whole { bytes } => {
+            let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail server_refuse(400, "invalid_request", shape) }
+            let _ = try { std.json.Value.parse(text)? } catch { _ => fail server_refuse(400, "invalid_request", shape) }
+            try { std.json.decode<T>(text)? } catch { _ => fail server_refuse(422, "invalid_request", shape) }
+        },
+    }
+}
+
+priv fn server_folder_action(state: ServerState, action: str, progress: Progress) -> ServerReply needs { Machine } fails { ServerRefusal } {
+    try {
+        if action == "choose" { state.folder.choose(progress)? }
+        else if action == "open" { state.folder.open(progress)? }
+        else if action != "status" { fail FolderProblem { message: "Unknown folder action" } }
+        ServerReply.json(std.json.encode(PathReport { path: state.folder.path()? }))
+    } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+}
+
+// ---- inspecting and saving while the browser waits
+
+@derive(std.Json)
+priv struct InspectInput { url: str }
+
+@derive(std.Json)
+priv struct DownloadInput {
+    url: str,
+    format_id: Option<str> = Option.None,
+    /// Which surface is asking; background jobs are grouped by it.
+    client: Option<str> = Option.None,
+    save_to_folder: bool = false,
+}
+
+priv fn server_busy() -> ServerRefusal { server_refuse(429, "busy", "Pawket is busy with three things already. Try again in a moment.") }
+
+priv fn server_inspect(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let input = server_input<InspectInput>(request)?
+    if !state.slots.try_acquire_one() { fail server_busy() }
+    defer state.slots.release(1)
+    server_prune_files(state)
+    let info = try { state.engine.inspect(input.url, progress)? } catch { e => fail server_engine_refusal(e) }
+    ServerReply.json(std.json.encode(server_remember(state, input.url, info)?))
+}
+
+/// Keeps what was found, and answers it with a one-time id on each format. No extra fields are
+/// needed to bind a later choice to this inspection.
+priv fn server_remember(state: ServerState, original_url: str, media: MediaInfo) -> MediaInfo needs { std.sys.Random, std.sys.Clock } fails { ServerRefusal } {
+    let id = server_id()?
+    let response = media.clone()
+    for i in 0..response.formats.len() { response.formats[i].id = "plan_${id}_$i" }
+    let now = std.sys.Clock.now()
+    let plan = InspectionPlan { id, original_url: std.text.trim(original_url).clone(), media: media.clone(), expires: server_expiry(PLAN_TTL_SECONDS) }
+    state.plans.with { plans =>
+        plans.retain({ p => p.expires > now })
+        // They are in the order they were made.
+        while plans.len() >= SERVER_MAX_PLANS { let _ = plans.try_remove(0) }
+        plans.push(plan.clone())
+    }
+    response
+}
+
+/// A short, plain tag for the surface that started a job.
+priv fn server_client_tag(input: DownloadInput) -> str {
+    let given = input.client ?? "api"
+    let tag = ""
+    for i in 0..given.len {
+        if tag.len == SERVER_MAX_CLIENT_CHARS { break }
+        if std.text.is_ascii_alnum(given.byte(i)) || given.byte(i) == '-' { tag.push(given[i..i + 1]) }
+    }
+    if tag.len == 0 { "api" } else { tag }
+}
+
+/// The file that a request means.
+priv fn server_selection(state: ServerState, input: DownloadInput, progress: Progress) -> (MediaInfo, MediaFormat) needs { Machine } fails { ServerRefusal } {
+    let .Some(format_id) = input.format_id else {
+        // One-shot callers may leave the format out. Inspect and choose at this moment.
+        let info = try { state.engine.inspect(input.url, progress)? } catch { e => fail server_engine_refusal(e) }
+        if info.formats.len() == 0 { fail server_refuse(422, "format_unavailable", "No files found at that link.") }
+        let first = info.formats[0].clone()
+        return (info, first)
+    }
+    if format_id == "quick-mp3" || format_id == "quick-original" {
+        return try { state.engine.audio_selection(input.url, format_id == "quick-original", progress)? } catch { e => fail server_engine_refusal(e) }
+    }
+    let find_first = "Find the link’s files first, then pick one."
+    if !format_id.starts_with("plan_") { fail server_refuse(409, "inspection_required", find_first) }
+    let pieces = try { std.text.rsplit_once(format_id[5..format_id.len], "_")? } catch { _ => fail server_refuse(409, "inspection_required", find_first) }
+    let index = try { std.text.parse_u64(pieces.after)? } catch { _ => fail server_refuse(409, "inspection_required", "Find the link’s files again and pick one.") }
+    let now = std.sys.Clock.now()
+    let found: Option<InspectionPlan> = state.plans.with { plans =>
+        plans.retain({ p => p.expires > now })
+        for p in plans { if p.id == pieces.before { return Option.Some(p.clone()) } }
+        Option.None
+    }
+    let .Some(plan) = found else { fail server_refuse(409, "inspection_expired", "That list of files is out of date. Press Find again.") }
+    let asked = std.text.trim(input.url)
+    if asked != plan.original_url && asked != plan.media.source_url {
+        fail server_refuse(409, "inspection_mismatch", "That file belongs to a different link. Press Find again.")
+    }
+    if index >= plan.media.formats.len() { fail server_refuse(422, "format_unavailable", "Pick one of the files in the list.") }
+    let format = plan.media.formats[index].clone()
+    (plan.media.clone(), format)
+}
+
+priv fn server_download(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let input = server_input<DownloadInput>(request)?
+    if !state.slots.try_acquire_one() { fail server_busy() }
+    defer state.slots.release(1)
+    server_prune_files(state)
+    let (info, format) = server_selection(state, input, progress)?
+    let id = server_id()?
+    let directory = "${state.session}/$id"
+    let result = try { state.engine.download_format_tracked(info, format, directory, progress)? } catch { e => {
+        // This is a freshly named child of our own temporary session.
+        std.sys.Fs.remove_tree(directory) ?? {}
+        fail server_engine_refusal(e)
+    } }
+    let ticket = server_id()?
+    let saved = SavedFile { id: id.clone(), path: result.path.clone(), filename: result.filename.clone(), bytes: result.bytes, ticket: ticket.clone(), expires: server_expiry(FILE_TTL_SECONDS) }
+    server_keep_file(state, saved)
+    server_prune_files(state)
+    let (stem, _) = server_name_parts(result.filename)
+    let title = if format.id == "ytdlp-quick-mp3" || format.id == "ytdlp-quick-original" { stem } else { info.title.clone() }
+    let entry = HistoryEntry.now(title, result.source_url, result.filename, result.bytes, info.provider)
+    // The download itself succeeded; history is a convenience.
+    try { state.history.record(entry)? } catch { e => std.sys.Stdio.eprintln("Pawket could not update its download history: ${e.kind.message()}") }
+    ServerReply.json(std.json.encode(SavedReport {
+        url: "/v1/files/$id?ticket=$ticket",
+        id,
+        filename: result.filename.clone(),
+        bytes: result.bytes,
+        source_url: result.source_url.clone(),
+        note: result.note.clone(),
+    }))
+}
+
+// ---- background jobs
+
+/// Starts a download that keeps running after this request is answered.
+priv fn server_start_job(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let input = server_input<DownloadInput>(request)?
+    try { state.jobs.check_admission()? } catch { e => fail server_job_refusal(e) }
+    let source = try { server_without_fragment(validate_url(input.url)?.text) } catch { e => fail server_engine_refusal(e) }
+    // Using a kept inspection needs no work slot. One-shot requests inspect the source now, so
+    // they count against the same limit.
+    let one_shot = match input.format_id { .Some(id) => id == "quick-mp3" || id == "quick-original", .None => true }
+    if one_shot && !state.slots.try_acquire_one() {
+        fail server_refuse(429, "busy", "Pawket is already inspecting or downloading three sources. Try this one-shot save again shortly.")
+    }
+    let (info, format) = {
+        defer { if one_shot { state.slots.release(1) } }
+        server_prune_files(state)
+        server_selection(state, input, progress)?
+    }
+    if input.save_to_folder {
+        let _ = try { state.folder.destination()? } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+    }
+    let id = server_id()?
+    let spec = JobSpec { source_url: source, selection: Selection.capture(input.format_id, info, format), save_to_folder: input.save_to_folder }
+    let run = try { state.jobs.enqueue(id, info.title, format.label, server_client_tag(input), spec)? } catch { e => fail server_job_refusal(e) }
+    server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.Some((info, format)) })
+    ServerReply.json(std.json.encode(JobReport { id, jobs: state.jobs.list() }))
+}
+
+priv fn server_without_fragment(url: str) -> str {
+    let end = std.text.find(url, "#") ?? url.len
+    url[0..end].clone()
+}
+
+priv fn JobWork.release(move w: JobWork) {
+    let JobWork { run, .. } = move w
+    JobRun.release(move run)
+}
+
+priv fn server_spawn_job(state: ServerState, move work: JobWork) {
+    match state.work.send(move work) {
+        .Ok { .. } => {},
+        .Err { error } => match move error {
+            // The server is stopping, and has already marked this job as interrupted.
+            .Closed { item } => JobWork.release(move item),
+            .Full { item } => JobWork.release(move item),
+        },
+    }
+}
+
+/// Does jobs one after the other until the server stops.
+priv fn server_job_worker(state: ServerState) needs { Machine, std.sys.Stdio } {
+    loop {
+        let next: Option<JobWork> = try { Option.Some(state.work.recv()?) } catch { _ => Option.None }
+        match move next {
+            .Some(work) => server_run_job(state, move work),
+            .None => return,
+        }
+    }
+}
+
+priv fn server_run_job(state: ServerState, move work: JobWork) needs { Machine, std.sys.Stdio } {
+    let JobWork { run, spec, inspected } = move work
+    // Says that the work and its cleanup have finished. A cleanup that failed shows in the job.
+    defer JobRun.release(move run)
+    let directory = "${state.session}/${run.id}/${run.attempt}"
+    let kept = false
+    while !run.progress.stopped() {
+        if !state.slots.acquire_timeout(1, std.time.millis(100)) { continue }
+        defer state.slots.release(1)
+        kept = server_do_job(state, run, spec, inspected, directory)
+        break
+    }
+    if !kept { server_cleanup(state, run, directory, SERVER_CLEANUP_MS) }
+}
+
+/// True when the file stays in the session's folder for the browser to fetch. Nothing is
+/// published after the job was stopped: `publish` checks once more, under the job's lock.
+priv fn server_do_job(state: ServerState, run: JobRun, spec: JobSpec, inspected: Option<(MediaInfo, MediaFormat)>, directory: str) -> bool
+    needs { Machine, std.sys.Stdio } {
+    let done: Result<(DownloadResult, MediaInfo), PawketError> = try {
+        let started = try { state.jobs.start(run)? } catch { e => fail PawketError.Storage { why: "Could not record the running download: ${e.why()}" } }
+        if !started { fail PawketError.Storage { why: "This download was stopped." } }
+        let (info, format) = match inspected {
+            .Some(chosen) => chosen.clone(),
+            .None => spec.selection.resolve(state.engine, spec.source_url, run.progress)?,
+        }
+        let result = state.engine.download_format_tracked(info, format, directory, run.progress)?
+        Result.Ok((result, info))
+    } catch { e => Result.Err(e) }
+    if run.progress.stopped() { return false }
+    match done {
+        .Err(e) => {
+            server_fail_job(state, run, e.code(), e.message())
+            false
+        },
+        .Ok(both) => {
+            let (result, info) = both
+            let published = try { server_publish(state, run, spec, result)? } catch { e => {
+                server_fail_job(state, run, "storage_error", "Could not finish saving this file: ${e.why()}. Check the folder before retrying.")
+                false
+            } }
+            if !published { return false }
+            let entry = HistoryEntry.now(info.title, spec.source_url, result.filename, result.bytes, info.provider)
+            try { state.history.record(entry)? } catch { e => std.sys.Stdio.eprintln("Pawket saved the download but could not update history: ${e.kind.message()}") }
+            server_prune_files(state)
+            !spec.save_to_folder
+        },
+    }
+}
+
+priv fn server_publish(state: ServerState, run: JobRun, spec: JobSpec, result: DownloadResult) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    if !spec.save_to_folder { return server_publish_file(state, run, result)? }
+    let staged = server_stage_copy(state, run, result)?
+    server_publish_copy(state, run, result, staged)?
+}
+
+/// A finished copy under a temporary name in the person's folder.
+priv struct StagedCopy { path: str, folder: str }
+
+/// Copies in pieces and looks between them whether the job was stopped.
+priv fn server_stage_copy(state: ServerState, run: JobRun, result: DownloadResult) -> StagedCopy needs { std.sys.Fs } fails { StoreError } {
+    let folder = try { state.folder.destination()? } catch { FolderProblem { message } => fail StoreError.Storage { why: message } }
+    let Temporary { path, fd } = try { create_temporary(folder)? } catch { e => fail StoreError.Storage { why: e.message() } }
+    let problem = server_copy_into(fd, result.path, run.progress)
+    std.sys.Fs.close_quiet(move fd)
+    if problem is .Some(why) {
+        std.sys.Fs.remove(path) ?? {}
+        fail StoreError.Storage { why: why.clone() }
+    }
+    StagedCopy { path, folder }
+}
+
+/// Copies the file at `source` into `fd`. Answers what went wrong.
+priv fn server_copy_into(fd: std.os.Fd, source: str, progress: Progress) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let input = std.sys.Fs.open(source, .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let piece = std.bytes.Bytes.with_capacity(65_536)
+        let at = 0u64
+        loop {
+            if progress.stopped() { return Option.Some("Download cancelled.") }
+            piece.clear()
+            let n = std.sys.Fs.read_at(input, at, 65_536, mut piece)?
+            if n == 0 { break }
+            std.sys.Fs.write_all(fd, piece.view_of())?
+            at += n
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        Option.None
+    } catch { e => Option.Some(e.kind.message()) }
+}
+
+/// Gives a staged copy its name in the person's folder, never replacing a file.
+priv fn server_publish_copy(state: ServerState, run: JobRun, result: DownloadResult, staged: StagedCopy) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    // Its real name is a second one for the same file, so the temporary one always goes.
+    defer { std.sys.Fs.remove(staged.path) ?? {} }
+    state.jobs.annotate(run, result.note)
+    let name = try { server_available_filename(staged.folder, result.filename)? } catch { ServerProblem { message } => fail StoreError.Storage { why: message } }
+    let path = "${staged.folder}/$name"
+    state.jobs.publish(run, name, Option.Some(path.clone()), Option.None, result.bytes) {
+        try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(staged.path), std.path.OsPath.from_str(path))?
+            Option.None
+        } catch { e => Option.Some(e.kind.message()) }
+    }?
+}
+
+/// Lets the browser fetch the file from the session's folder, with a ticket.
+priv fn server_publish_file(state: ServerState, run: JobRun, result: DownloadResult) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    state.jobs.annotate(run, result.note)
+    let ticket = try { server_id()? } catch { ServerRefusal { message, .. } => fail StoreError.Storage { why: message } }
+    let url = "/v1/files/${run.id}?ticket=$ticket"
+    let saved = SavedFile { id: run.id.clone(), path: result.path.clone(), filename: result.filename.clone(), bytes: result.bytes, ticket, expires: server_expiry(FILE_TTL_SECONDS) }
+    state.jobs.publish(run, result.filename, Option.None, Option.Some(url), result.bytes) {
+        server_keep_file(state, saved)
+        Option.None
+    }?
+}
+
+/// A job has one file at a time: a retry's replaces the one before.
+priv fn server_keep_file(state: ServerState, saved: SavedFile) {
+    state.files.with { files =>
+        files.retain({ f => f.id != saved.id })
+        files.push(saved.clone())
+    }
+}
+
+/// A name's part before its last dot, and the rest with the dot. A leading dot is no extension.
+priv fn server_name_parts(name: str) -> (str, str) {
+    let dot = 0u64
+    for i in 0..name.len { if name.byte(i) == '.' { dot = i } }
+    if dot == 0 { (name.clone(), "") } else { (name[0..dot].clone(), name[dot..name.len].clone()) }
+}
+
+priv fn server_available_filename(folder: str, filename: str) -> str needs { std.sys.Fs } fails { ServerProblem } {
+    if filename.len == 0 || filename == "." || filename == ".." || filename.contains("/") { fail ServerProblem { message: "Invalid media filename" } }
+    let (stem, extension) = server_name_parts(filename)
+    for n in 1u64..1000 {
+        let name = if n == 1 { filename.clone() } else { "$stem ($n)$extension" }
+        let taken = try { std.sys.Fs.exists("$folder/$name")? } catch { e => fail ServerProblem { message: e.kind.message() } }
+        if !taken { return name }
+    }
+    fail ServerProblem { message: "Too many files with this name" }
+}
+
+priv fn server_fail_job(state: ServerState, run: JobRun, code: str, message: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try { state.jobs.fail_run(run, code, message)? } catch { e => {
+        std.sys.Stdio.eprintln("Pawket could not record a failed download: ${e.why()}")
+        false
+    } }
+}
+
+/// Why `directory` can't be removed, or None once it is gone.
+priv fn server_remove_directory(directory: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        // `remove_tree` would also take a plain file, which can't be one of ours.
+        if !(std.sys.Fs.lstat(directory)?.kind is .Dir) { return Option.Some("not a folder") }
+        std.sys.Fs.remove_tree(directory)?
+        Option.None
+    } catch { e => if e.kind is .NotFound { Option.None } else { Option.Some(e.kind.message()) } }
+}
+
+priv fn server_cleanup(state: ServerState, run: JobRun, directory: str, retry_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let since = std.sys.Clock.now()
+    loop {
+        let .Some(why) = server_remove_directory(directory) else { return }
+        if server_waited(since) < retry_ms {
+            // A program that is ending, or a virus scanner, can hold a file for a moment.
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        std.sys.Stdio.eprintln("Pawket could not remove temporary download files: $why")
+        let _ = try { state.jobs.cleanup_failed(run, why)? } catch { e => {
+            std.sys.Stdio.eprintln("Pawket could not save the cleanup failure: ${e.why()}")
+            false
+        } }
+        return
+    }
+}
+
+priv fn server_job_refusal(e: StoreError) -> ServerRefusal {
+    match e {
+        .Missing => server_refuse(404, "job_not_found", "Pawket no longer has that download. Start it again."),
+        .Busy => server_refuse(429, "busy", "Twelve downloads are already queued or running. Let some finish first."),
+        .Inactive => server_refuse(409, "job_not_actionable", "That download changed state. Refresh the downloads list."),
+        .Stopping => server_refuse(409, "job_stopping", "Pawket is still stopping this download. Try again in a moment."),
+        .Storage { why } => server_refuse(500, "storage_error", "Could not save download state: $why"),
+    }
+}
+
+priv fn server_job_action(state: ServerState, id: str, action: str, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    if action == "delivered" {
+        let claimed = try { state.jobs.claim_delivery(id)? } catch { e => fail server_job_refusal(e) }
+        return ServerReply.json(std.json.encode(ClaimReport { claimed }))
+    }
+    if action == "cancel" {
+        let stopped = try { state.jobs.cancel(id)? } catch { e => fail server_job_refusal(e) }
+        defer JobSignal.release(move stopped)
+        // Nobody is left to tell when the browser has gone.
+        while !stopped.wait(200) { if progress.stopped() { break } }
+    } else {
+        let (run, spec) = try { state.jobs.retry(id)? } catch { e => fail server_job_refusal(e) }
+        server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.None })
+    }
+    ServerReply.json(std.json.encode(JobReport { id: id.clone(), jobs: state.jobs.list() }))
+}
+
+// ---- finished files
+
+/// Forgets files whose time is over or that are too many, and removes them from the disk.
+priv fn server_prune_files(state: ServerState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let removed: Vec<SavedFile> = state.files.with { files =>
+        let gone: Vec<SavedFile> = []
+        for f in files { if f.expires <= now { gone.push(f.clone()) } }
+        files.retain({ f => f.expires > now })
+        while files.len() > SERVER_MAX_FILES {
+            let oldest = 0u64
+            for i in 1..files.len() { if files[i].expires < files[oldest].expires { oldest = i } }
+            gone.push(files.try_remove(oldest) ?? break)
+        }
+        gone
+    }
+    if removed.len() == 0 { return }
+    let ids: Vec<str> = []
+    for f in removed { ids.push(f.id.clone()) }
+    try { state.jobs.expire_prepared(ids)? } catch { e => std.sys.Stdio.eprintln("Pawket could not record expired prepared downloads: ${e.why()}") }
+    // The files' lock is not held while the disk works. A transfer that a browser has already
+    // opened can finish even after its ticket expires.
+    for f in removed {
+        // A retry may have started already. Remove only the expired attempt's folder, never the
+        // parent shared by all attempts of a job.
+        let end = std.text.rfind(f.path, "/") ?? continue
+        let directory = f.path[0..end]
+        if directory.starts_with("${state.session}/") && directory.len > state.session.len + 1 && !directory.contains("/..") {
+            std.sys.Fs.remove_tree(directory) ?? {}
+        }
+    }
+}
+
+priv fn server_file(state: ServerState, id: str, request: ServerRequest) -> ServerReply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ServerRefusal } {
+    let ticket = try { std.url.query_param(request.query, "ticket")? } catch {
+        _ => fail server_refuse(400, "invalid_ticket", "This download link is missing a valid ticket.")
+    }
+    server_prune_files(state)
+    let found: Option<SavedFile> = state.files.with { files =>
+        for f in files { if f.id == id { return Option.Some(f.clone()) } }
+        Option.None
+    }
+    let .Some(saved) = found else { fail server_refuse(404, "file_expired", "That file has expired. Save it again.") }
+    if !server_same_secret(ticket, saved.ticket) { fail server_refuse(401, "invalid_ticket", "That download link isn’t valid.") }
+    let opened: Option<ServerFile> = try { Option.Some(server_open_inside(state.session, saved.path)?) } catch { _ => Option.None }
+    match move opened {
+        .Some(file) => {
+            let reply = ServerReply.file(move file, "application/octet-stream", server_wanted_range(request))
+            reply.headers.push(("Content-Disposition", "attachment; filename=\"${server_plain_name(saved.filename)}\""))
+            reply
+        },
+        .None => fail server_refuse(404, "file_expired", "That file is no longer here. Save it again."),
+    }
+}
+
+/// Only what can't end or change the header it is written in.
+priv fn server_plain_name(filename: str) -> str {
+    let name = ""
+    for i in 0..filename.len {
+        let c = filename.byte(i)
+        if std.text.is_ascii_alnum(c) || c == ' ' || c == '.' || c == '_' || c == '-' { name.push(filename[i..i + 1]) }
+    }
+    name
+}
+
+// ---- running
+
+/// Waits for Ctrl+C or a request to end.
+pub fn server_shutdown_signal() needs { std.sys.Signals } {
+    try {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        server_wait_for_signal(watcher)
+        std.sys.SignalWatcher.close(move watcher)?
+    } catch { _ => {} }
+}
+
+priv fn server_wait_for_signal(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    loop {
+        let got = std.sys.Signals.wait(watcher, Option.None) ?? return
+        if got is .Some(_) { return }
+    }
+}
+
+priv struct ServerListener { fd: std.os.Fd, port: u16 }
+
+priv fn server_listen(host: std.sys.IpAddr, port: u16) -> ServerListener needs { std.sys.Net, std.sys.Fs } fails { ServerProblem } {
+    if !server_is_loopback(host) {
+        fail ServerProblem { message: "This release binds to loopback only. Public hosting requires a separate authenticated deployment." }
+    }
+    let fd = try { std.sys.Net.listen(std.sys.SocketAddr.from_ip(host, port), std.sys.ListenOptions { reuse_addr: true })? } catch {
+        e => fail ServerProblem { message: "Could not start Pawket on ${host.text()}:$port: ${e.kind.message()}" }
+    }
+    let actual: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.Some(std.sys.Net.local_port(fd)?)
+    } catch { _ => Option.None }
+    match actual {
+        .Some(n) => ServerListener { fd: move fd, port: n },
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            fail ServerProblem { message: "Could not start Pawket on ${host.text()}:$port." }
+        },
+    }
+}
+
+priv fn server_is_loopback(host: std.sys.IpAddr) -> bool {
+    let text = host.text()
+    text.starts_with("127.") || text == "::1"
+}
+
+/// Runs the local web app until Ctrl+C. `host` must be an address of this computer only. Takes the
+/// engine and the yt-dlp updater and releases both, also when the server can't start.
+pub fn server_run(move engine: Engine, move updater: Option<Updater>, host: std.sys.IpAddr, port: u16, output: str, assets: Option<str>, open: bool)
+    needs { Machine, std.sys.Env, std.sys.Stdio, std.sys.Signals }
+    fails { ServerProblem } {
+    defer server_drop_updater(move updater)
+    // Bind first, so that port 0 puts the port it got in the Host and Origin checks.
+    let ServerListener { fd: listener, port: actual } = try { server_listen(host, port)? } catch { e => {
+        Engine.release(move engine)
+        fail e
+    } }
+    defer std.sys.Fs.close_quiet(move listener)
+    // Learned routes live beside the history, so they survive restarts.
+    let ready = Engine.with_route_memory(move engine, "$output/$SERVER_ROUTES_FILE")
+    let state = ServerState.new(move ready, actual, output, assets)?
+    defer ServerState.close(move state)
+    // Before any task starts, so that a signal always ends in the cleanup below.
+    let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch { e => fail ServerProblem { message: e.kind.message() } }
+    defer { std.sys.SignalWatcher.close(move watcher) ?? {} }
+    let address = "http://${std.sys.SocketAddr.from_ip(host, actual).text()}"
+    std.sys.Stdio.eprintln("Pawket is ready at $address")
+    std.sys.Stdio.eprintln("Open Connection in the website to pair the Chrome extension. Stop with Ctrl+C.")
+    // What runs beside the server and must not hold up its end.
+    let background = Progress.new()
+    defer Progress.release(move background)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, listener) }) }
+        for _ in 0..SERVER_JOB_WORKERS { tasks.push_linear(fork { server_job_worker(state) }) }
+        tasks.push_linear(fork { state.engine.warm_audio() })
+        if open { tasks.push_linear(fork { server_open_browser("$address/", background) }) }
+        if updater is .Some(_) { tasks.push_linear(fork { server_keep_ytdlp_new(state, updater, background) }) }
+        server_wait_for_signal(watcher)
+        background.cancel()
+        server_stop(state)
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn server_drop_updater(move updater: Option<Updater>) {
+    if move updater is .Some(u) { Updater.release(move u) }
+}
+
+priv fn server_keep_ytdlp_new(state: ServerState, updater: Option<Updater>, progress: Progress) needs { Machine, std.sys.Stdio } {
+    if updater is .Some(u) { ytdlp_update_spawn(state.engine, u, progress) }
+}
+
+/// Stops every job, waits for their work to end, then lets the workers finish.
+priv fn server_stop(state: ServerState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let JobsStopping { signals, problem } = state.jobs.interrupt_all()
+    if problem is .Some(why) { std.sys.Stdio.eprintln("Pawket stopped its jobs but could not save the shutdown state: $why") }
+    // Jobs still waiting in the channel are handed out before it reads as closed.
+    state.work.close()
+    for signal in move signals {
+        while !signal.wait(1000) {}
+        JobSignal.release(move signal)
+    }
+    state.gate.stopping.notify_all()
+}
+
+priv fn server_open_browser(url: str, progress: Progress) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let run = if std.os.target() is .MacOs { ToolRun { program: "open", args: [url.clone()] } }
+        // Some launchers wait for the browser to close, and Pawket must not end it.
+        else { ToolRun { program: "/bin/sh", args: ["-c", "command -v xdg-open >/dev/null || exit 1; xdg-open \"$$1\" >/dev/null 2>&1 &", "sh", url.clone()] } }
+    let opened = try { run_tool(run, progress)?.ok } catch { ToolError.Stopped => true, _ => false }
+    if !opened { std.sys.Stdio.eprintln("Could not open your browser. Open the Pawket address above.") }
+}

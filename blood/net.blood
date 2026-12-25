@@ -1,0 +1,129 @@
+/// Opening links safely: every address a name has must be public, on every redirect.
+namespace pawket_blood
+
+pub const USER_AGENT: str = "Pawket/0.5.0 (Blood media client)"
+const MAX_REDIRECTS: u64 = 5
+
+/// Refuses a name when any of its addresses is private, and prefers IPv4, the only kind Blood dials.
+/// The connection uses exactly the addresses this returns.
+pub layer PublicOnly: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let all = http.HostLookup.resolve(host)?
+        let v4: Vec<str> = Vec.new()
+        for addr in all {
+            if !is_public_address(addr) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: addr.clone() } }
+            if !addr.contains(":") { v4.push(addr.clone()) }
+        }
+        if v4.len() > 0 { v4 } else { all }
+    }
+}
+
+/// Which links may be opened, and how. Programs people use only ever get `LinkPolicy.Public`;
+/// tests supply their own to reach a server on this machine.
+pub shareable service LinkPolicy default LinkPolicy.Public {
+    fn check(input: str) -> std.url.Url from {} fails { PawketError };
+    fn stream_config() -> http.StreamConfig;
+}
+
+pub layer LinkPolicy.Public: LinkPolicy {
+    fn check(input: str) -> std.url.Url fails { PawketError } { validate_url(input)? }
+    fn stream_config() -> http.StreamConfig { http.StreamConfig { read_chunk_bytes: 262_144 } }
+}
+
+pub fn network_error(e: http.ClientError) -> PawketError {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.InvalidUrl { .. } => PawketError.InvalidUrl,
+            http.RequestError.Dns { detail, .. } => if detail.contains("private address") { PawketError.BlockedAddress } else { PawketError.Network { why: "name lookup failed: $detail" } },
+            http.RequestError.Tls { kind: _, detail } => PawketError.Network { why: "secure connection failed: $detail" },
+            http.RequestError.Timeout { .. } => PawketError.Network { why: "timed out" },
+            http.RequestError.Connect { detail } => if detail.contains("private address") { PawketError.BlockedAddress } else { PawketError.Network { why: "connection failed: $detail" } },
+            _ => PawketError.Network { why: "connection lost" },
+        },
+        http.ClientError.Response { .. } => PawketError.Network { why: "the answer was malformed" },
+    }
+}
+
+pub linear struct Fetched { pub url: std.url.Url, pub stream: http.HttpStream }
+
+priv fn request(url: str, range: Option<str>, if_range: Option<str> = Option.None) -> http.ClientRequest fails { PawketError } {
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", USER_AGENT)?
+            .with_header("Accept-Encoding", "identity")?
+            .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 0, idle_ms: 30_000 })
+        if range is .Some(r) { req = (move req).with_header("Range", r)? }
+        if if_range is .Some(v) { req = (move req).with_header("If-Range", v)? }
+        req
+    } catch { _ => fail PawketError.InvalidUrl }
+}
+
+/// Opens exactly `url`, checked, following nothing: the answer may be a redirect or an error.
+pub fn open_once(url: std.url.Url, range: Option<str>, if_range: Option<str>) -> http.HttpStream
+    needs { Online }
+    fails { PawketError } {
+    let checked = LinkPolicy.check(url.text)?
+    let req = request(checked.text, range, if_range)?
+    try { http.HttpStream.open(req, LinkPolicy.stream_config())? } catch { e => fail network_error(e) }
+}
+
+/// Where a redirect from `from` leads, checked like any other link.
+pub fn redirect_target(from: std.url.Url, location: Option<str>, status: u16) -> std.url.Url needs { LinkPolicy } fails { PawketError } {
+    let next = location ?? fail PawketError.Http { status }
+    let resolved = try { from.resolve(next)? } catch { std.Malformed { .. } => fail PawketError.InvalidUrl }
+    LinkPolicy.check(resolved.text)?
+}
+
+/// Opens `start`, following at most five redirects and checking each one like the first link.
+pub fn fetch(start: std.url.Url, range: Option<str>) -> Fetched needs { Online } fails { PawketError } { fetch_by(LinkRule.Anyone, start, range)? }
+
+/// Like `fetch`, and every address on the way must also pass the provider's own rule.
+pub fn fetch_by(rule: LinkRule, start: std.url.Url, range: Option<str>) -> Fetched
+    needs { Online }
+    fails { PawketError } {
+    let current = LinkPolicy.check(start.text)?
+    if !link_allowed(rule, current) { fail PawketError.BlockedAddress }
+    let hops = 0u64
+    loop {
+        let stream = open_once(current, range, Option.None)?
+        let status = stream.status()
+        if stream.is_redirect() {
+            let target = stream.header("location")
+            http.HttpStream.close(move stream)
+            hops += 1
+            if hops > MAX_REDIRECTS { fail PawketError.RedirectLimit }
+            current = redirect_target(current, target, status)?
+            if !link_allowed(rule, current) { fail PawketError.BlockedAddress }
+            continue
+        }
+        if status < 200 || status > 299 {
+            http.HttpStream.close(move stream)
+            if status == 429 { fail PawketError.RateLimited }
+            fail PawketError.Http { status }
+        }
+        return Fetched { url: move current, stream: move stream }
+    }
+}
+
+/// The provider's rule for every address a save uses, redirects included.
+@derive(Eq, Copy)
+pub enum LinkRule { Anyone, YoutubeMedia }
+
+priv fn link_allowed(rule: LinkRule, url: std.url.Url) -> bool {
+    match rule { LinkRule.Anyone => true, LinkRule.YoutubeMedia => youtube_media_url_allowed(url) }
+}
+
+/// The rest of a small answer, or `TooLarge`.
+pub fn network_read_limited(move stream: http.HttpStream, limit: u64) -> Vec<u8> needs { Online } fails { PawketError } {
+    defer http.HttpStream.close(move stream)
+    if stated_length(stream) is .Some(n) && n > limit { fail PawketError.TooLarge { limit } }
+    let end = std.sys.Clock.now() + 180_000_000_000
+    let data = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() > end { fail PawketError.Network { why: "the site took too long to answer" } }
+        let chunk = try { stream.next_chunk()? } catch { e => fail network_error(e) }
+        let bytes = chunk ?? return (move data).into_vec()
+        if data.len() + bytes.len() > limit { fail PawketError.TooLarge { limit } }
+        data.push_bytes(bytes)
+    }
+}

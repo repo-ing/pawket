@@ -1,0 +1,269 @@
+/// Conversions, clips, frames, scenes and transcription with a real FFmpeg, on files it makes itself.
+/// Every test here passes without doing anything on a computer that has no FFmpeg.
+namespace pawket_blood
+
+priv fn fftest_program() -> Option<str> needs { std.sys.Fs } {
+    for path in ["/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if std.sys.Fs.exists(path) ?? false { return Option.Some(path.clone()) }
+    }
+    Option.None
+}
+
+priv fn fftest_engine(ffmpeg: str) -> Engine {
+    let engine = Engine.new()
+    engine.ffmpeg = Option.Some(ffmpeg.clone())
+    engine
+}
+
+priv fn fftest_run(program: str, args: Vec<str>) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    run_tool(ToolRun { program: program.clone(), args: args.clone(), timeout_ms: 30_000, max_out: 67_108_864 }, progress)?
+}
+
+/// Runs `line`, whose words are separated by single spaces, then `files` as further arguments.
+priv fn fftest_ok(program: str, line: str, files: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let args: Vec<str> = []
+    for word in line.split(" ") { args.push(word.clone()) }
+    args.append_cloned(files)
+    fftest_run(program, args)?.ok
+}
+
+/// What ffprobe says about a file: `codec,type` for each track, then its length in seconds.
+priv fn fftest_probe(ffmpeg: str, file: str) -> str needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let args: Vec<str> = []
+    for word in "-v error -show_entries stream=codec_name,codec_type,width:format=duration -of csv=p=0".split(" ") { args.push(word.clone()) }
+    args.push(file.clone())
+    std.text.from_utf8_lossy(fftest_run(ffmpeg.replace("bin/ffmpeg", "bin/ffprobe"), args)?.out).replace("\n", " ")
+}
+
+/// The code of the error `convert_run_with_effort` ends in, or "" when it works. Removes what it makes.
+priv fn fftest_convert(ffmpeg: str, input: str, folder: str, conversion: Conversion, progress: Progress) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let (path, _) = convert_run_with_effort(ffmpeg, input, Option.None, folder, conversion, Option.None, Option.None, progress)?
+        std.sys.Fs.remove(path) ?? ()
+        ""
+    } catch { e => e.code() }
+}
+
+test "converts real tracks and refuses playlist inputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = fftest_program() ?? return
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let (ffmpeg, encoders) = convert_check_executable(found)?
+        let fixture = folder.join("fixture.webm")?
+        assert fftest_ok(found, "-v error -f lavfi -i testsrc2=size=160x90:rate=10 -f lavfi -i sine=frequency=440 -t 1 -c:v libvpx-vp9 -c:a libopus", [fixture.clone()])?
+        let cases: Vec<(Conversion, Option<u32>, str, str)> = [
+            (Conversion.Mp3, Option.Some(320), "-map 0:a:0", "mp3"),
+            (Conversion.Mp3, Option.None, "-map 0:a:0", "mp3"),
+            (Conversion.Wav, Option.None, "-map 0:a:0", "pcm_s16le"),
+            (Conversion.Flac, Option.None, "-map 0:a:0", "flac"),
+            (Conversion.Mp4, Option.None, "-map 0:v:0 -map 0:a:0", "h264"),
+            (Conversion.Mute, Option.None, "-map 0:v:0", "vp9"),
+        ]
+        if encoders.opus { cases.push((Conversion.Opus, Option.None, "-map 0:a:0", "opus")) }
+        for case in cases {
+            let (path, bytes) = convert_run_with_effort(ffmpeg, fixture, Option.None, folder.path(), case.0, case.1, Option.None, progress)?
+            assert bytes > 100
+            assert bytes == std.sys.Fs.stat(path)?.len
+            let args: Vec<str> = ["-v", "error", "-xerror", "-i", path.clone()]
+            for word in case.2.split(" ") { args.push(word.clone()) }
+            for word in ["-f", "null", "-"] { args.push(word.clone()) }
+            assert fftest_run(ffmpeg, args)?.ok
+            let streams = fftest_probe(found, path)?
+            assert streams.contains(case.3)
+            if case.0 is .Mute { assert !streams.contains("audio") }
+            std.sys.Fs.remove(path)?
+        }
+        let video = folder.join("video.mp4")?
+        let audio = folder.join("audio.m4a")?
+        assert fftest_run(found, ["-v", "error", "-i", fixture.clone(), "-map", "0:v:0", "-c", "libx264", video.clone()])?.ok
+        assert fftest_run(found, ["-v", "error", "-i", fixture.clone(), "-map", "0:a:0", "-c", "aac", audio.clone()])?.ok
+        let (joined, _) = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Mp4, Option.None, Option.None, progress)?
+        assert fftest_run(found, ["-v", "error", "-xerror", "-i", joined.clone(), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])?.ok
+        std.sys.Fs.remove(joined)?
+        // Only MP4 can take its sound from elsewhere.
+        let refused = try { let _ = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Wav, Option.None, Option.None, progress)?; "" } catch { e => e.code() }
+        assert refused == "format_unavailable"
+        let playlist = folder.join("playlist")?
+        std.sys.write_text(playlist, "ffconcat version 1.0\nfile '$fixture'\n")?
+        assert fftest_convert(ffmpeg, playlist, folder.path(), Conversion.Mp4, progress) == "conversion_failed"
+        // Not in the Rust test: an HLS playlist, a missing file and a missing FFmpeg.
+        std.sys.write_text(playlist, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile://$video\n#EXT-X-ENDLIST\n")?
+        assert fftest_convert(ffmpeg, playlist, folder.path(), Conversion.Mp4, progress) == "conversion_failed"
+        assert fftest_convert(ffmpeg, "/nowhere/video.mp4", folder.path(), Conversion.Mp4, progress) == "storage_error"
+        assert fftest_convert("/nowhere/ffmpeg", video, folder.path(), Conversion.Mp4, progress) == "converter_unavailable"
+        progress.cancel()
+        assert fftest_convert(ffmpeg, video, folder.path(), Conversion.Mp4, progress) == "conversion_failed"
+        // Nothing temporary is left behind.
+        assert std.sys.Fs.list(folder.path())?.len() == 4
+    }
+}
+
+test "only an FFmpeg that can do everything is accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for other in ["/nowhere/ffmpeg", "/bin/echo", "/usr/bin/false", "/tmp"] {
+            let code = try { let _ = convert_check_executable(other)?; "" } catch { e => e.code() }
+            assert code == "converter_unavailable"
+        }
+    }
+}
+
+test "a parallel MP3 keeps the sample count and has no seams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ffmpeg = fftest_program() ?? return
+        if std.tasks.Tasks.width() < 2 { return }
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let source = folder.join("mono.wav")?
+        let samples = (MP3_BLOCK + MP3_OVERLAP) * MP3_SAMPLES + 97
+        assert fftest_ok(ffmpeg, "-v error -f lavfi -i sine=frequency=811:sample_rate=44100 -af atrim=end_sample=$samples", [source.clone()])?
+        let (made, size) = parallel_mp3_run(ffmpeg, source, folder.path(), progress)?
+        assert size == std.sys.Fs.stat(made)?.len
+        let serial = folder.join("serial.mp3")?
+        assert fftest_run(ffmpeg, ["-v", "error", "-i", source.clone(), "-c:a", "libmp3lame", "-reservoir", "0", "-compression_level", "7", "-b:a", "128k", serial.clone()])?.ok
+        let ours = fftest_run(ffmpeg, ["-v", "error", "-xerror", "-i", made.clone(), "-f", "s16le", "-"])?
+        let theirs = fftest_run(ffmpeg, ["-v", "error", "-xerror", "-i", serial.clone(), "-f", "s16le", "-"])?
+        assert ours.ok && theirs.ok
+        assert ours.out.len() == samples * 2
+        assert theirs.out.len() == samples * 2
+        let center = MP3_BLOCK * MP3_SAMPLES * 2
+        assert ours.out.view_of()[center - 4096..center + 4096] == theirs.out.view_of()[center - 4096..center + 4096]
+        std.sys.Fs.remove(made)?
+        assert std.sys.Fs.list(folder.path())?.len() == 2
+        // Sound it can't cut up is left to one FFmpeg, and a stop is not.
+        let slow = folder.join("slow.wav")?
+        assert fftest_ok(ffmpeg, "-v error -f lavfi -i sine=frequency=811:sample_rate=22050:duration=1", [slow.clone()])?
+        assert (try parallel_mp3_run(ffmpeg, slow, folder.path(), progress)).is_err()
+        let (quick, _) = convert_run_with_effort(ffmpeg, slow, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), progress)?
+        assert fftest_probe(ffmpeg, quick)?.contains("mp3")
+        std.sys.Fs.remove(quick)?
+        progress.cancel()
+        assert (try convert_run_with_effort(ffmpeg, source, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), progress)).is_err()
+        assert std.sys.Fs.list(folder.path())?.len() == 3
+    }
+}
+
+/// A 4-second 320x240 test video with a tone.
+priv fn fftest_sample(ffmpeg: str, path: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    fftest_ok(ffmpeg, "-v error -f lavfi -i testsrc=size=320x240:rate=25:duration=4 -f lavfi -i sine=duration=4 -shortest -c:v libx264 -c:a aac", [path.clone()])?
+}
+
+test "clips and frames are real files with the requested length" {
+    provide { std.sys.Host } {
+        let ffmpeg = fftest_program() ?? return
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let source = folder.join("sample.mp4")?
+        assert fftest_sample(ffmpeg, source)?
+        let engine = fftest_engine(ffmpeg)
+        defer Engine.release(move engine)
+        let clip = engine.clip_file(source, folder.path(), ClipOutput.Video, 1000, 2500, progress)?
+        assert clip.filename == "sample-clip-1000ms-2500ms.mp4"
+        assert clip.path == "${folder.path()}/${clip.filename}"
+        assert clip.bytes == std.sys.Fs.stat(clip.path)?.len
+        let facts = fftest_probe(ffmpeg, clip.path)?
+        assert facts.contains("h264,video,320") && facts.contains("aac,audio")
+        let words = std.text.split_whitespace(facts)
+        let length = std.num.parse_f64(words[words.len() - 1])?
+        assert length >= 1.4 && length <= 1.6
+        for kind in [AudioOutput.Mp3, AudioOutput.Flac, AudioOutput.Wav, AudioOutput.M4a] {
+            let sound = engine.clip_file(source, folder.path(), ClipOutput.Audio(kind), 0, 2000, progress)?
+            let heard = fftest_probe(ffmpeg, sound.path)?
+            assert heard.contains("audio") && !heard.contains("video")
+        }
+        let frame = engine.frame_file(source, folder.path(), 2000, progress)?
+        assert frame.filename == "sample-frame-2000ms.jpg"
+        assert sniff_image_extension(std.sys.Fs.read(frame.path)?) == Option.Some("jpg")
+        let again = engine.frame_named(source, folder.path(), 2000, "My talk", progress)?
+        assert again.filename == "My-talk-frame-2000ms.jpg"
+        // Past the end there is no picture, so nothing is saved.
+        assert (try engine.frame_file(source, folder.path(), 60_000, progress)).is_err()
+        assert (try engine.clip_file(source, folder.path(), ClipOutput.Video, 2000, 2000, progress)).is_err()
+        assert std.sys.Fs.list(folder.path())?.len() == 8
+    }
+}
+
+test "finds the cuts of a real video and none in a still one" {
+    provide { std.sys.Host } {
+        let ffmpeg = fftest_program() ?? return
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let engine = fftest_engine(ffmpeg)
+        defer Engine.release(move engine)
+        let cuts = folder.join("cuts.mp4")?
+        assert fftest_ok(ffmpeg, "-v error -f lavfi -i color=c=black:size=320x240:rate=10:duration=4[a];color=c=white:size=320x240:rate=10:duration=4[b];color=c=black:size=320x240:rate=10:duration=4[c];[a][b][c]concat=n=3 -c:v libx264", [cuts.clone()])?
+        let changes: Vec<u64> = [4000, 8000]
+        assert engine.scenes(cuts, Option.Some(12_000), progress)?.changes_ms == changes
+        let still = folder.join("still.mp4")?
+        assert fftest_ok(ffmpeg, "-v error -f lavfi -i color=c=navy:size=320x240:rate=10:duration=12 -c:v libx264", [still.clone()])?
+        let quiet = engine.scenes(still, Option.None, progress)?
+        assert quiet.changes_ms.is_empty()
+        assert quiet.seen_ms >= 11_000 && quiet.seen_ms <= 12_000
+        // As a long video: keyframes only, which start at each cut here.
+        let long = engine.scenes(cuts, Option.Some(SCENES_LONG_VIDEO_MS + 1), progress)?
+        assert long.changes_ms.len() > 0 && long.changes_ms[0] == 4000
+        // Text isn't a video, and nothing but the file is opened.
+        let text = folder.join("list.txt")?
+        std.sys.write_text(text, "ffconcat version 1.0\nfile cuts.mp4\n")?
+        assert (try engine.scenes(text, Option.None, progress)).is_err()
+    }
+}
+
+/// A stand-in for whisper-cli. It writes down what it was given, and answers like Whisper.
+const FFTEST_WHISPER: str = r#"#!/bin/sh
+printf '%s|' "$@" > ../asked
+/usr/bin/head -c 12 > ../heard
+/bin/ls /dev/fd/0 > /dev/null
+echo '{"result":{"language":"en"},"transcription":[{"offsets":{"from":0,"to":900},"text":" Hello there"}]}' > speech.json
+"#
+
+test "Whisper gets the sound as an opened file and its answer is read" {
+    provide { std.sys.Host } {
+        let ffmpeg = fftest_program() ?? return
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let source = folder.join("sample.mp4")?
+        assert fftest_sample(ffmpeg, source)?
+        let program = folder.join("whisper-cli")?
+        let model = folder.join("ggml-base.bin")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 493)?
+        let written = try { std.sys.Fs.write_all(fd, FFTEST_WHISPER)?; true } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        assert written
+        std.sys.write_text(model, "model")?
+        let engine = fftest_engine(ffmpeg)
+        defer Engine.release(move engine)
+        let whisper = speech_whisper(Option.Some(program), Option.Some(model.clone()))?
+        let said = speech_transcribe(engine, whisper, source, folder.path(), Option.Some("pt-BR"), 2000, progress)?
+        assert said.lang == "en"
+        let want: Vec<Segment> = [Segment { start_ms: 0, end_ms: 900, text: "Hello there" }]
+        assert said.segments == want
+        assert said.heard_ms >= 2000 && said.heard_ms <= 2010
+        assert std.sys.Fs.read_text(folder.join("asked")?)? == "-m|$model|-l|pt|-np|-oj|-of|speech|-f|-|"
+        let heard = std.sys.Fs.read(folder.join("heard")?)?
+        assert heard.len() == 12 && has_at(heard, 0, "RIFF") && has_at(heard, 8, "WAVE")
+        // The sound and the folder it worked in are gone: the video, two programs' files and two notes stay.
+        assert std.sys.Fs.list(folder.path())?.len() == 5
+        // A program that isn't Whisper finishes without a result.
+        let other = speech_whisper(Option.Some("/usr/bin/true"), Option.Some(model.clone()))?
+        let why = try { let _ = speech_transcribe(engine, other, source, folder.path(), Option.None, 2000, progress)?; "" } catch { e => e.message() }
+        assert why == "Couldn’t transcribe the speech: Whisper finished without a result."
+        let broken = speech_whisper(Option.Some("/bin/ls"), Option.Some(model.clone()))?
+        let quoted = try { let _ = speech_transcribe(engine, broken, source, folder.path(), Option.None, 2000, progress)?; "" } catch { e => e.message() }
+        assert quoted.starts_with("Couldn’t transcribe the speech: Whisper stopped with an error. Check that --whisper-model is a whisper.cpp model. (")
+        assert std.sys.Fs.list(folder.path())?.len() == 5
+    }
+}

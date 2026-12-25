@@ -1,0 +1,197 @@
+/// The types every part of Pawket shares. Field names, order and messages match the Rust version.
+namespace pawket_blood
+
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum MediaKind { Video, Audio, Image }
+
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Conversion { Mp3, Mp4, Wav, Flac, Opus, Mute }
+
+/// A source file or an explicit conversion of a source file.
+@derive(std.Json)
+pub struct MediaFormat {
+    pub id: str,
+    pub url: str,
+    pub extension: str,
+    pub mime_type: str,
+    pub kind: MediaKind,
+    pub size_bytes: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub label: Option<str> = Option.None,
+    @std.Json(omit_empty) pub width: Option<u32> = Option.None,
+    @std.Json(omit_empty) pub height: Option<u32> = Option.None,
+    @std.Json(omit_empty) pub bitrate: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub duration_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub has_audio: Option<bool> = Option.None,
+    @std.Json(omit_empty) pub item: Option<u32> = Option.None,
+    @std.Json(omit_empty) pub conversion: Option<Conversion> = Option.None,
+    @std.Json(omit_empty) pub audio_source_url: Option<str> = Option.None,
+    /// What this format is, for pickers. Filled in for every format an inspect returns.
+    @std.Json(omit_empty) pub choice: Option<Choice> = Option.None,
+}
+
+/// The audio file a format produces. `Original` is the source's own track, unconverted.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum AudioFormat { Original, Mp3, Wav, Flac, Opus }
+
+/// What a format is, in the terms a picker shows.
+@derive(std.Json, Eq, Show)
+pub struct Choice {
+    pub mode: MediaKind = MediaKind.Video,
+    @std.Json(omit_empty) pub height: Option<u32> = Option.None,
+    /// Video only: the file includes sound.
+    pub sound: bool = false,
+    /// Video only: an H.264/AAC MP4 that plays in every common player.
+    pub compatible: bool = false,
+    @std.Json(omit_empty) pub audio: Option<AudioFormat> = Option.None,
+    @std.Json(omit_empty) pub kbps: Option<u32> = Option.None,
+}
+
+/// A stream the source offers that this version cannot save.
+@derive(std.Json, Eq, Show)
+pub struct UnsupportedStream { pub kind: str, pub reason: str }
+
+/// One caption track a link offers. `url` never leaves the program.
+@derive(std.Json, Eq, Show)
+pub struct CaptionTrack {
+    pub lang: str,
+    @std.Json(omit_empty) pub label: Option<str> = Option.None,
+    pub automatic: bool = false,
+    @std.Json(omit_empty) pub url: Option<str> = Option.None,
+}
+
+/// One timed piece of a transcript.
+@derive(std.Json, Eq, Show)
+pub struct Segment { pub start_ms: u64, pub end_ms: u64, pub text: str }
+
+/// One page of a transcript.
+@derive(std.Json, Eq, Show)
+pub struct Transcript {
+    pub lang: str,
+    pub automatic: bool,
+    pub text: str,
+    @std.Json(omit_empty) pub segments: Vec<Segment> = [],
+    pub truncated: bool,
+    @std.Json(omit_empty) pub next_from_ms: Option<u64> = Option.None,
+}
+
+/// A saved file's length, picture and tracks.
+@derive(std.Json, Eq, Show)
+pub struct FileFacts {
+    @std.Json(omit_empty) pub duration_ms: Option<u64> = Option.None,
+    @std.Json(omit_empty) pub width: Option<u32> = Option.None,
+    @std.Json(omit_empty) pub height: Option<u32> = Option.None,
+    pub has_audio: bool = false,
+    @std.Json(omit_empty) pub video_codec: Option<str> = Option.None,
+    @std.Json(omit_empty) pub audio_codec: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct MediaInfo {
+    pub source_url: str,
+    pub title: str,
+    pub formats: Vec<MediaFormat> = [],
+    pub provider: str = "",
+    @std.Json(omit_empty) pub unsupported: Vec<UnsupportedStream> = [],
+    @std.Json(omit_empty) pub thumbnail_url: Option<str> = Option.None,
+    @std.Json(omit_empty) pub captions: Vec<CaptionTrack> = [],
+}
+
+/// `info` as other programs may see it: caption addresses stay inside.
+pub fn MediaInfo.public(move info: MediaInfo) -> MediaInfo {
+    for i in 0..info.captions.len() { info.captions[i].url = Option.None }
+    info
+}
+
+pub const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024
+/// The selection for a quick 128 kbps MP3 of any supported link.
+pub const QUICK_MP3: str = "mp3"
+
+@derive(std.Json)
+pub struct DownloadResult {
+    pub filename: str,
+    pub path: str,
+    pub bytes: u64,
+    pub source_url: str,
+    @std.Json(omit_empty) pub note: Option<str> = Option.None,
+}
+
+pub enum PawketError {
+    InvalidUrl,
+    BlockedAddress,
+    ProxyUnsupported,
+    Network { why: str },
+    Http { status: u16 },
+    RedirectLimit,
+    Unsupported,
+    FormatUnavailable,
+    TooLarge { limit: u64 },
+    NotMedia,
+    ConverterUnavailable,
+    ConversionFailed,
+    UnsupportedProvider { name: str },
+    RateLimited,
+    SourceUnavailable { why: str },
+    Storage { why: str },
+    BackendUnavailable,
+    CookiesUnavailable { why: str },
+    SpeechUnavailable { why: str },
+    SpeechFailed { why: str },
+}
+
+pub fn PawketError.code(e: PawketError) -> str {
+    match e {
+        PawketError.InvalidUrl => "invalid_url",
+        PawketError.BlockedAddress => "blocked_address",
+        PawketError.ProxyUnsupported => "proxy_unsupported",
+        PawketError.Network { .. } => "network_error",
+        PawketError.Http { .. } => "http_error",
+        PawketError.RedirectLimit => "redirect_limit",
+        PawketError.Unsupported => "unsupported_source",
+        PawketError.FormatUnavailable => "format_unavailable",
+        PawketError.TooLarge { .. } => "too_large",
+        PawketError.NotMedia => "not_media",
+        PawketError.ConverterUnavailable => "converter_unavailable",
+        PawketError.ConversionFailed => "conversion_failed",
+        PawketError.UnsupportedProvider { .. } => "unsupported_provider",
+        PawketError.RateLimited => "rate_limited",
+        PawketError.SourceUnavailable { .. } => "source_unavailable",
+        PawketError.BackendUnavailable => "backend_unavailable",
+        PawketError.CookiesUnavailable { .. } => "cookies_unavailable",
+        PawketError.SpeechUnavailable { .. } => "speech_unavailable",
+        PawketError.SpeechFailed { .. } => "speech_failed",
+        PawketError.Storage { .. } => "storage_error",
+    }
+}
+
+pub fn PawketError.message(e: PawketError) -> str {
+    match e {
+        PawketError.InvalidUrl => "That link doesn’t look right. Use a full link starting with https://",
+        PawketError.BlockedAddress => "Pawket only saves from public websites, so it can’t open that link.",
+        PawketError.ProxyUnsupported => "This network needs a proxy, which Pawket doesn’t support yet. Try a different network.",
+        PawketError.Network { why } => "Couldn’t reach that site. Check the link and your connection. ($why)",
+        PawketError.Http { status } => "That site answered with an error ($status). The link may be wrong or private.",
+        PawketError.RedirectLimit => "That link redirects too many times to follow.",
+        PawketError.Unsupported => "No files found on that page. Try a direct link to the video, audio or image.",
+        PawketError.FormatUnavailable => "That file is no longer listed. Find the link’s files again and pick one.",
+        PawketError.TooLarge { limit } => "That’s too big for Pawket. The limit here is ${limit / (1024 * 1024)} MB.",
+        PawketError.NotMedia => "That link didn’t return a video, audio or image file.",
+        PawketError.ConverterUnavailable => "This format needs a configured FFmpeg executable with fd protocol support.",
+        PawketError.ConversionFailed => "Couldn’t convert this file. Check that the source has the required tracks and try saving the original.",
+        PawketError.UnsupportedProvider { name } => "$name links don’t work with Pawket yet. X posts, direct file links and ordinary web pages do.",
+        PawketError.SourceUnavailable { why } => why.clone(),
+        PawketError.BackendUnavailable => "The configured yt-dlp didn’t run. Check the --yt-dlp path and try again.",
+        PawketError.CookiesUnavailable { why } => "Login cookies aren’t set up: $why",
+        PawketError.SpeechUnavailable { why } => "Speech can’t be transcribed: $why",
+        PawketError.SpeechFailed { why } => "Couldn’t transcribe the speech: $why",
+        PawketError.RateLimited => "That site is asking us to slow down. Wait a minute and try again.",
+        PawketError.Storage { why } => "Couldn’t save the file: $why",
+    }
+}
+
+test "a format's JSON matches the Rust version's" {
+    let format = MediaFormat { id: "original", url: "https://a.com/x.mp4", extension: "mp4", mime_type: "video/mp4", kind: MediaKind.Video }
+    assert std.json.encode(format) == "{\"id\":\"original\",\"url\":\"https://a.com/x.mp4\",\"extension\":\"mp4\",\"mime_type\":\"video/mp4\",\"kind\":\"video\",\"size_bytes\":null}"
+}

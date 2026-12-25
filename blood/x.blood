@@ -1,0 +1,449 @@
+/// X (Twitter) posts.
+///
+/// Uses X's public, unauthenticated embed endpoint (`cdn.syndication.twimg.com/tweet-result`), the
+/// same JSON that powers embedded posts on other websites, asked for the way X's embed widget asks
+/// (see x_signature.blood). It returns the post's media with direct progressive MP4 variants on
+/// `video.twimg.com` and original photos on `pbs.twimg.com`. No login, cookies, API key or
+/// third-party service is used. Every returned link is checked again by the shared network rules.
+namespace pawket_blood
+
+const X_SYNDICATION_ENDPOINT: str = "https://cdn.syndication.twimg.com/tweet-result"
+const X_SYNDICATION_HOST: str = "cdn.syndication.twimg.com"
+const X_TITLE_CHARS: u64 = 120
+const X_POST_ID_DIGITS: u64 = 20
+const X_PLAYLIST_BYTES: u64 = 64 * 1024
+/// X allows four media per post; anything far beyond that is not a real post.
+const X_MEDIA_ENTRIES: u64 = 16
+/// X serves post media only from its own CDN.
+const X_MEDIA_DOMAIN: str = "twimg.com"
+const X_PROBE_MS: u64 = 10_000
+const X_KIND_CHARS: u64 = 32
+
+/// The numeric post ID when `url` is an X/Twitter post link.
+pub fn x_post_id(url: std.url.Url) -> Option<str> {
+    if !providers_host_matches(url.host, "x.com") && !providers_host_matches(url.host, "twitter.com") { return Option.None }
+    let parts: Vec<str> = Vec.new()
+    for part in url.path.split("/") {
+        if part.len > 0 { parts.push(part.clone()) }
+    }
+    let at = 2u64
+    if parts.len() >= 4 && parts[0] == "i" && parts[1] == "web" && parts[2] == "status" { at = 3 }
+    if parts.len() <= at || (at == 2 && parts[1] != "status" && parts[1] != "statuses") { return Option.None }
+    let id = parts[at].clone()
+    if id.len == 0 || id.len > X_POST_ID_DIGITS { return Option.None }
+    let raw: [u8] = id
+    for b in raw {
+        if b < '0' || b > '9' { return Option.None }
+    }
+    let _ = std.num.parse_u64(id) ?? return Option.None
+    Option.Some(id)
+}
+
+/// Fetch and parse a post's media through the public embed endpoint.
+pub fn x_inspect(source: std.url.Url, post_id: str, progress: Progress) -> MediaInfo
+    needs { Machine }
+    fails { PawketError } {
+    let endpoint = pages_link("$X_SYNDICATION_ENDPOINT?${x_query(post_id)}")?
+    let ask = PagesRequest { allowed: x_syndication_only, origin: Option.Some(X_EMBED_ORIGIN), limit: MAX_HTML_BYTES }
+    let body = provide { http.tls.Live } {
+        try { pages_read(endpoint, ask, progress)? } catch { e => fail x_explain(e) }
+    }
+    let post = try { std.json.decode_bytes<XPost>(body)? } catch {
+        _ => fail x_unavailable("X sent back something unexpected. Please try again later."),
+    }
+    let playlists = x_hls_playlists(x_decode_media(post))
+    let info = x_parse_post(source, post_id, post)?
+    // Probes run together, each bounded, so a slow host can't stall inspect.
+    let found = std.tasks.par_map(playlists.view_of()) { item => x_probe_audio(item.playlist, progress) }
+    for i in 0..playlists.len() {
+        if found[i] is .Some(has_audio) { info = x_with_audio(info, playlists[i].number, has_audio) }
+    }
+    info
+}
+
+/// What X's embed widget asks for a post.
+priv fn x_query(post_id: str) -> str {
+    let query = ""
+    x_add(mut query, "id", post_id)
+    x_add(mut query, "lang", "en")
+    x_add(mut query, "token", x_syndication_token(post_id))
+    for pair in x_signature(post_id) { x_add(mut query, pair.0, pair.1) }
+    query
+}
+
+/// Adds `key=value` to a query; `push_query` alone leaves out the `&` between two of them.
+priv fn x_add(mut query: str, key: str, value: str) {
+    if query.len > 0 { query.push("&") }
+    std.url.push_query(mut query, key, value)
+}
+
+priv fn x_syndication_only(url: std.url.Url) -> bool { url.host == X_SYNDICATION_HOST }
+
+/// One media entry by 1-based number; `None` when the entry is unreadable.
+priv struct XEntry { number: u64, media: Option<XMedia> }
+
+/// One malformed entry must not make the whole post unreadable.
+priv fn x_decode_media(post: XPost) -> Vec<XEntry> {
+    let entries: Vec<XEntry> = Vec.new()
+    if post.media_details is .Some(details) {
+        for raw in details {
+            if entries.len() == X_MEDIA_ENTRIES { break }
+            let media: Option<XMedia> = try { Option.Some(std.json.decode(raw.json)?) } catch { _ => Option.None }
+            entries.push(XEntry { number: entries.len() + 1, media })
+        }
+    }
+    entries
+}
+
+/// A link on X's media CDN that also passes the shared network rules.
+priv fn x_media_url(raw: Option<str>) -> Option<std.url.Url> {
+    let url = pages_link(raw?) ?? return Option.None
+    if providers_host_matches(url.host, X_MEDIA_DOMAIN) { Option.Some(url) } else { Option.None }
+}
+
+priv struct XPlaylist { number: u64, playlist: std.url.Url }
+
+/// The HLS master playlist of each video, keyed by 1-based media number.
+priv fn x_hls_playlists(entries: Vec<XEntry>) -> Vec<XPlaylist> {
+    let found: Vec<XPlaylist> = Vec.new()
+    for entry in entries {
+        if entry.media is .Some(media) && media.kind == "video" && media.video_info is .Some(info) {
+            for variant in info.variants {
+                if !variant.is_hls() { continue }
+                if x_media_url(variant.url) is .Some(playlist) { found.push(XPlaylist { number: entry.number, playlist: playlist.clone() }) }
+                break
+            }
+        }
+    }
+    found
+}
+
+/// Whether a video has sound, read from its HLS master playlist. The MP4 variants are renditions of
+/// the same upload, so a playlist without audio means the MP4s have none either. Any failure leaves
+/// it unknown.
+priv fn x_probe_audio(playlist: std.url.Url, progress: Progress) -> Option<bool> needs { Machine } {
+    let ask = PagesRequest { allowed: pages_any, limit: X_PLAYLIST_BYTES, total_ms: X_PROBE_MS }
+    let body = provide { http.tls.Live } {
+        try { pages_read(playlist, ask, progress)? } catch { _ => return Option.None }
+    }
+    x_playlist_has_audio(std.text.from_utf8_lossy(body))
+}
+
+/// Record a probed audio state on every rendition of media `number`.
+priv fn x_with_audio(move info: MediaInfo, number: u64, has_audio: bool) -> MediaInfo {
+    let prefix = "x-$number-"
+    for i in 0..info.formats.len() {
+        if !info.formats[i].id.starts_with(prefix) || info.formats[i].has_audio is .Some(_) { continue }
+        info.formats[i].has_audio = Option.Some(has_audio)
+        if !has_audio && info.formats[i].label is .Some(label) {
+            info.formats[i].label = Option.Some("$label · no sound")
+        }
+    }
+    info
+}
+
+priv fn x_unavailable(why: str) -> PawketError { PawketError.SourceUnavailable { why: why.clone() } }
+
+/// What an HTTP error from the embed endpoint means for the person saving. X answers 403 for every
+/// post when it doesn't take the request for its embed widget's, so a 403 says nothing about the
+/// link: X has probably changed the signature. yt-dlp still saves most videos then.
+priv fn x_explain(move error: PawketError) -> PawketError {
+    let status = match error {
+        PawketError.Http { status } => status,
+        _ => 0u16,
+    }
+    if status == 404 { return x_unavailable("That X post doesn’t exist, or it was deleted.") }
+    if status == 403 {
+        return x_unavailable("X is refusing to share post details with Pawket, so photos on X can’t be saved right now. Your link may be fine.")
+    }
+    error
+}
+
+@derive(std.Json)
+priv struct XPost {
+    @std.Json(rename: "__typename") typename: Option<str> = Option.None,
+    text: Option<str> = Option.None,
+    user: Option<XUser> = Option.None,
+    @std.Json(rename: "mediaDetails") media_details: Option<Vec<PagesRaw>> = Option.None,
+    tombstone: Option<XTombstone> = Option.None,
+}
+
+@derive(std.Json)
+priv struct XUser { screen_name: Option<str> = Option.None }
+
+@derive(std.Json)
+priv struct XTombstone { text: Option<XTombstoneText> = Option.None }
+
+@derive(std.Json)
+priv struct XTombstoneText { text: str }
+
+@derive(std.Json)
+priv struct XMedia {
+    @std.Json(rename: "type") kind: str,
+    media_url_https: Option<str> = Option.None,
+    original_info: Option<XSize> = Option.None,
+    video_info: Option<XVideoInfo> = Option.None,
+    ext_media_availability: Option<XAvailability> = Option.None,
+}
+
+@derive(std.Json)
+priv struct XSize { width: u32, height: u32 }
+
+@derive(std.Json)
+priv struct XVideoInfo {
+    duration_millis: Option<u64> = Option.None,
+    variants: Vec<XVariant> = [],
+}
+
+@derive(std.Json)
+priv struct XVariant {
+    bitrate: Option<u64> = Option.None,
+    content_type: Option<str> = Option.None,
+    url: Option<str> = Option.None,
+}
+
+priv fn XVariant.has_type(v: XVariant, content_type: str) -> bool {
+    v.content_type is .Some(t) && t.eq_ignore_ascii_case(content_type)
+}
+
+priv fn XVariant.is_hls(v: XVariant) -> bool { v.has_type("application/x-mpegURL") }
+
+@derive(std.Json)
+priv struct XAvailability { status: Option<str> = Option.None }
+
+/// Why X hides a post, from its own words.
+priv fn x_hidden_reason(post: XPost) -> str {
+    let reason = ""
+    if post.tombstone is .Some(tombstone) && tombstone.text is .Some(said) {
+        let end = said.text.len
+        while said.text[0..end].ends_with("Learn more") { end -= "Learn more".len }
+        reason = pages_trim(said.text[0..end]).to_owned()
+    }
+    if reason.len == 0 { "It may be protected, age-restricted or removed." } else { x_truncate(reason, 200) }
+}
+
+/// Turn the embed JSON into Pawket's media description.
+priv fn x_parse_post(source: std.url.Url, post_id: str, post: XPost) -> MediaInfo fails { PawketError } {
+    let typename = post.typename ?? ""
+    if typename == "TweetTombstone" {
+        fail x_unavailable("X only shows this post to people who are signed in. ${x_hidden_reason(post)}")
+    }
+    if typename != "Tweet" { fail x_unavailable("That X post isn’t available.") }
+    let screen_name: Option<str> = Option.None
+    if post.user is .Some(user) && user.screen_name is .Some(name) && x_valid_screen_name(name) { screen_name = Option.Some(name.clone()) }
+    let made = XMade { formats: Vec.new(), unsupported: Vec.new() }
+    let thumbnail: Option<str> = Option.None
+    for entry in x_decode_media(post) {
+        if entry.media is .Some(media) {
+            // A photo's own image, or the still X shows before a video plays.
+            if thumbnail is .None && x_media_url(media.media_url_https) is .Some(still) { thumbnail = Option.Some(still.text.clone()) }
+            x_media_formats(entry.number, media, mut made)
+        } else {
+            made.unsupported.push(x_unreadable(entry.number))
+        }
+    }
+    let XMade { formats, unsupported } = move made
+    if formats.len() == 0 {
+        if unsupported.len() == 0 { fail x_unavailable("That X post has no video, GIF or photo to save.") }
+        let message = "Pawket can’t save anything from that X post."
+        for stream in unsupported { message.push(" ${stream.reason}") }
+        fail x_unavailable(message)
+    }
+    MediaInfo {
+        source_url: if screen_name is .Some(name) { "https://x.com/$name/status/$post_id" } else { source.text.clone() },
+        title: x_post_title(screen_name, post.text ?? "", post_id),
+        formats: x_numbered(formats),
+        provider: "x",
+        unsupported,
+        thumbnail_url: thumbnail,
+    }
+}
+
+/// What a post turned into so far.
+priv struct XMade { formats: Vec<MediaFormat>, unsupported: Vec<UnsupportedStream> }
+
+priv fn x_media_formats(number: u64, media: XMedia, mut made: XMade) {
+    if media.ext_media_availability is .Some(a) && a.status is .Some(status) && !status.eq_ignore_ascii_case("available") {
+        made.unsupported.push(UnsupportedStream { kind: "unavailable", reason: "File $number was removed or withheld by X." })
+        return
+    }
+    if media.kind == "photo" {
+        if x_photo_format(number, media) is .Some(format) {
+            made.formats.push(format.clone())
+        } else {
+            made.unsupported.push(x_unreadable(number))
+        }
+    } else if media.kind == "video" || media.kind == "animated_gif" {
+        x_video_formats(number, media, mut made)
+    } else {
+        let kind = pages_take(media.kind, X_KIND_CHARS)
+        made.unsupported.push(UnsupportedStream { kind: kind.clone(), reason: "File $number is a type Pawket doesn’t know yet ($kind)." })
+    }
+}
+
+priv fn x_unreadable(number: u64) -> UnsupportedStream {
+    UnsupportedStream { kind: "unreadable", reason: "Pawket couldn’t read file $number." }
+}
+
+/// X handles are 1–15 ASCII letters, digits or underscores.
+priv fn x_valid_screen_name(name: str) -> bool {
+    if name.len == 0 || name.len > 15 { return false }
+    let raw: [u8] = name
+    for b in raw {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+priv fn x_photo_format(number: u64, media: XMedia) -> Option<MediaFormat> {
+    let url = x_media_url(media.media_url_https)?
+    let ending = ""
+    for part in url.path.split(".") { ending = std.text.ascii_lower_str(part) }
+    let (mime, extension): (str, str) = match ending {
+        "jpg" | "jpeg" => ("image/jpeg", "jpg"),
+        "png" => ("image/png", "png"),
+        "webp" => ("image/webp", "webp"),
+        _ => return Option.None,
+    }
+    // `name=orig` asks pbs.twimg.com for the originally uploaded resolution.
+    let plain = url.text.find("?") ?? url.text.len
+    let label = "Photo"
+    let width: Option<u32> = Option.None
+    let height: Option<u32> = Option.None
+    if media.original_info is .Some(size) {
+        label = "Photo · ${size.width}×${size.height}"
+        width = Option.Some(size.width)
+        height = Option.Some(size.height)
+    }
+    Option.Some(MediaFormat {
+        id: "x-$number-photo",
+        url: "${url.text[0..plain]}?name=orig",
+        extension,
+        mime_type: mime,
+        kind: MediaKind.Image,
+        item: Option.Some(number.to_u32()),
+        label: Option.Some(label),
+        width,
+        height,
+    })
+}
+
+priv fn x_video_formats(number: u64, media: XMedia, mut made: XMade) {
+    let is_gif = media.kind == "animated_gif"
+    let info = media.video_info ?? { made.unsupported.push(x_unreadable(number)); return }
+    let has_hls = false
+    let mp4: Vec<XVariant> = Vec.new()
+    for variant in info.variants {
+        if variant.is_hls() { has_hls = true }
+        if variant.has_type("video/mp4") { mp4.push(variant.clone()) }
+    }
+    mp4.sort_by { a, b => (b.bitrate ?? 0).cmp(a.bitrate ?? 0) }
+    let first = made.formats.len()
+    for variant in mp4 {
+        let url = x_media_url(variant.url) ?? continue
+        // Only a lone rendition can safely borrow the upload's dimensions; with several, it would
+        // mislabel them and collapse their IDs.
+        let size = x_dimensions(url)
+        if size is .None && mp4.len() == 1 && media.original_info is .Some(whole) { size = Option.Some((whole.width, whole.height)) }
+        let bits = variant.bitrate ?? 0
+        let id = "x-$number-$bits"
+        let label = if is_gif { "GIF · no sound" } else { "Video" }
+        let width: Option<u32> = Option.None
+        let height: Option<u32> = Option.None
+        if size is .Some(s) {
+            id = "x-$number-${s.0}x${s.1}"
+            label = if is_gif { "GIF · ${s.0}×${s.1} · no sound" } else { "${s.0}×${s.1}" }
+            width = Option.Some(s.0)
+            height = Option.Some(s.1)
+        }
+        if is_gif { id = "x-$number-gif" }
+        let repeated = false
+        for i in first..made.formats.len() {
+            if made.formats[i].id == id { repeated = true }
+        }
+        if repeated { continue }
+        let duration = info.duration_millis ?? 0
+        made.formats.push(MediaFormat {
+            id,
+            url: url.text.clone(),
+            extension: "mp4",
+            mime_type: "video/mp4",
+            kind: MediaKind.Video,
+            label: Option.Some(label),
+            width,
+            height,
+            bitrate: if bits > 0 { Option.Some(bits) } else { Option.None },
+            duration_ms: if duration > 0 { Option.Some(duration) } else { Option.None },
+            // X converts GIF uploads to silent MP4s. For ordinary videos the embed data does not say
+            // whether there is an audio track.
+            has_audio: if is_gif { Option.Some(false) } else { Option.None },
+            item: Option.Some(number.to_u32()),
+        })
+    }
+    let none = made.formats.len() == first
+    if has_hls {
+        let reason = if none {
+            "Video $number is only available as a stream, which Pawket can’t save yet."
+        } else {
+            "Video $number also comes as a stream. You don’t need it: the MP4 files are the same video."
+        }
+        made.unsupported.push(UnsupportedStream { kind: "hls", reason })
+    } else if none {
+        made.unsupported.push(x_unreadable(number))
+    }
+}
+
+/// In a post with several photos or videos, say which one each file is: "Photo 2 · 1386×1415",
+/// "Video 1 · 1280×720". A single item needs no number.
+priv fn x_numbered(move formats: Vec<MediaFormat>) -> Vec<MediaFormat> {
+    let several = false
+    for i in 1..formats.len() {
+        if formats[i].item != formats[0].item { several = true }
+    }
+    if !several { return formats }
+    for i in 0..formats.len() {
+        if formats[i].item is .Some(item) && formats[i].label is .Some(label) {
+            let named = "Video $item · $label"
+            for kind in ["Photo", "GIF"] {
+                if label == kind { named = "$kind $item" }
+                if label.starts_with("$kind · ") { named = "$kind $item${label[kind.len..label.len]}" }
+            }
+            formats[i].label = Option.Some(named)
+        }
+    }
+    formats
+}
+
+/// X encodes rendition sizes in the path, e.g. `/vid/avc1/1280x720/name.mp4`.
+priv fn x_dimensions(url: std.url.Url) -> Option<(u32, u32)> {
+    for part in url.path.split("/") {
+        let cross = part.find("x") ?? continue
+        let width = std.num.parse_u32(part[0..cross]) ?? continue
+        let height = std.num.parse_u32(part[cross + 1..part.len]) ?? continue
+        return Option.Some((width, height))
+    }
+    Option.None
+}
+
+priv fn x_post_title(screen_name: Option<str>, text: str, post_id: str) -> str {
+    // Drop the trailing t.co links X appends for attached media.
+    let words = ""
+    for word in pages_squash(text).split(" ") {
+        if word.len == 0 || word.starts_with("https://t.co/") { continue }
+        if words.len > 0 { words.push(" ") }
+        words.push(word)
+    }
+    let body = x_truncate(x_decode_entities(words), X_TITLE_CHARS)
+    if body.len == 0 { body = "X post $post_id" }
+    if screen_name is .Some(name) { "@$name – $body" } else { body }
+}
+
+/// X post text arrives with the HTML escapes `&amp;`, `&lt;` and `&gt;`.
+priv fn x_decode_entities(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+priv fn x_truncate(text: str, limit: u64) -> str {
+    if text.char_count() <= limit { return text.clone() }
+    "${pages_trim_end(pages_take(text, limit - 1))}…"
+}

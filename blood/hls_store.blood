@@ -1,0 +1,467 @@
+/// A track's file while it is being saved: its segments one after another, and a record beside it so
+/// a save that is stopped carries on.
+///
+/// The record names the playlist it belongs to and how many segments the file holds. That alone
+/// can't tell whether the site has replaced the stream since, so a resumed save fetches the last
+/// recorded segment again and compares it with the file, byte for byte. Only then does it carry on;
+/// otherwise it starts the track over, and old and new never mix.
+///
+/// Names and records are the Rust version's, so either can carry on from the other's.
+namespace pawket_blood
+
+priv const HLS_STREAM: str = ".pawket-stream-"
+/// How often progress is recorded, and at most what share of the time the disk may spend on it: a
+/// stopped save loses what came since.
+priv const HLS_CHECKPOINT_NS: u64 = 250_000_000
+priv const HLS_CHECKPOINT_SHARE: u64 = 4
+priv const HLS_RECORD_LIMIT: u64 = 16_777_216
+
+/// What a save needs to know to carry on from a file.
+@derive(Eq, Show, std.Json)
+priv struct HlsRecord {
+    /// The playlist's segments, as `HlsTrack.fingerprint` sums them up.
+    playlist: str,
+    /// Segments in the file, and where the last one starts and ends.
+    done: u64,
+    last: u64,
+    length: u64,
+    /// The length of the init section the file starts with, if any.
+    init: u64,
+    /// The clock as it stood before the last segment.
+    clock: HlsMark,
+    contents: Option<HlsContents>,
+}
+
+/// One task owns it. Every `open` ends in one `close`.
+priv struct HlsStore {
+    fd: std.os.Fd,
+    path: str,
+    /// Without a record (another save holds it) the file is a temporary one.
+    record: Option<str>,
+    state: HlsRecord,
+    /// The state after the last segment, which a later save can check. An init section that came
+    /// after it isn't one.
+    resume_at: Option<HlsRecord>,
+    clock: HlsClock,
+    /// The length of the file a resumed save must match before it goes on.
+    unverified: Option<u64>,
+    /// How many segments the record on disk covers.
+    recorded: u64,
+}
+
+/// What became of a segment handed to a store.
+@derive(Eq, Show, Copy)
+priv enum HlsKept {
+    Written,
+    /// It differs from the one an earlier save recorded: the file belongs to a stream that is no
+    /// longer there.
+    Changed,
+}
+
+/// The file for `name` in `directory`, carrying on from an earlier save of the same `playlist` when
+/// there is one.
+priv fn hls_store_open(directory: str, name: str, playlist: str, clock: HlsClock) -> HlsStore needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    try { std.sys.Fs.make_dir_all(directory)? } catch { e => fail storage_error(e) }
+    clear_abandoned(directory)
+    let base = "$directory/$HLS_STREAM$name"
+    let path = "$base.part"
+    let record: Option<str> = .Some("$base.json")
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { e => fail storage_error(e) }
+    let ours = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !ours {
+        // Another save of this stream into this folder is under way.
+        std.sys.Fs.close_quiet(move fd)
+        let (pid, seed) = std.sys.Fs.temp_seed("pawket")
+        path = "$directory/.pawket-part-$pid-$seed"
+        record = .None
+        fd = try { std.sys.Fs.open(path, .ReadWriteCreateNew)? } catch { e => fail storage_error(e) }
+    }
+    let empty = HlsRecord { playlist: playlist.clone(), done: 0, last: 0, length: 0, init: 0, clock: HlsMark {}, contents: .None }
+    let store = HlsStore {
+        fd: move fd, path, record: record.clone(), state: empty, resume_at: .None, clock: clock.clone(), unverified: .None,
+        recorded: 0,
+    }
+    if record is .Some(place) {
+        try { store.begin(place)? } catch { e => {
+            hls_store_close(move store, false)
+            fail e
+        } }
+    }
+    move store
+}
+
+/// Steps back to before the last recorded segment, to check it, or empties the file.
+priv fn HlsStore.begin(mut s: HlsStore, record: str) needs { std.sys.Fs } fails { PawketError } {
+    let length = try { std.sys.Fs.size(s.fd)? } catch { e => fail storage_error(e) }
+    let known = hls_read_record(record)
+    if known is .Some(k) && k.playlist == s.state.playlist && k.done > 0 && k.init <= k.last && k.last < k.length && k.length <= length {
+        let init: Option<Vec<u8>> = .None
+        if k.init > 0 { init = .Some(hls_read_at(s.fd, 0, k.init)?) }
+        hls_clock_restore(mut s.clock, k.clock, init)
+        s.unverified = .Some(k.length)
+        s.state = HlsRecord {
+            playlist: k.playlist.clone(), done: k.done - 1, last: k.last, length: k.last, init: k.init,
+            clock: k.clock.clone(), contents: k.contents,
+        }
+        return
+    }
+    try { std.sys.Fs.truncate(s.fd, 0)? } catch { e => fail storage_error(e) }
+}
+
+priv fn hls_read_record(path: str) -> Option<HlsRecord> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_regular_bounded(path, HLS_RECORD_LIMIT) ?? return .None
+    let record = std.json.decode_bytes<HlsRecord>(text.view_of()) ?? return .None
+    .Some(record)
+}
+
+/// The segment to fetch next.
+priv fn hls_store_next(s: HlsStore) -> u64 { s.state.done }
+
+/// Bytes in the file.
+priv fn hls_store_length(s: HlsStore) -> u64 { s.state.length }
+
+/// Where to put the joined file: one name per stream, so that a save that was killed leaves one file
+/// at most, which the next replaces.
+priv fn hls_store_joined(s: HlsStore) -> Option<str> {
+    if s.record is .None { return .None }
+    .Some("${s.path[0..s.path.len() - 5]}.joined")
+}
+
+/// Adds the next segment, or an init section.
+priv fn hls_store_add(mut s: HlsStore, mut shifts: HlsShifts, move piece: Vec<u8>, is_init: bool, run: u64) -> HlsKept
+    needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let data = move piece
+    let before = s.clock.mark.clone()
+    if is_init {
+        if hls_container(data) is .None { fail PawketError.NotMedia }
+        if !hls_clock_init(mut s.clock, data)? { data.clear() }
+    } else {
+        hls_clock_place(mut s.clock, mut shifts, run, mut data)?
+        // The init section says what the first segment holds.
+        let init: Option<Vec<u8>> = .None
+        if s.state.contents is .None && s.state.init > 0 { init = .Some(hls_read_at(s.fd, 0, s.state.init)?) }
+        let contents = hls_contents_of(data, init)?
+        if s.state.contents is .Some(known) {
+            if known.container != contents.container { fail PawketError.Unsupported }
+        } else { s.state.contents = .Some(contents) }
+    }
+    if s.unverified is .Some(recorded) {
+        s.unverified = .None
+        if s.state.length + data.len() != recorded { return .Changed }
+        if data.len() > 0 && hls_read_at(s.fd, s.state.length, data.len())? != data { return .Changed }
+        try { std.sys.Fs.truncate(s.fd, recorded)? } catch { e => fail storage_error(e) }
+    } else {
+        hls_write_at(s.fd, s.state.length, data)?
+    }
+    if is_init && s.state.length == 0 { s.state.init = data.len() }
+    s.state.last = s.state.length
+    s.state.length += data.len()
+    s.state.done += 1
+    s.state.clock = before
+    if !is_init { s.resume_at = .Some(s.state.clone()) }
+    .Written
+}
+
+/// Records what is done. A failure only means less to carry on from.
+priv fn HlsStore.checkpoint(mut s: HlsStore) needs { std.sys.Fs } {
+    let record = s.record.clone() ?? return
+    let state = s.resume_at.clone() ?? return
+    if try { hls_write_record(s.fd, record, state)?; true } catch { _ => false } { s.recorded = state.done }
+}
+
+/// With `keep`, the save stopped before the end and trying again can help: the file stays for next
+/// time. Otherwise it goes.
+priv fn hls_store_close(move s: HlsStore, keep: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if keep && s.record is .Some(_) {
+        // A file nothing was added to keeps the record it came with.
+        if s.resume_at is .Some(state) && state.done != s.recorded { s.checkpoint() }
+    } else {
+        std.sys.Fs.remove(s.path) ?? ()
+        if s.record is .Some(record) { std.sys.Fs.remove(record) ?? () }
+    }
+    let HlsStore { fd, .. } = move s
+    // Closing the file isn't enough: a program started at this moment has a copy of it for an
+    // instant, and the lock would last as long.
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The segments reach the disk before the record that counts them. On macOS `Ordered` is a barrier:
+/// a full flush also empties the drive's own cache, which can take a tenth of a second.
+priv fn hls_write_record(fd: std.os.Fd, path: str, state: HlsRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, .Ordered)?
+    let new = "${path[0..path.len() - 5]}.new"
+    let text: Vec<u8> = []
+    text.push_str(std.json.encode(state))
+    // `Fs.write` would flush the file and its folder too, and hold up everything else on the disk.
+    // A record that a power cut spoils only means starting over.
+    hls_write_plain(new, text)?
+    std.sys.Fs.rename(new, path)?
+}
+
+priv fn hls_write_plain(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn hls_read_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { PawketError } {
+    try { std.sys.Fs.read_exact_at(fd, at, len)? } catch { e => fail storage_error(e) }
+}
+
+priv fn hls_write_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { PawketError } {
+    let done: u64 = 0
+    while done < data.len() {
+        let wrote = try { std.sys.Fs.write_at(fd, at + done, data[done..])? } catch { e => fail storage_error(e) }
+        if wrote == 0 { fail PawketError.Storage { why: "nothing more could be written" } }
+        done += wrote
+    }
+}
+
+/// Removes every resume file whose name starts with `tag` in `directory`.
+priv fn hls_discard_files(directory: str, tag: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) ?? return
+    for entry in entries {
+        if entry.name.starts_with("$HLS_STREAM$tag") { std.sys.Fs.remove("$directory/${entry.name}") ?? () }
+    }
+}
+
+priv fn hls_test_ts(at: i64, body: [u8]) -> Vec<u8> {
+    hls_test_joined([hls_test_packet(256, 0xe0, at, .None, body), hls_test_packet(256, 0xe0, at + 3_000, .None, body)])
+}
+
+priv fn hls_test_open(directory: str, playlist: str) -> HlsStore needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    hls_store_open(directory, "tag-video", playlist, HlsClock { active: true, follows: false })?
+}
+
+priv fn hls_test_files(directory: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(directory) ?? [] { names.push(entry.name.clone()) }
+    names.sort()
+    names
+}
+
+priv fn hls_test_held(s: HlsStore) -> Vec<u8> needs { std.sys.Fs } { hls_read_at(s.fd, 0, hls_store_length(s)) ?? [] }
+
+/// Adds `[(run, time)]` to a store, all with the same body.
+priv fn hls_test_fill(mut s: HlsStore, mut shifts: HlsShifts, parts: [(u64, i64)], body: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    for (run, at) in parts { assert hls_test_adds(mut s, mut shifts, hls_test_ts(at, body), run) == .Some(HlsKept.Written) }
+}
+
+priv fn hls_test_adds(mut s: HlsStore, mut shifts: HlsShifts, move data: Vec<u8>, run: u64) -> Option<HlsKept> needs { std.sys.Fs, std.sys.Clock } {
+    let kept = hls_store_add(mut s, mut shifts, move data, false, run) ?? return .None
+    .Some(kept)
+}
+
+test "hls store: a stopped save carries on after checking its last segment" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // The second run starts back at zero, so the clock matters too.
+        let parts: Vec<(u64, i64)> = [(0, 90_000), (0, 96_000), (1, 0), (1, 6_000)]
+        let whole = hls_test_open(at, "one")?
+        let shifts = HlsShifts {}
+        hls_test_fill(mut whole, mut shifts, parts, "new")
+        let expected = hls_test_held(whole)
+        hls_store_close(move whole, false)
+        assert hls_test_files(at).len() == 0
+        for stop in 1..parts.len() {
+            let first = hls_test_open(at, "one")?
+            let before = HlsShifts {}
+            hls_test_fill(mut first, mut before, parts[0..stop], "new")
+            hls_store_close(move first, true)
+            let second = hls_test_open(at, "one")?
+            // The last one is fetched again.
+            assert hls_store_next(second) == stop - 1
+            let after = HlsShifts {}
+            hls_test_fill(mut second, mut after, parts[stop - 1..], "new")
+            assert hls_test_held(second) == expected
+            hls_store_close(move second, false)
+        }
+    }
+}
+
+test "hls store: the record is the rust version's" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = hls_test_open(dir.path(), "one")?
+        let shifts = HlsShifts {}
+        hls_test_fill(mut store, mut shifts, [(0, 0), (0, 6_000)], "new")
+        hls_store_close(move store, true)
+        assert hls_test_files(dir.path()) == [".pawket-stream-tag-video.json", ".pawket-stream-tag-video.part"]
+        let text = std.sys.Fs.read_text("${dir.path()}/.pawket-stream-tag-video.json")?
+        assert text == ("{\"playlist\":\"one\",\"done\":2,\"last\":376,\"length\":752,\"init\":0,\"clock\":{\"shifts\":[0.0],\"end\":0.06666666666666667},\"contents\":{\"container\":\"Ts\",\"video\":true,\"mp3\":false}}")
+    }
+}
+
+/// Counts what makes everyone wait for the disk. `Fs.write` flushes its file and the folder.
+priv layer HlsCountedFs(move flushes: std.sync.Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        flushes.with_mutex { mut n => { n += 1 } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        flushes.with_mutex { mut n => { n += 2 } }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "hls store: noting progress flushes once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let flushes = std.sync.Shared.new(Mutex.new(0u64))
+        defer std.sync.Shared.release_mutex<u64>(move flushes)
+        provide { HlsCountedFs(flushes.share()) } {
+            let store = hls_test_open(dir.path(), "one")?
+            let shifts = HlsShifts {}
+            hls_test_fill(mut store, mut shifts, [(0, 0)], "new")
+            assert flushes.with_mutex { n => n } == 0
+            store.checkpoint()
+            assert store.recorded == 1
+            assert flushes.with_mutex { n => n } == 1
+            hls_store_close(move store, false)
+        }
+    }
+}
+
+test "hls store: a program started meanwhile does not hold the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let first = hls_test_open(at, "one")?
+        let shifts = HlsShifts {}
+        hls_test_fill(mut first, mut shifts, [(0, 0), (0, 6_000)], "new")
+        // What a new process has until it runs its own program. On macOS, opening `/dev/fd/N` copies
+        // descriptor N, lock and all.
+        let copied = try std.sys.Fs.open("/dev/fd/${first.fd.borrow().raw_fd()}", .ReadWrite)
+        hls_store_close(move first, true)
+        let inherited = (move copied)?
+        defer std.sys.Fs.close_quiet(move inherited)
+        let again = hls_test_open(at, "one")?
+        assert hls_store_next(again) == 1
+        hls_store_close(move again, false)
+    }
+}
+
+test "hls store: a stream that changed starts over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let old = hls_test_open(at, "one")?
+        let shifts = HlsShifts {}
+        hls_test_fill(mut old, mut shifts, [(0, 0), (0, 6_000)], "old")
+        hls_store_close(move old, true)
+        let new = hls_test_open(at, "one")?
+        assert hls_store_next(new) == 1
+        let length = hls_store_length(new)
+        assert hls_test_adds(mut new, mut shifts, hls_test_ts(6_000, "new"), 0) == .Some(HlsKept.Changed)
+        // Nothing of the old file counts as saved past the check.
+        assert hls_store_length(new) == length
+        hls_store_close(move new, false)
+        let again = hls_test_open(at, "one")?
+        assert hls_store_next(again) == 0
+        let fresh = HlsShifts {}
+        hls_test_fill(mut again, mut fresh, [(0, 0), (0, 6_000)], "new")
+        assert hls_test_held(again) == hls_test_joined([hls_test_ts(0, "new"), hls_test_ts(6_000, "new")])
+        hls_store_close(move again, false)
+    }
+}
+
+priv fn hls_test_save_old(at: str) needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let store = hls_test_open(at, "one")?
+    let shifts = HlsShifts {}
+    hls_test_fill(mut store, mut shifts, [(0, 0), (0, 6_000)], "old")
+    hls_store_close(move store, true)
+}
+
+/// Where a store for `playlist` would start.
+priv fn hls_test_next(at: str, playlist: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let store = hls_test_open(at, playlist)?
+    let next = hls_store_next(store)
+    hls_store_close(move store, false)
+    next
+}
+
+test "hls store: another playlist a short file or a broken record starts over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let part = "$at/.pawket-stream-tag-video.part"
+        hls_test_save_old(at)?
+        assert hls_test_next(at, "two")? == 0
+        hls_test_save_old(at)?
+        let short = std.sys.Fs.read(part)?
+        short.truncate(200)
+        std.sys.Fs.write(part, short)?
+        assert hls_test_next(at, "one")? == 0
+        hls_test_save_old(at)?
+        std.sys.Fs.write("$at/.pawket-stream-tag-video.json", b"{")?
+        let store = hls_test_open(at, "one")?
+        assert hls_store_next(store) == 0
+        assert (std.sys.Fs.read(part) ?? b"unread").len() == 0
+        hls_store_close(move store, false)
+    }
+}
+
+/// Two saves of one stream at once, in `at`.
+priv fn hls_test_two(at: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { PawketError } {
+    let first = hls_test_open(at, "one")?
+    let second = try { hls_test_open(at, "one")? } catch { e => {
+        hls_store_close(move first, false)
+        fail e
+    } }
+    let shifts = HlsShifts {}
+    hls_test_fill(mut first, mut shifts, [(0, 0)], "first")
+    let others = HlsShifts {}
+    hls_test_fill(mut second, mut others, [(0, 0)], "other")
+    let apart = hls_test_held(first) == hls_test_ts(0, "first") && hls_test_held(second) == hls_test_ts(0, "other")
+    hls_store_close(move second, true)
+    hls_store_close(move first, false)
+    apart
+}
+
+test "hls store: two saves of one stream do not share a file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert hls_test_two(dir.path())?
+        assert hls_test_files(dir.path()).len() == 0
+    }
+}
+
+test "hls store: a segment of another kind is refused" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = hls_test_open(dir.path(), "one")?
+        let shifts = HlsShifts {}
+        hls_test_fill(mut store, mut shifts, [(0, 0)], "ts")
+        let page: Vec<u8> = b"<!DOCTYPE html><title>Sign in</title>"
+        assert hls_test_adds(mut store, mut shifts, move page, 0) is .None
+        hls_store_close(move store, false)
+        assert hls_test_files(dir.path()).len() == 0
+    }
+}
+
+test "hls store: files nobody touched for a day are cleared" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - 172_800_000_000_000 } }
+        for name in [".pawket-part-1", ".pawket-stream-x.part", "mine.mp4"] {
+            std.sys.Fs.write("$at/$name", b"x")?
+            std.sys.Fs.set_times("$at/$name", old, old)?
+        }
+        std.sys.Fs.write("$at/.pawket-part-2", b"x")?
+        clear_abandoned(at)
+        assert hls_test_files(at) == [".pawket-part-2", "mine.mp4"]
+    }
+}
