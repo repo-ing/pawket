@@ -130,7 +130,7 @@ impl Stats {
     fn mean_seconds(self, now: u64) -> Option<f64> {
         let stats = self.decayed(now);
         let attempts = stats.ok + stats.failed;
-        (attempts > 0.0).then(|| stats.seconds / attempts)
+        (attempts > 0.0).then_some(stats.seconds / attempts)
     }
 
     /// Values read from a file can be anything; keep them meaningful.
