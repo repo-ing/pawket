@@ -62,10 +62,11 @@ case "$(uname -s)-$(uname -m)" in
 esac
 # The program for M chips needs macOS 15. Older systems get their own build.
 if [ "$platform" = macos-arm64 ]; then
-  macos=$(sw_vers -productVersion 2>/dev/null) || macos=''
-  case "${macos%%.*}" in
+  system=$(sw_vers -productVersion 2>/dev/null) || system=''
+  system=${system%%.*}
+  case "$system" in
     '' | *[!0-9]*) ;;
-    *) [ "${macos%%.*}" -ge 15 ] || platform=macos-arm64-older ;;
+    *) [ "$system" -ge 15 ] || platform=macos-arm64-older ;;
   esac
 fi
 need unzip

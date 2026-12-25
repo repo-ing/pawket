@@ -106,7 +106,12 @@ priv fn fake_route(site: str, index: u64) -> (i64, str) {
 priv layer FakeRoutes: RouteAsker needs { std.sys.Clock } {
     fn ask(_e: Engine, plan: RoutePlan, index: u64, stop: Progress) -> RouteAnswer {
         let (delay, title) = fake_route(plan.site, index)
-        for _ in 0..delay / 5 { if stop.stopped() { return RouteAnswer.Declined }; std.sys.Clock.sleep(std.time.millis(5)) }
+        // By the clock, not by counting naps: a busy computer makes each nap several times longer.
+        let t0 = std.sys.Clock.now()
+        while (std.sys.Clock.now() - t0) / 1_000_000 < delay.to_u64() {
+            if stop.stopped() { return RouteAnswer.Declined }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
         if title.len == 0 { RouteAnswer.Declined } else { RouteAnswer.Media { info: MediaInfo { source_url: "", title } } }
     }
 }
