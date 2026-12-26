@@ -352,9 +352,16 @@ async function bigText(browser, base) {
       assert.ok(skip <= 0, `the link for keyboards stays out of sight at ${percent}%`);
     };
     await reachable();
+    // What Safari's own bars leave of a small phone.
+    const seen = async button => {
+      const box = await page.locator(button).boundingBox();
+      assert.ok(box.y + box.height <= (percent > 160 ? 460 : 540), `${button} is on the screen at ${percent}%, not at ${box.y + box.height}`);
+    };
+    await seen('#step-go');
     await page.tap('#step-go');
     await step(page, 'choose');
     await reachable();
+    await seen('#save-video');
     await page.tap('#save-video');
     await step(page, 'getting');
     await reachable();

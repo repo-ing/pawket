@@ -412,7 +412,7 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 [data-surface="phone"] main { padding: 0 20px; }
 [data-surface="phone"] .site-header { position: relative; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 [data-surface="phone"] .header-inner { gap: 12px; padding: 0 20px; }
-[data-surface="phone"]:not([data-text="big"]) .brand-by { display: inline-flex; }
+[data-surface="phone"]:not([data-text="big"], [data-text="huge"]) .brand-by { display: inline-flex; }
 .step-count { margin-left: auto; color: var(--text-2); font-size: 0.9375rem; white-space: nowrap; }
 /* The line under the header fills up with the steps. */
 [data-surface="phone"] .site-header::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 3px; background: var(--accent); transform: scaleX(0.3333); transform-origin: left; transition: transform 0.4s ease-out; }
@@ -466,6 +466,23 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 [data-offer] .console > .mascot { width: 6rem; height: 6rem; }
 [data-surface="phone"] .status-message { margin: 14px auto 0; padding: 0; border: 0; max-width: 34ch; text-align: center; font-size: 1rem; line-height: 1.5; }
 [data-surface="phone"] .status-message:is([data-state="busy"], [data-state="success"]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+[data-text="big"] .hero { padding-top: 12px; }
+[data-text="big"][data-surface="phone"] .console > .mascot { width: min(5rem, 10vh); height: min(5rem, 10vh); }
+[data-text="big"][data-surface="phone"] .input-shell { margin-top: 14px; }
+/* Text made this big leaves no room for much else: what to press has to be on
+   the screen, above Safari's own bar. */
+[data-text="huge"] .header-inner { height: 2.5rem; }
+[data-text="huge"] .hero { min-height: calc(100svh - 2.5rem - 1px); padding: 0 0 8px; }
+[data-text="huge"] h1 { margin-top: 12px; font-size: min(2rem, 10vw); }
+[data-text="huge"] .console > .mascot { width: 3rem; height: 3rem; margin-top: 12px; }
+[data-text="huge"]:is([data-step="paste"], [data-step="choose"]) .console > .mascot { display: none; }
+[data-text="huge"] .input-shell { margin-top: 12px; padding: 2px; }
+[data-text="huge"][data-surface="phone"] #url-input { height: 2.25rem; }
+[data-text="huge"] .step-actions, [data-text="huge"][data-step="paste"] .step-actions { padding-top: 12px; }
+[data-text="huge"] .easy-button { min-height: 3rem; }
+[data-text="huge"][data-step="paste"] .step-help { order: 1; margin-top: 16px; }
+[data-text="huge"][data-step="paste"] .step-folds { order: 2; }
 
 /* What to press, at the bottom */
 [data-surface="phone"] #jobs, [data-surface="phone"] #media-title { display: none; }

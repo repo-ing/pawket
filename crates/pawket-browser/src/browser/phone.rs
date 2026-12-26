@@ -241,7 +241,20 @@ fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
     let connection = state.borrow().connection.clone();
     let state = state.clone();
     spawn_local(async move {
-        let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await else {
+        // A phone on slow Wi-Fi may need more than one try.
+        let mut answer = None;
+        for wait in [0, 1_000, 3_000, 10_000, 30_000] {
+            super::sleep_ms(wait).await;
+            match request_json(&connection, "/v1/phone", None, 8_000).await {
+                Ok(value) => {
+                    answer = Some(value);
+                    break;
+                }
+                Err(error) if error.pairing => return,
+                Err(_) => {}
+            }
+        }
+        let Some(value) = answer else {
             return;
         };
         let link: Link = serde_json::from_value(value).unwrap_or_default();
@@ -295,7 +308,12 @@ fn fit_text() -> Result<(), JsValue> {
     // than double, a button's words no longer fit across.
     let scale = (size.unwrap_or(USUAL) / USUAL).clamp(1.0, 2.0);
     // The header has no room for every word then.
-    root.set_attribute("data-text", if scale > 1.3 { "big" } else { "usual" })?;
+    let name = match scale {
+        it if it > 1.6 => "huge",
+        it if it > 1.3 => "big",
+        _ => "usual",
+    };
+    root.set_attribute("data-text", name)?;
     root.style()
         .set_property("font-size", &format!("{}%", (scale * 100.0).round()))
 }

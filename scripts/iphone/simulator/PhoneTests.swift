@@ -333,8 +333,11 @@ final class PhoneTests: XCTestCase {
             tree(safari, "safari")
             let more = any(safari, "More", "MoreMenuButton", "PageFormatMenuButton", "Page Menu", "Page menu")
             try need(more, "Safari's menu", 5)
-            more.tap()
-            sleep(1)
+            // A video on the page takes the first tap for its own buttons.
+            for _ in 0 ..< 3 where !direct.exists {
+                more.tap()
+                sleep(2)
+            }
             shot("menu")
             tree(safari, "menu")
         }
