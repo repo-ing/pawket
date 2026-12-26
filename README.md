@@ -188,7 +188,7 @@ This is in `main` now, but not in the downloads above, which are 0.6.0. To try i
 
 - **A simpler page.** Paste a link and press **Save video** or **Save song**. When it’s done, press **Play** or **Show me**. It follows your computer’s light or dark setting and works with the keyboard alone.
 - **Folders.** Save into a folder by name, or write it out: “save this playlist example.com/mix to my gym folder”. On a Mac or Windows PC, **Add to Apple Music** adds a folder’s songs to your library. [How folders work](docs/GUIDE.md#everyday-shortcuts)
-- **On your phone.** Scan a code on your computer’s Pawket page, and your phone saves through the computer over your Wi-Fi. An iPhone can also get Pawket in its Share menu. The phone’s page takes one step at a time, follows the iPhone’s text size, and speaks Spanish and Portuguese too. [How to set it up](docs/GUIDE.md#on-your-phone)
+- **On your phone.** Scan a code on your computer’s Pawket page, and your phone saves through the computer over your Wi-Fi. An iPhone can also get Pawket in its Share menu. Turn on **Always ready for my phone** and you can just leave the computer on. The phone’s page takes one step at a time, follows the iPhone’s text size, and speaks Spanish and Portuguese too. [How to set it up](docs/GUIDE.md#on-your-phone)
 - **An Android app,** for saving with no computer at all: **Share**, **Pawket**, **Save video** or **Save song**. It works on Android 10 and 14 emulators, and still has to be tried on a real phone. [About the app](android/README.md)
 - **Captions.** They go inside saved videos when the site has them. [Which ones](docs/GUIDE.md#captions-inside-videos)
 

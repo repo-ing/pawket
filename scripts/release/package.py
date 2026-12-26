@@ -33,6 +33,8 @@ def main():
     launcher = "start-pawket.cmd" if windows else "start-pawket.sh"
     with ZipFile(args.output, "w") as archive:
         add_file(archive, args.binary, "pawket.exe" if windows else "pawket", 0o755)
+        if windows:
+            add_file(archive, args.binary.with_name("pawket-quiet.exe"), "pawket-quiet.exe", 0o755)
         add_file(archive, ROOT / "scripts/release" / launcher, LAUNCHERS[args.platform], 0o755)
         add_file(archive, ROOT / "scripts/release/START.md", "START.md")
         add_file(archive, ROOT / "LICENSE", "LICENSE")

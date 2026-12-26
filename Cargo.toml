@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pawket-core", "crates/pawket", "crates/pawket-browser", "crates/xtask"]
+members = ["crates/pawket-core", "crates/pawket", "crates/pawket-browser", "crates/pawket-quiet", "crates/xtask"]
 default-members = ["crates/pawket-core", "crates/pawket"]
 resolver = "2"
 
