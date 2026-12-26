@@ -28,6 +28,8 @@ const FILE: &str = "data-file";
 const HAND_OVER_MS: i32 = 500;
 /// A phone that wakes up drops its first question to the computer.
 const PATIENCE: u32 = 2;
+/// How long after the shortcut got a video this page still asks about it.
+const JUST_SENT_MS: f64 = 10.0 * 60.0 * 1_000.0;
 
 /// A file this phone asked for and isn't done with.
 #[derive(Clone, Serialize, Deserialize)]
@@ -36,6 +38,9 @@ struct Mine {
     title: String,
     #[serde(default)]
     is_taken: bool,
+    /// When the shortcut got it. The phone may drop this page meanwhile.
+    #[serde(default)]
+    sent_at: f64,
 }
 
 #[derive(Default)]
@@ -133,6 +138,7 @@ pub(super) fn began(state: &Shared, ids: Vec<String>) {
                 id,
                 title: title.clone(),
                 is_taken: false,
+                sent_at: 0.0,
             })
             .collect();
         remember(&now.steps.mine);
@@ -341,10 +347,14 @@ fn pressed(state: &Shared, event: &web_sys::Event) {
             let mut now = state.borrow_mut();
             for mine in now.steps.mine.iter_mut().filter(|mine| mine.id == id) {
                 mine.is_taken = true;
+                mine.sent_at = match shortcut {
+                    Some(Shortcut::Used) => js_sys::Date::now(),
+                    _ => 0.0,
+                };
             }
             // Next time, the page starts fresh.
             let left: Vec<Mine> = now.steps.mine.clone();
-            let is_done = left.iter().all(|mine| mine.is_taken);
+            let is_done = left.iter().all(|mine| mine.is_taken && mine.sent_at == 0.0);
             remember(if is_done { &[] } else { &left });
         }
         show(&state);
@@ -397,6 +407,7 @@ fn situation(state: &State) -> Situation {
         // Without the code it couldn't reach the computer.
         shortcut: match steps.code {
             Some(_) => steps.shortcut,
+            None if steps.mine.iter().any(|mine| mine.sent_at > 0.0) => steps.shortcut,
             None => Shortcut::None,
         },
     }
@@ -682,12 +693,15 @@ pub(super) fn refuse(field: &HtmlInputElement) {
 // ---- memory, so that a phone that dropped the page finds its save again
 
 fn remembered() -> Vec<Mine> {
-    window()
+    let mut mine: Vec<Mine> = window()
         .ok()
         .and_then(|window| window.local_storage().ok().flatten())
         .and_then(|storage| storage.get_item(STORE).ok().flatten())
         .and_then(|saved| serde_json::from_str(&saved).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let now = js_sys::Date::now();
+    mine.retain(|mine| mine.sent_at == 0.0 || now - mine.sent_at < JUST_SENT_MS);
+    mine
 }
 
 fn remember(mine: &[Mine]) {

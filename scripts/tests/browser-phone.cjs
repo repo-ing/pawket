@@ -316,6 +316,18 @@ async function quickly(browser, base) {
   assert.equal(await title(page), 'Look in your Photos');
   assert.deepEqual(engine.taken, ['a-clip.mp4'], 'not to Files as well');
 
+  // The phone may drop the page while Shortcuts is open.
+  await page.reload();
+  await step(page, 'find');
+  assert.equal(await title(page), 'Look in your Photos');
+  const saves = await page.evaluate(() => localStorage.getItem('pawket.saves.v1'));
+  await page.evaluate(() => localStorage.setItem('pawket.saves.v1', localStorage.getItem('pawket.saves.v1').replace(/"sent_at":[0-9.]+/, '"sent_at":1')));
+  await page.reload();
+  await step(page, 'paste');
+  await page.evaluate(saves => localStorage.setItem('pawket.saves.v1', saves), saves);
+  await page.reload();
+  await step(page, 'find');
+
   // It wasn't there: the file itself, and the shortcut is offered again.
   assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4');
   await page.tap('#take');
