@@ -1119,6 +1119,7 @@ esac
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires PAWKET_TEST_YTDLP, PAWKET_TEST_FFMPEG and direct HTTPS access"]
     async fn a_video_comes_with_its_captions_inside() {

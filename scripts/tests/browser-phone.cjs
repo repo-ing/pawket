@@ -306,6 +306,8 @@ async function bigText(browser, base) {
     const { page, engine, close } = await open(browser, base, { phone: true, width: 320, height: 568, hash: `#k=${key}`, agent: iPhone, clipboard: LINK, textSize });
     assert.equal(await page.evaluate(() => document.documentElement.style.fontSize), `${percent}%`);
     const reachable = async () => {
+      // The arrow sticks out a little while it turns.
+      await page.evaluate(() => Promise.all([...document.querySelectorAll('.chevron')].flatMap(it => it.getAnimations()).map(it => it.finished)));
       assert.ok(await fits(page), `fits across at ${percent}%`);
       const cut = await page.evaluate(() => [...document.querySelectorAll('button, a, p, h1, li, summary, label')]
         .filter(it => it.checkVisibility() && !it.classList.contains('visually-hidden') && !it.classList.contains('skip-link') && it.scrollWidth > it.clientWidth + 1 && getComputedStyle(it).display !== 'inline')
@@ -369,8 +371,10 @@ async function languages(browser, base) {
     await look();
     await page.tap('#save-video');
     await step(page, 'getting');
+    const showsPercent = is => page.waitForFunction(is => document.querySelector('#step-progress').textContent.includes('%') === is, is);
+    await showsPercent(true);
     engine.jobs[0].bytes_total = null;
-    await page.waitForFunction(() => !document.querySelector('#step-progress').textContent.includes('%'));
+    await showsPercent(false);
     await look();
     finish(engine);
     await step(page, 'find');
@@ -401,7 +405,8 @@ async function languages(browser, base) {
   // The same in any language: names, and what a file is.
   const same = /^(Pawket|repo\.ing|MP3.*|\d+ kbps|(Video|Audio)( \d+)?|Downloads|Cancelar?)$/;
   for (const { steps, lang } of others) {
-    assert.deepEqual(steps.map(lines => lines.length), english.steps.map(lines => lines.length), `${lang}: all of it is there`);
+    steps.forEach((lines, index) => assert.equal(lines.length, english.steps[index].length,
+      `${lang}: all of it is there: ${JSON.stringify([lines, english.steps[index]])}`));
     const left = steps.flatMap((lines, index) => lines.filter((line, at) => line === english.steps[index][at] && !same.test(line)));
     assert.deepEqual(left, [], `${lang}: still in English`);
   }
@@ -454,7 +459,7 @@ async function mistakes(browser, base) {
   assert.equal(await text(list.page, '#save-song'), 'Save 3 songs');
   await list.page.tap('#save-song');
   await step(list.page, 'many');
-  assert.equal(await list.page.locator('#step-files li').count(), 3);
+  await list.page.waitForFunction(() => document.querySelectorAll('#step-files li').length === 3);
   finish(list.engine, 'three.mp3');
   await list.page.waitForSelector('#step-files a');
   assert.equal(await title(list.page), '1 of 3 ready');
