@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app" translatable="false">Pawket</string>
+    <string name="save_video">Save video</string>
+    <string name="save_song">Save song</string>
+    <string name="step">Step %1$d of 3</string>
+    <string name="done">Done</string>
+    <string name="paste_title">Paste your link</string>
+    <string name="paste_help">In any app, tap Share, then Pawket. Or copy a link and paste it here.</string>
+    <string name="link_goes_here">Your link goes here</string>
+    <string name="paste">Paste</string>
+    <string name="not_a_link">That’s not a link. Go back to the other app, tap Share, then Copy link.</string>
+    <string name="choose_title">Video or song?</string>
+    <string name="other_link">Use a different link</string>
+    <string name="getting_title">Getting it ready</string>
+    <string name="getting_help">You can use your phone meanwhile.</string>
+    <string name="waiting">Waiting its turn</string>
+    <string name="starting">Starting</string>
+    <string name="percent">%1$d%%</string>
+    <string name="almost">Almost done</string>
+    <string name="cancel">Cancel</string>
+    <string name="saved_title">It’s saved</string>
+    <string name="in_gallery">You’ll find it in your gallery.</string>
+    <string name="in_music">You’ll find it in your music apps.</string>
+    <string name="play">Play</string>
+    <string name="something_else">Save something else</string>
+    <string name="no_player">This phone has no app that plays it.</string>
+    <string name="trouble_title">That didn’t work</string>
+    <string name="try_again">Try again</string>
+    <string name="earlier">Earlier saves</string>
+    <string name="saving">Saving</string>
+    <string name="failed">Try again, or try another link.</string>
+    <string name="full">Your phone is full. Make some room, then try again.</string>
+    <string name="nothing">Pawket can’t find a video or a song at that link.</string>
+    <string name="locked">Its site keeps that one locked, so it can’t be saved.</string>
+    <string name="offline">Pawket can’t reach that. Check your internet, then try again.</string>
+    <string name="country">That one can’t be played in your country.</string>
+    <string name="account">That one needs an account, so Pawket can’t get it.</string>
+    <string name="gone">That one isn’t there anymore.</string>
+    <string name="whole_list">That’s a whole list. Share one video or one song from it.</string>
+    <string name="live">That’s still live. Try again when it’s over.</string>
+</resources>

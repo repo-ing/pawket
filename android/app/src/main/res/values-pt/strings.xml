@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="save_video">Salvar vídeo</string>
+    <string name="save_song">Salvar música</string>
+    <string name="step">Passo %1$d de 3</string>
+    <string name="done">Pronto</string>
+    <string name="paste_title">Cole o link</string>
+    <string name="paste_help">Em qualquer app, toque em Compartilhar e depois em Pawket. Ou copie um link e cole aqui.</string>
+    <string name="link_goes_here">O link vai aqui</string>
+    <string name="paste">Colar</string>
+    <string name="not_a_link">Isso não é um link. Volte ao outro app, toque em Compartilhar e depois em Copiar link.</string>
+    <string name="choose_title">Vídeo ou música?</string>
+    <string name="other_link">Usar outro link</string>
+    <string name="getting_title">Preparando</string>
+    <string name="getting_help">Você pode continuar usando o celular.</string>
+    <string name="waiting">Esperando a vez</string>
+    <string name="starting">Começando</string>
+    <string name="percent">%1$d%%</string>
+    <string name="almost">Quase pronto</string>
+    <string name="cancel">Cancelar</string>
+    <string name="saved_title">Está salvo</string>
+    <string name="in_gallery">Está na sua galeria.</string>
+    <string name="in_music">Está nos seus apps de música.</string>
+    <string name="play">Tocar</string>
+    <string name="something_else">Salvar outra coisa</string>
+    <string name="no_player">Este celular não tem um app que toque isso.</string>
+    <string name="trouble_title">Isso não funcionou</string>
+    <string name="try_again">Tentar de novo</string>
+    <string name="earlier">Salvos antes</string>
+    <string name="saving">Salvando</string>
+    <string name="failed">Tente de novo ou use outro link.</string>
+    <string name="full">Seu celular está cheio. Libere espaço e tente de novo.</string>
+    <string name="nothing">O Pawket não encontrou um vídeo nem uma música nesse link.</string>
+    <string name="locked">O site protege esse conteúdo, por isso não dá para salvar.</string>
+    <string name="offline">O Pawket não conseguiu abrir. Confira sua internet e tente de novo.</string>
+    <string name="country">Isso não está disponível no seu país.</string>
+    <string name="account">Isso precisa de uma conta, por isso o Pawket não consegue salvar.</string>
+    <string name="gone">Isso não está mais lá.</string>
+    <string name="whole_list">Isso é uma lista inteira. Compartilhe só um vídeo ou uma música dela.</string>
+    <string name="live">Isso ainda está ao vivo. Tente quando terminar.</string>
+</resources>

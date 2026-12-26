@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="save_video">Guardar vídeo</string>
+    <string name="choose_title">¿Vídeo o canción?</string>
+    <string name="nothing">Pawket no encuentra un vídeo ni una canción en ese enlace.</string>
+    <string name="whole_list">Eso es una lista entera. Comparte un solo vídeo o una sola canción.</string>
+    <string name="live">Eso sigue en directo. Inténtalo cuando termine.</string>
+</resources>
