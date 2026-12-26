@@ -245,6 +245,7 @@ async fn a_phones_key_opens_nothing_else() {
         "/v1/folders",
         "/v1/routes",
         "/v1/capabilities",
+        "/v1/always",
     ] {
         let said = ask(&router, Method::GET, path, &mine, "").await;
         assert_eq!(said.status, StatusCode::NOT_FOUND, "{path}");
@@ -254,6 +255,8 @@ async fn a_phones_key_opens_nothing_else() {
         "/v1/folder/choose",
         "/v1/folders/open",
         "/v1/phone/off",
+        "/v1/always/on",
+        "/v1/always/off",
         "/v1/history/clear",
         "/v1/download",
     ] {

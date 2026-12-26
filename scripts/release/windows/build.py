@@ -17,7 +17,7 @@ import sign
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("engine_zip", type=Path)
 parser.add_argument("output", type=Path)
-parser.add_argument("--sha256", default="0d9cdad7d37c66180648fcb391f4c32c29c52ac67a69153a4de48a2f2db2472b")
+parser.add_argument("--sha256", required=True)
 args = parser.parse_args()
 # Fail on a missing or partial signing setup before any downloads.
 signing = sign.from_env(os.environ)
