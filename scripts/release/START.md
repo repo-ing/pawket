@@ -6,8 +6,10 @@ Extract the entire ZIP, then open the Pawket folder.
 - **Windows:** double-click **Start Pawket.cmd**.
 - **Linux:** run **./start-pawket.sh** from a terminal.
 
-Pawket opens in your browser at <http://127.0.0.1:3987/>. Paste a link, press
-**Find**, pick Video or Audio and the quality, then **Save**. Click **Open** to find the file. Click the folder's name to change where future saves go. Keep the
+Pawket opens in your browser at <http://127.0.0.1:3987/>. Paste a link,
+then press **Save video** or **Save song**. When it's done, press **Play** or
+**Show me**. Other sizes and formats are under **More choices**. To save
+somewhere else, open **More** at the bottom and press **Change**. Keep the
 terminal window open while you use it, and press Ctrl+C there to stop it.
 
 ## More sites and formats
@@ -30,7 +32,8 @@ all options, including `--cookies-from-browser` for videos that need your login.
 1. Start Pawket and open the local page.
 2. In Chrome, open `chrome://extensions`, turn on Developer mode, then choose
    **Load unpacked** and select the bundled `extension` folder.
-3. On the Pawket page, click **Ready** and copy its pairing code.
+3. On the Pawket page, open **More** at the bottom, then **Chrome extension**.
+   Press **Show pairing code**, then **Copy code**.
 4. Open the extension's **Connection** panel, paste the code, and save it.
    Pair again when Pawket restarts.
 

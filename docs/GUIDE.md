@@ -1,5 +1,7 @@
 # Pawket guide
 
+This guide describes the code in `main`. The simpler page, [folders and Apple Music](#everyday-shortcuts), [captions inside videos](#captions-inside-videos) and [saving on your phone](#on-your-phone) come with 0.7.0. The downloads are still 0.6.0, where you press **Find**, choose a format, and press **Save**.
+
 For the Windows installer or Apple silicon Mac app, see [Download Pawket](../README.md#download-pawket). The instructions below cover the portable ZIPs and developer tools.
 
 ## Install
@@ -234,7 +236,7 @@ The repository includes a ready-to-load `extension` directory with the compiled 
 3. Select this project's `extension` folder.
 4. On the local Pawket website, open **More** at the bottom, then **Chrome extension**, press **Show pairing code** and then **Copy code**.
 5. Open the extension, open **Connection**, and save that pairing code.
-6. Open an X post (or another supported page) and click the Pawket icon. The current tab URL is filled in. Inspect, choose a file, and save.
+6. Open an X post (or another supported page) and click the Pawket icon. The link of the current tab is filled in and looked up. Press **Save video** or **Save song**.
 
 The pairing code changes when the native engine restarts. Reload the local Pawket page, copy its new code from the same place, and pair the extension again. When updating, also reload the updated extension at `chrome://extensions`. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. **Alt+Shift+P** opens it on the current tab. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. If the engine itself restarts, unfinished jobs are remembered as **Interrupted** and await an explicit **Retry**. See [Cancel, retry and restart](#cancel-retry-and-restart).
 

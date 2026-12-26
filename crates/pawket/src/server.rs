@@ -46,7 +46,7 @@ const ICON_192: &[u8] = include_bytes!("../../../web/icons/pawket-192.png");
 const ICON_512: &[u8] = include_bytes!("../../../web/icons/pawket-512.png");
 const BOOTSTRAP: &str = include_str!("../../../web/bootstrap.js");
 /// Signed by Apple, so it is kept as it came: scripts/iphone/make_shortcut.py.
-const SHORTCUT: &[u8] = include_bytes!("../../../site/iphone/Pawket.shortcut");
+const SHORTCUT: &[u8] = include_bytes!("../../../assets/iphone/Pawket.shortcut");
 const BROWSER_JS: &str = include_str!("../../../web/pkg/pawket_browser.js");
 const BROWSER_WASM: &[u8] = include_bytes!("../../../web/pkg/pawket_browser_bg.wasm");
 const FILE_TTL: Duration = Duration::from_secs(30 * 60);

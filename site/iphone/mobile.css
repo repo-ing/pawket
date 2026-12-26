@@ -1,6 +1,16 @@
 main { max-width: 38rem; margin: 3rem auto; padding: 0 1.25rem 3rem; }
 h1 { font-size: clamp(2.4rem, 8vw, 4rem); }
-.lede { margin-top: 1rem; }
-.steps { margin: 2rem 0; padding-left: 1.4em; }
-.steps li + li { margin-top: 1rem; }
-main a { text-decoration: underline; text-underline-offset: 3px; }
+form { display: grid; gap: .75rem; margin-top: 2rem; }
+label { font-weight: 600; }
+input, button { box-sizing: border-box; padding: .85rem 1rem; border-radius: .6rem; font: inherit; }
+input { background: #171716; color: white; border: 1px solid #6b6d64; width: 100%; }
+button { background: #d4e0bf; color: #141712; border: 0; font-weight: 650; cursor: pointer; }
+#error:empty { display: none; }
+form { margin: 1.5rem 0; }
+details { margin: .75rem 0; }
+summary { min-height: 44px; padding-block: .5rem; }
+#setup li { margin-block: .75rem; }
+#ready { width: 100%; }
+#share-tip { margin: 1.25rem 0; }
+input[aria-invalid="true"] { border-color: #f0aaa8; }
+main p { margin-top: 1rem; }

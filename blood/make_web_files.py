@@ -18,7 +18,7 @@ FILES = [
     ("WEB_BOOTSTRAP", "bootstrap.js"),
     ("WEB_BROWSER_JS", "pkg/pawket_browser.js"),
     ("WEB_BROWSER_WASM", "pkg/pawket_browser_bg.wasm"),
-    ("WEB_SHORTCUT", "../site/iphone/Pawket.shortcut"),
+    ("WEB_SHORTCUT", "../assets/iphone/Pawket.shortcut"),
 ]
 TEXT = {".html", ".css", ".js", ".webmanifest"}
 

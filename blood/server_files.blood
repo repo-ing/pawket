@@ -286,7 +286,7 @@ test "the page's files inside the program are the ones in the repository" {
         let page = web_page()
         assert page.len() == 9
         for file in page {
-            let folder = if file.address == WEB_SHORTCUT_ADDRESS { "../site/iphone" } else { "../web" }
+            let folder = if file.address == WEB_SHORTCUT_ADDRESS { "../assets/iphone" } else { "../web" }
             std.test.assert_msg(std.sys.Fs.read("$folder${file.address}")? == file.bytes, file.address)
         }
         assert std.sys.Fs.read_text("../web/index.html")? == WEB_INDEX
