@@ -21,11 +21,11 @@ const media = url => ({ source_url: url, title: 'A clip', unsupported: [], forma
 ] });
 
 /** One page with an engine of its own. */
-async function open(browser, base, { phone = false, hash = '', width, agent } = {}) {
+async function open(browser, base, { phone = false, hash = '', on = false, width, agent } = {}) {
   const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height: 844 }, userAgent: agent, isMobile: phone, hasTouch: phone });
   const page = await context.newPage();
   const engine = { errors: [], asked: [], posted: [], jobs: [], key: phone ? key : token, down: false,
-    phone: { on: false }, problem: null, made: 0 };
+    phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0 };
   page.setDefaultTimeout(10_000);
   page.on('pageerror', error => engine.errors.push(error.message));
   await page.route(/\/((v1\/.*)|(health))$/, async route => {
@@ -110,7 +110,13 @@ async function computer(browser, base) {
   assert.equal(await text(page, '#phone-switch'), 'Turn off');
   assert.deepEqual(engine.errors, []);
   await close();
-  return 'turn on, code, new code, turn off, no Wi-Fi';
+
+  // A link straight to this part opens it before the page is ready.
+  const linked = await open(browser, base, { hash: '#phone', on: true });
+  await linked.page.waitForSelector('#phone-qr svg path');
+  assert.equal(await text(linked.page, '#phone-switch'), 'Turn off');
+  await linked.close();
+  return 'turn on, code, new code, turn off, no Wi-Fi, link to it';
 }
 
 async function onPhone(browser, base) {

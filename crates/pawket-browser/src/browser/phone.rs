@@ -84,7 +84,13 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
             let state = state.clone();
             spawn_local(async move { look(&state).await });
         }
-    })
+    })?;
+    // It can be open already: a quick press, or a link to this part.
+    if element("more")?.has_attribute("open") {
+        let state = state.clone();
+        spawn_local(async move { look(&state).await });
+    }
+    Ok(())
 }
 
 async fn look(state: &Shared) {
