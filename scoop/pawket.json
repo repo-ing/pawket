@@ -1,5 +1,5 @@
 {
-    "version": "0.5.0",
+    "version": "0.6.0",
     "description": "Save video and audio from a link as MP4, MP3 and more, on your own computer",
     "homepage": "https://github.com/repo-ing/pawket",
     "license": "MIT",
@@ -10,8 +10,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/repo-ing/pawket/releases/download/v0.5.0/pawket-windows-x64.zip",
-            "hash": "7db9c6d6d2703e5dee4974c5ef6a470176b43f982c19dd960ab820fc7e3e33ea"
+            "url": "https://github.com/repo-ing/pawket/releases/download/v0.6.0/pawket-windows-x64.zip",
+            "hash": "33b8351726284cd08014e11cab4a08afeef6f787eba68bdd00b8ed8dd5811df5"
         }
     },
     "extract_dir": "Pawket",
