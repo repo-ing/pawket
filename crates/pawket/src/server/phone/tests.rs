@@ -351,12 +351,21 @@ async fn a_share_says_how_it_is_doing() {
     let (_directory, state, router, key) = fixture().await;
     let mine = [("x-pawket-token", key.as_str())];
     let run = queued(&state, "busy", SHARE);
+    let since = std::time::Instant::now();
     let said = ask(&router, Method::GET, "/v1/share/busy", &mine, "").await;
     assert_eq!(said.json()["state"], "working");
-    state.jobs.fail(&run, "x", "It is private.").unwrap();
-    let said = ask(&router, Method::GET, "/v1/share/busy", &mine, "")
-        .await
-        .json();
+    assert!(since.elapsed() >= HOLD, "it waits a while");
+    // It says so the moment it is over.
+    let since = std::time::Instant::now();
+    let (said, _) = tokio::join!(
+        ask(&router, Method::GET, "/v1/share/busy", &mine, ""),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            state.jobs.fail(&run, "x", "It is private.").unwrap();
+        }
+    );
+    assert!(since.elapsed() < HOLD, "without waiting any longer");
+    let said = said.json();
     assert_eq!(
         (said["state"].as_str(), said["message"].as_str()),
         (Some("failed"), Some("It is private."))

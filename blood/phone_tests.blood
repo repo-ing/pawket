@@ -242,9 +242,23 @@ test "a share says how it is doing" {
         let key = pt_turn_on(state)?
         let run = state.jobs.enqueue("busy", "Clip", Option.None, PHONE_SHARE, pt_spec())?
         defer JobRun.release(move run)
+        // With enough others waiting, it answers right away.
+        state.phone.holds.acquire(PHONE_HOLDS)
+        let since = std.sys.Clock.now()
         assert pt_with(state, key, "GET", "/v1/share/busy", "").body.contains("\"state\":\"working\"")
-        let _ = state.jobs.fail_run(run, "x", "It is private.")?
-        let failed = pt_with(state, key, "GET", "/v1/share/busy", "").body
+        assert server_waited(since) < 1_000
+        state.phone.holds.release(PHONE_HOLDS)
+        // Otherwise it waits, and says so the moment it is over.
+        let failed = scope {
+            let answer = fork { pt_with(state, key, "GET", "/v1/share/busy", "").body }
+            std.sys.Clock.sleep(std.time.millis(300))
+            let is_failed = try { let _ = state.jobs.fail_run(run, "x", "It is private.")?; true } catch { _ => false }
+            let said = std.tasks.Task.join_ok(move answer)
+            assert is_failed
+            said
+        }
+        assert server_waited(since) >= 300 && server_waited(since) < 3_000
+        assert state.phone.holds.available_permits() == PHONE_HOLDS
         assert failed.contains("\"state\":\"failed\"") && failed.contains("\"message\":\"It is private.\"")
 
         pt_finished(state, "ready", PHONE_SHARE)?

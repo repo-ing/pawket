@@ -27,6 +27,10 @@ const SHARE: &str = "phone-share";
 const LOOK: Duration = Duration::from_secs(5);
 /// How long turning it on waits for the address.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// How long a share's answer waits for the file, so a shortcut hears the
+/// moment it is ready, and how often it looks meanwhile.
+const HOLD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+const HOLD_LOOK: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Setting {
@@ -569,11 +573,20 @@ async fn share(
     }
 }
 
-/// How a share is doing, in as few words as a shortcut can read.
-async fn shared(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+/// How a share is doing, in as few words as a shortcut can read. The answer
+/// comes when it is over, or after a while.
+async fn shared(State(state): State<AppState>, method: Method, Path(id): Path<String>) -> Response {
     prune_files(&state).await;
-    let Some(job) = job_of(&state, SHARE, &id) else {
-        return job_error(StoreError::Missing);
+    let since = Instant::now();
+    let job = loop {
+        let Some(job) = job_of(&state, SHARE, &id) else {
+            return job_error(StoreError::Missing);
+        };
+        let is_over = !matches!(job.status, JobStatus::Queued | JobStatus::Running);
+        if is_over || method != Method::GET || since.elapsed() >= HOLD {
+            break job;
+        }
+        tokio::time::sleep(HOLD_LOOK).await;
     };
     let state = match (job.status, &job.url) {
         (JobStatus::Queued | JobStatus::Running, _) => "working",

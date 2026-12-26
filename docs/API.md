@@ -199,7 +199,7 @@ A phone can use only `/health`, `/v1/inspect`, `/v1/jobs` (its own jobs, with `c
 
 - `GET /v1/phone`: its own address, as above.
 - `POST /v1/share` with `{"url":"…","want":"video"}` or `"song"`: starts the save that **Save video** or **Save song** would. `url` may have other words around the link. Returns `{"id":"…","title":"…"}`.
-- `GET /v1/share/{id}`: `{"state":"working|done|failed","title":"…","bytes_done":5,"bytes_total":10,"url":"/v1/files/…","filename":"clip.mp4","kind":"video","message":null}`. When it is done, `url` is the file, with its real media type.
+- `GET /v1/share/{id}`: `{"state":"working|done|failed","title":"…","bytes_done":5,"bytes_total":10,"url":"/v1/files/…","filename":"clip.mp4","kind":"video","message":null}`. While it is working, the answer waits up to five seconds for it to finish. When it is done, `url` is the file, with its real media type.
 
 Everything else is refused, and nothing a phone saves goes into the computer's Pawket folder. The home network carries it as plain HTTP.
 

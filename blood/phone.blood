@@ -20,6 +20,12 @@ priv const PHONE_LOOK_NS: u64 = 100_000_000
 priv const PHONE_LOOKS_PER_CHECK: u64 = 50
 /// How long turning it on waits for the address.
 priv const PHONE_PATIENCE_MS: u64 = 3_000
+/// How long a share's answer waits for the file, so a shortcut hears the moment it is ready.
+priv const PHONE_HOLD_MS: u64 = 5_000
+/// How often it looks meanwhile.
+priv const PHONE_HOLD_LOOK_NS: u64 = 50_000_000
+/// Answers waiting at the same time. The other half of the workers stay free.
+priv const PHONE_HOLDS: u64 = 4
 priv const PHONE_CANT: str = "Phones can’t do that. Use Pawket on your computer."
 priv const PHONE_SCAN: str = "Scan the code on your computer’s Pawket page again."
 
@@ -43,6 +49,7 @@ pub struct PhoneLink {
     priv address: str,
     /// This computer's name on the network. Empty until it is known.
     priv name: Mutex<str>,
+    priv holds: std.sync.Semaphore,
 }
 
 /// What the computer's own page shows.
@@ -64,7 +71,7 @@ pub fn PhoneLink.load(output: str, address: str) -> PhoneLink needs { std.sys.Fs
         let found = std.json.decode_bytes<PhoneSetting>(std.sys.Fs.read(file)?)?
         if phone_is_key(found.key) { found } else { PhoneSetting { on: false, key: "" } }
     } catch { _ => PhoneSetting { on: false, key: "" } }
-    PhoneLink { file, setting: Mutex.new(setting), place: Mutex.new(Option.None), address: address.clone(), name: Mutex.new("") }
+    PhoneLink { file, setting: Mutex.new(setting), place: Mutex.new(Option.None), address: address.clone(), name: Mutex.new(""), holds: std.sync.Semaphore.new(PHONE_HOLDS) }
 }
 
 pub fn PhoneLink.close(move p: PhoneLink) {
@@ -322,7 +329,7 @@ priv fn phone_route(state: ServerState, request: ServerRequest, progress: Progre
         return phone_act(state, server_decoded(pieces.before)?, pieces.after, progress)?
     }
     if server_one_piece(path, "/v1/share/") is .Some(id) {
-        return if reads { phone_shared(state, server_decoded(id)?)? } else { server_wrong_method("GET, HEAD") }
+        return if reads { phone_shared(state, server_decoded(id)?, request.method == "GET")? } else { server_wrong_method("GET, HEAD") }
     }
     if server_one_piece(path, "/v1/files/") is .Some(id) {
         return if reads { phone_file(state, server_decoded(id)?, request)? } else { server_wrong_method("GET, HEAD") }
@@ -434,10 +441,19 @@ priv struct ShareReport {
     message: Option<str>,
 }
 
-/// How a share is doing, in as few words as a shortcut can read.
-priv fn phone_shared(state: ServerState, id: str) -> ServerReply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ServerRefusal } {
+/// How a share is doing, in as few words as a shortcut can read. With `may_wait`, the answer comes
+/// when it is over, or after a while.
+priv fn phone_shared(state: ServerState, id: str, may_wait: bool) -> ServerReply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ServerRefusal } {
     server_prune_files(state)
     let job = phone_job(state, PHONE_SHARE, id) ?? fail server_job_refusal(StoreError.Missing)
+    if may_wait && state.phone.holds.try_acquire_one() {
+        defer state.phone.holds.release(1)
+        let since = std.sys.Clock.now()
+        while job.status is .Queued | .Running && server_waited(since) < PHONE_HOLD_MS {
+            if state.gate.stopping.wait_timeout(PHONE_HOLD_LOOK_NS) || !state.phone.now().on { break }
+            job = phone_job(state, PHONE_SHARE, id) ?? fail server_job_refusal(StoreError.Missing)
+        }
+    }
     let doing = match job.status {
         .Queued | .Running => "working",
         .Done => if job.url is .Some(_) { "done" } else { "failed" },

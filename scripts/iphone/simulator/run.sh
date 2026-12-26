@@ -38,6 +38,13 @@ sim=$(xcrun simctl list devices available --json | jq -r '
 [ -n "$sim" ] || { echo "No iPhone simulator here"; xcrun simctl list devices available; exit 1; }
 xcrun simctl list devices available | grep "$sim"
 xcrun simctl bootstatus "$sim" -b > "$out/boot.log" 2>&1
+# A new iPhone is busy with itself at first, too busy to show anything.
+for _ in $(seq 20); do
+  sleep 10
+  start=$SECONDS
+  xcrun simctl io "$sim" screenshot "$out/warm.png" > /dev/null 2>&1 && [ $((SECONDS - start)) -lt 3 ] && [ $SECONDS -gt 90 ] && break
+done
+echo "Ready after $SECONDS s"
 xcrun simctl listapps "$sim" | grep -o 'CFBundleIdentifier = "[^"]*"' | sort -u > "$out/apps.txt"
 home=$(xcrun simctl getenv "$sim" HOME)
 
