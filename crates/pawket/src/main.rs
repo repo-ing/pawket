@@ -176,9 +176,16 @@ enum Command {
     Capabilities,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if !cli.no_detect {
+        tools::widen_path();
+    }
+    start(cli)
+}
+
+#[tokio::main]
+async fn start(cli: Cli) -> anyhow::Result<()> {
     let engine = Engine::new()?.with_youtube_preview(cli.youtube_preview);
     let detect = |name: &str| (!cli.no_detect).then(|| tools::find(name)).flatten();
     let mut setup = Vec::new();

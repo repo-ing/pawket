@@ -154,14 +154,14 @@
       <div class="advanced-connection"><label for="api-base">Engine address</label><input id="api-base" value="http://127.0.0.1:3987" type="url"><label for="api-token">Pairing code</label><input id="api-token" type="password" autocomplete="off"><button id="save-connection" type="button" class="secondary-button">Save connection</button></div>
     </section>
       </div></details>
-      <details id="agents"><summary><span>AI agents</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Add Pawket to any AI app that supports MCP. Point it at the Pawket program on your computer, like this:</p><pre><code>{
+      <details id="agents"><summary><span>AI agents</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Pawket works with any AI app that supports MCP. If you use Claude Code, run this in a terminal:</p><pre><code>claude mcp add --scope user pawket -- pawket mcp --output ~/Downloads/Pawket</code></pre><p>For Claude Desktop, Cursor and others, add this to the app’s MCP settings, with the full paths on your computer:</p><pre><code>{
   "mcpServers": {
     "pawket": {
-      "command": "/absolute/path/to/pawket",
-      "args": ["mcp", "--output", "/your/downloads"]
+      "command": "/full/path/to/pawket",
+      "args": ["mcp", "--output", "/full/path/to/Downloads/Pawket"]
     }
   }
-}</code></pre><p>Your agent can then look up a link and save one of the files it finds.</p></div></details>
+}</code></pre><p>In the Mac app, Pawket’s own path is <code>/Applications/Pawket.app/Contents/Helpers/pawket</code>. Then ask your agent for something like “save the audio from this link”. <a href="https://github.com/repo-ing/pawket#for-ai-agents" target="_blank" rel="noopener">More about agents</a></p></div></details>
       <details id="support"><summary><span>What works</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Save public X videos, GIFs and photos, direct media links, and media exposed by ordinary web pages.</p><p><strong>Save video</strong> picks one that plays on any device. <strong>Save song</strong> makes an MP3. For anything else, open <strong>More choices</strong>: video comes with or without sound, and “Plays everywhere” means H.264, which any player opens. Audio comes as the original track, MP3 (320, 192 or 128 kbps), WAV, FLAC or Opus. These choices need FFmpeg, and so do SoundCloud tracks and HLS links (.m3u8); with yt-dlp configured, YouTube, TikTok, Vimeo, playlists and many more sites work too.</p></div></details>
     </section>
     </details>

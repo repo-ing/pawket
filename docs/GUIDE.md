@@ -23,7 +23,7 @@ Both installers check the download against the release's `SHA256SUMS` before ins
 
 Pawket opens at **http://127.0.0.1:3987**. Paste a link, then press **Save video** or **Save song**. Keep the terminal open while you use it.
 
-On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
+On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them by itself (`--no-detect` turns that off).
 
 | | Command |
 | --- | --- |
@@ -242,20 +242,31 @@ The pairing code changes when the native engine restarts. Reload the local Pawke
 
 ## Agent MCP
 
-Pawket uses the official Rust MCP SDK, `rmcp`, and supports local stdio clients. The CLI binary is the MCP server; no separate web server is required for this mode.
+Pawket is a local MCP server: the `pawket` program itself, over stdio. No web server has to be running. [Install Pawket](../README.md#install) first.
 
-Build the native executable, then add this configuration to your MCP client with actual absolute paths:
+**Claude Code** and **Codex:**
+
+```sh
+claude mcp add --scope user pawket -- pawket mcp --output ~/Downloads/Pawket
+codex mcp add pawket -- pawket mcp --output ~/Downloads/Pawket
+```
+
+**Claude Desktop, Cursor and other apps:** add this to the app's MCP settings, with both paths written out in full. `which pawket` prints the first one (`where.exe pawket` on Windows).
 
 ```json
 {
   "mcpServers": {
     "pawket": {
-      "command": "/absolute/path/to/pawket/target/release/pawket",
-      "args": ["mcp", "--output", "/absolute/path/to/downloads"]
+      "command": "/opt/homebrew/bin/pawket",
+      "args": ["mcp", "--output", "/Users/you/Downloads/Pawket"]
     }
   }
 }
 ```
+
+- **With the Mac app** and no command line, use `/Applications/Pawket.app/Contents/Helpers/pawket`. With the Windows installer, use `pawket.exe` in `%LOCALAPPDATA%\Programs\Pawket`. Both come with FFmpeg and yt-dlp.
+- **FFmpeg and yt-dlp:** Pawket looks on PATH, then in its own app, then where Homebrew and pipx put them. That way it finds them even when an app opened from the Dock starts it.
+- **Check it:** ask the agent to call `pawket_capabilities`. `ytdlp_version` says whether YouTube and most other sites work, and `transcoding` whether MP3 does.
 
 | Tool | Purpose |
 | --- | --- |

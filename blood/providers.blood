@@ -1,5 +1,5 @@
-/// Recognises well-known sites that this version does not extract, so people get a clear
-/// "not supported yet" instead of a failure to find files on the page.
+/// Recognises well-known sites Pawket can't open by itself, so people get told what to install,
+/// or that it isn't supported, instead of a failure to find files on the page.
 namespace pawket_blood
 
 /// True when `host` is `domain` or one of its subdomains.
@@ -9,6 +9,41 @@ pub fn providers_host_matches(host: str, domain: str) -> bool {
     while end > 0 && raw[end - 1] == '.' { end -= 1 }
     let plain = std.text.ascii_lower_str(host[0..end].clone())
     plain == domain || plain.ends_with(".$domain")
+}
+
+/// How to get FFmpeg on this system, as the start of a sentence.
+pub fn providers_get_ffmpeg() -> str {
+    match std.os.target() {
+        .MacOs => "Run “brew install ffmpeg” in a terminal",
+        .Windows => "Run “winget install Gyan.FFmpeg” in a terminal",
+        _ => "Install it with your package manager",
+    }
+}
+
+/// The same for everything YouTube and most other sites need.
+priv fn providers_get_ytdlp() -> str {
+    match std.os.target() {
+        .MacOs => "Run “brew install ffmpeg yt-dlp deno” in a terminal",
+        .Windows => "Run “winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno” in a terminal",
+        _ => "Install FFmpeg with your package manager and run “pipx install yt-dlp”",
+    }
+}
+
+priv fn providers_ytdlp_opens(name: str) -> bool { name == "YouTube" || name == "TikTok" }
+
+/// Name of the site this link is on, if Pawket can only open it with yt-dlp.
+pub fn providers_needs_ytdlp(url: std.url.Url) -> Option<str> {
+    let name = providers_unsupported_provider(url)?
+    if providers_ytdlp_opens(name) { Option.Some(name.clone()) } else { Option.None }
+}
+
+/// What to say about a link to `name`, one of the sites below.
+pub fn providers_unsupported_words(name: str) -> str {
+    if providers_ytdlp_opens(name) {
+        "$name links need yt-dlp, which isn’t on this computer. ${providers_get_ytdlp()}, then start Pawket again."
+    } else {
+        "$name links don’t work with Pawket yet. X posts, direct file links and ordinary web pages do."
+    }
 }
 
 /// Name of the unsupported provider for this link, if it is one.
@@ -30,6 +65,18 @@ pub fn providers_unsupported_provider(url: std.url.Url) -> Option<str> {
 
 priv fn providers_named(input: str) -> Option<str> fails { std.Malformed } {
     providers_unsupported_provider(std.url.parse(input)?)
+}
+
+test "says what to install for sites yt-dlp opens" {
+    let words = PawketError.message(PawketError.UnsupportedProvider { name: "YouTube" })
+    assert words.starts_with("YouTube links need yt-dlp, which isn’t on this computer. ")
+    assert words.contains(" install ")
+    assert words.ends_with(", then start Pawket again.")
+    assert !PawketError.message(PawketError.UnsupportedProvider { name: "X profile, search and non-post" }).contains("yt-dlp")
+    assert PawketError.message(PawketError.ConverterUnavailable).starts_with("This needs FFmpeg, ")
+    assert providers_needs_ytdlp(std.url.parse("https://youtu.be/aqz-KE-bpKQ")?) == Option.Some("YouTube")
+    // An X post needs only FFmpeg for its sound.
+    assert providers_needs_ytdlp(std.url.parse("https://x.com/NASA/status/1")?) is .None
 }
 
 test "names unsupported social sites" {

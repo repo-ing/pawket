@@ -23,8 +23,8 @@ priv struct HlsTestReply {
     cut_after: Option<u64> = Option.None,
     /// Say nothing for this many milliseconds.
     silence_ms: u64 = 0,
-    /// How long the answer takes to come.
-    late_ms: u64 = 0,
+    /// Say nothing until the save has written its first piece down.
+    after_first: bool = false,
 }
 
 priv fn hls_test_ok(move body: Vec<u8>) -> HlsTestReply { HlsTestReply { body: move body } }
@@ -105,12 +105,16 @@ priv layer HlsScriptedLine(): HlsLine needs { HlsTestSite, http.Tls, std.sys.Clo
     let turn: Shared<Mutex<HlsTestTurn>> = Shared.new_mutex(HlsTestTurn {})
     fn send(mut _p: HlsPipe, url: std.url.Url, range: Option<(u64, u64)>) fails { PawketError } {
         let reply = HlsTestSite.ask(url.host, url.path, url.query ?? "", range)
-        let due = std.sys.Clock.now() + (reply.silence_ms + reply.late_ms) * 1_000_000
+        let due = std.sys.Clock.now() + reply.silence_ms * 1_000_000
         turn.with_mutex { mut t => { t = HlsTestTurn { reply: reply.clone(), given: 0, due } } }
     }
-    fn head(mut _p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError } {
-        let (due, silent, late) = turn.with_mutex { mut t => (t.due, t.reply.silence_ms > 0, t.reply.late_ms > 0) }
-        if (silent || late) && !hls_test_until(due, wait_ns) { return .None }
+    fn head(mut p: HlsPipe, wait_ns: u64) -> Option<HlsHead> fails { PawketError } {
+        let (due, silent, after_first) = turn.with_mutex { mut t => (t.due, t.reply.silence_ms > 0, t.reply.after_first) }
+        if silent && !hls_test_until(due, wait_ns) { return .None }
+        if after_first && p.progress.written() == 0 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            return .None
+        }
         if silent { fail hls_lost() }
         let now = std.sys.Clock.now()
         turn.with_mutex { mut t => {
@@ -287,10 +291,12 @@ priv fn hls_test_expiring(mut s: HlsTestState, ask: HlsTestAsk, number: Option<u
         let token = s.reads
         return hls_test_says(hls_test_list(s.count, { n => "s/$n.ts?token=$token" }))
     }
-    if ask.query != "token=${s.reads}" || s.used >= s.uses {
-        // Not before the first pieces are written down: a save without any has nothing to keep.
+    // Once there are no more links to get, the save ends, and without its first piece it has nothing
+    // to keep. So that one always comes, and the others are refused after it is written down.
+    let last = s.reads == s.most_reads
+    if ask.query != "token=${s.reads}" || (s.used >= s.uses && !(last && n == 0)) {
         let refusal = hls_test_status(403)
-        refusal.late_ms = 100
+        refusal.after_first = last
         return refusal
     }
     s.used += 1
