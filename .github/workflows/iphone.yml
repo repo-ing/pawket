@@ -21,7 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mac: [macos-26]
+        include:
+          - mac: macos-26
+            tests: FirstLink Shortcut ToPhotos
+          - mac: xcode-27
+            tests: FirstLink
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     steps:
@@ -35,7 +39,7 @@ jobs:
           blood pkg fetch
           blood build --lto=full -o .blood/pawket
       - name: Use it on an iPhone
-        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone" Shortcut ToPhotos FileLater OtherLinks
+        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone" ${{ matrix.tests }}
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4

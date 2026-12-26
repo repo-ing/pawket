@@ -97,6 +97,7 @@ final class PhoneTests: XCTestCase {
         let add = shortcuts.buttons["Add Shortcut"]
         try fetchFile()
         try tapFile()
+        whatsNew()
         try need(add, "Shortcuts asking to add it", 40, in: shortcuts)
         sleep(1)
         shot("add")
@@ -108,8 +109,13 @@ final class PhoneTests: XCTestCase {
         try open()
         let fold = any(safari, "Add Pawket to your Share button")
         try reveal(fold, in: safari)
+        still(fold)
         fold.tap()
         let get = safari.webViews.links["Get the shortcut"]
+        if !get.waitForExistence(timeout: 5) {
+            note("the fold needed a second tap")
+            fold.tap()
+        }
         try reveal(get, in: safari)
         shot("get")
         get.tap()
@@ -140,6 +146,19 @@ final class PhoneTests: XCTestCase {
         answer("share", until: "Saved to Photos")
         shot("share-end")
         try lookInPhotos()
+    }
+
+    /// An iCloud link on a phone that has never opened Shortcuts.
+    func testFirstLink() throws {
+        XCUIDevice.shared.system.open(URL(string: "https://www.icloud.com/shortcuts/85f6b11f2827451da6d1f5b82b11816a")!)
+        sleep(12)
+        shot("first")
+        note("first: \(words())")
+        whatsNew()
+        sleep(3)
+        shot("then")
+        note("then: \(words())")
+        try need(shortcuts.buttons["Add Shortcut"], "Add Shortcut", 20, in: shortcuts)
     }
 
     /// The same file, on a phone where Shortcuts has been open before.
@@ -312,6 +331,7 @@ final class PhoneTests: XCTestCase {
     private func pasteLink() throws {
         let button = safari.webViews.buttons["Paste"]
         try need(button, "the Paste button")
+        still(button)
         XCTAssertTrue(button.isHittable, "Paste is on the screen without scrolling")
         let place = button.frame
         button.tap()
@@ -401,6 +421,26 @@ final class PhoneTests: XCTestCase {
             return other
         }
         return item
+    }
+
+    /// What a new iPhone's Shortcuts shows first.
+    private func whatsNew() {
+        let go = shortcuts.buttons["Continue"]
+        guard go.waitForExistence(timeout: 15) else { return }
+        shot("whats-new")
+        note("Shortcuts says what is new first")
+        go.tap()
+    }
+
+    /// Waits until the page has stopped moving, as a person would.
+    private func still(_ element: XCUIElement) {
+        var last = CGRect.null
+        for _ in 0 ..< 12 {
+            let now = element.exists ? element.frame : .null
+            if !now.isNull && now == last { return }
+            last = now
+            usleep(700_000)
+        }
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication) throws {
