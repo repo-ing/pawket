@@ -2,8 +2,8 @@
 //! it on and shows the code to scan, and what is different on the phone.
 
 use super::{
-    document, element, hidden, input, request_json, set_button_text, status, valid_token,
-    watch_jobs, window, Connection, Job, Shared, State, Surface,
+    document, element, hidden, input, request_json, set_button_text, steps, valid_token, window,
+    Connection, Shared, Surface,
 };
 use crate::qr;
 use serde::Deserialize;
@@ -17,11 +17,8 @@ const SWITCH: &str = "phone-switch";
 const COPY: &str = "phone-copy";
 const FORGET: &str = "phone-forget";
 const NOTE: &str = "phone-status";
-const HINT: &str = "phone-hint";
 const SVG: &str = "http://www.w3.org/2000/svg";
 
-/// Said on the phone when its code is missing or no longer works.
-pub(super) const SCAN: &str = "Scan the code on your computer’s Pawket page to connect this phone.";
 pub(super) const UNREACHABLE: &str = "Can’t reach your computer. Check that Pawket is open on it, and that this phone is on the same Wi-Fi.";
 
 #[derive(Clone, Default, Deserialize)]
@@ -41,8 +38,8 @@ pub(super) struct Link {
 
 pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     if state.borrow().surface == Surface::Phone {
-        bind_one_tap(state)?;
-        return bind_waking(state);
+        steps::bind(state)?;
+        return bind_one_tap(state);
     }
     if element(PANEL).is_err() {
         return Ok(());
@@ -181,30 +178,6 @@ pub(super) fn scanned(origin: &str) -> Option<Connection> {
     })
 }
 
-/// A locked phone cuts its connections, so the page would say the computer
-/// is out of reach. Look again as soon as the person is back.
-fn bind_waking(state: &Shared) -> Result<(), JsValue> {
-    let page = document()?;
-    let listener = Closure::<dyn FnMut()>::new({
-        let state = state.clone();
-        let page = page.clone();
-        move || {
-            if page.hidden() {
-                return;
-            }
-            let is_lost = element("status")
-                .is_ok_and(|line| line.text_content().as_deref() == Some(UNREACHABLE));
-            if is_lost {
-                status("", "idle");
-            }
-            watch_jobs(state.clone());
-        }
-    });
-    page.add_event_listener_with_callback("visibilitychange", listener.as_ref().unchecked_ref())?;
-    listener.forget();
-    Ok(())
-}
-
 /// iPhones can have Pawket in the Share menu, through a shortcut that asks
 /// for this phone's code once.
 fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
@@ -243,22 +216,8 @@ fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
     Ok(())
 }
 
-fn is_iphone() -> bool {
+pub(super) fn is_iphone() -> bool {
     window()
         .and_then(|window| window.navigator().user_agent())
         .is_ok_and(|agent| agent.contains("iPhone") || agent.contains("iPad"))
-}
-
-/// What to do with a finished file, where the phone needs telling: iPhones
-/// put every download in Files, videos too.
-pub(super) fn show_hint(state: &State, jobs: &[Job]) {
-    if state.surface != Surface::Phone {
-        return;
-    }
-    let has_picture = jobs.iter().any(|job| {
-        let name = job.filename.as_deref().unwrap_or_default();
-        let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
-        job.url.is_some() && ["mp4", "mov", "m4v", "jpg", "jpeg", "png", "gif"].contains(&kind)
-    });
-    hidden(HINT, !(is_iphone() && has_picture));
 }

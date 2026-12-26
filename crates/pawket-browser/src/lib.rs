@@ -6,6 +6,7 @@
 pub mod ask;
 #[cfg(target_arch = "wasm32")]
 mod browser;
+pub mod guide;
 pub mod intake;
 pub mod notice;
 pub mod picker;

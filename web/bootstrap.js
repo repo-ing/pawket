@@ -8,6 +8,8 @@ const params = new URLSearchParams(location.search);
 const shared = ["url", "text", "title"].map(name => params.get(name) ?? "").join(" ").trim();
 if (shared) history.replaceState(null, "", "/" + location.hash);
 const surface = document.documentElement.dataset.surface;
+// The phone's page is dark whatever the phone is set to.
+if (surface === "phone") document.querySelectorAll('meta[name="theme-color"]').forEach(meta => { meta.media = ""; meta.content = "#08090a"; });
 start(surface, shared, shared !== "");
 // Scanning a new code with this page open only changes the end of the address.
 if (surface === "phone") addEventListener("hashchange", () => location.reload());

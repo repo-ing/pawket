@@ -30,9 +30,9 @@
   --console-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 24px 60px -20px rgba(0, 0, 0, 0.8), 0 0 80px -30px rgba(185, 200, 156, 0.35);
 }
 
-/* Light, when the computer is set to light. */
+/* Light, when the computer is set to light. The phone’s page stays dark. */
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-surface="phone"]) {
     color-scheme: light;
     --bg: #fafaf8;
     --surface: #ffffff;
@@ -59,7 +59,7 @@
     --console-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 24px 60px -28px rgba(0, 0, 0, 0.28);
   }
   /* The wordmark is white with a green end: turn the white dark and keep the green. */
-  .repoing-wordmark { filter: invert(1) hue-rotate(180deg); }
+  :root:not([data-surface="phone"]) .repoing-wordmark { filter: invert(1) hue-rotate(180deg); }
 }
 /* Clearer edges for people who ask their computer for more contrast. */
 @media (prefers-contrast: more) {
@@ -385,7 +385,7 @@ footer { border-top: 1px solid var(--line); }
 /* A link held over the page: show where it will land. */
 body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6px; }
 
-/* Use it on your phone: the code to scan, and what the phone itself shows. */
+/* Use it on your phone: the code to scan, and what only the phone shows. */
 [data-surface="phone"] .not-on-phone, :root:not([data-surface="phone"]) .only-on-phone { display: none !important; }
 .phone { padding-bottom: 0; color: var(--text-2); font-size: 0.9062rem; line-height: 1.6; }
 .phone h2 { margin-bottom: 8px; color: var(--text); }
@@ -400,15 +400,6 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .phone-status:empty { display: none; }
 .phone-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
 .phone .fine-print { color: var(--muted); font-size: 0.8125rem; }
-.phone-hint { padding: 2px 18px 14px; color: var(--text-2); font-size: 0.8438rem; line-height: 1.5; }
-.job a.take-file { display: flex; align-items: center; justify-content: center; min-height: 3.25rem; padding: 8px 16px; border: 0; border-radius: 12px; background: var(--button); color: var(--on-button); font-size: 1.0625rem; font-weight: 600; text-decoration: none; }
-[data-surface="phone"] .job { grid-template-columns: minmax(0, 1fr); }
-[data-surface="phone"] .job-actions { justify-content: stretch; }
-[data-surface="phone"] .job-actions > * { flex: 1; min-height: 2.75rem; }
-/* iPhones zoom into any box with smaller text. */
-[data-surface="phone"] #url-input { font-size: 1rem; }
-.one-tap { max-width: 720px; margin: -32px auto 56px; color: var(--text-2); font-size: 0.9375rem; line-height: 1.6; }
-.one-tap h2 { margin-bottom: 4px; color: var(--text); font-size: 1.125rem; line-height: 1.3; font-weight: 550; }
 .one-tap ol { margin: 14px 0 0; padding-left: 1.4em; }
 .one-tap li + li { margin-top: 12px; }
 .one-tap strong { color: var(--text); font-weight: 550; }
@@ -416,3 +407,91 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .one-tap-code { display: flex; gap: 8px; margin-top: 6px; }
 .one-tap-code input { flex: 1; min-width: 0; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }
 .one-tap-code button { height: 2.75rem; }
+
+/* The phone's page: one step at a time, its button at the bottom by the thumb.
+   crates/pawket-browser/src/guide.rs decides the step and its words. */
+[data-surface="phone"] body { font-size: 1.0625rem; -webkit-tap-highlight-color: transparent; }
+[data-surface="phone"] footer { display: none; }
+[data-surface="phone"] main { padding: 0 20px; }
+[data-surface="phone"] .site-header { position: relative; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+[data-surface="phone"] .header-inner { gap: 12px; padding: 0 20px; }
+[data-surface="phone"] .brand-by { display: inline-flex; }
+.step-count { margin-left: auto; color: var(--text-2); font-size: 0.9375rem; white-space: nowrap; }
+/* The line under the header fills up with the steps. */
+[data-surface="phone"] .site-header::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 3px; background: var(--accent); transform: scaleX(0.3333); transform-origin: left; transition: transform 0.4s ease-out; }
+[data-step="choose"] .site-header::after { transform: scaleX(0.6667); }
+:is([data-step="getting"], [data-step="ready"], [data-step="many"], [data-step="find"]) .site-header::after { transform: none; }
+:is([data-step="trouble"], [data-step="connect"]) .site-header::after { transform: scaleX(0); }
+
+[data-surface="phone"] .hero { display: flex; flex-direction: column; max-width: 28rem; min-height: calc(100vh - 3.75rem - 1px); min-height: calc(100svh - 3.75rem - 1px); margin: 0 auto; padding: clamp(16px, 7vh, 60px) 0 20px; }
+[data-surface="phone"] .hero::before, [data-surface="phone"] .console::before { content: none; }
+[data-surface="phone"] .console { display: contents; }
+[data-surface="phone"] h1 { max-width: none; margin: 22px 0 0; background: none; color: var(--text); font-size: 2rem; line-height: 1.15; font-weight: 700; letter-spacing: -0.022em; }
+[data-surface="phone"] h1:focus { outline: none; }
+.step-progress { margin-top: 14px; color: var(--accent); font-size: 1.25rem; line-height: 1.3; font-weight: 600; font-variant-numeric: tabular-nums; }
+.step-subject { margin-top: 10px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; color: var(--text); font-size: 1.125rem; line-height: 1.4; font-weight: 550; overflow-wrap: anywhere; }
+.step-help { max-width: 32ch; margin: 10px auto 0; color: var(--text-2); line-height: 1.5; text-wrap: balance; overflow-wrap: anywhere; }
+
+/* Repo Cat starts empty and fills up as the file comes in. */
+[data-surface="phone"] .console > .mascot { position: relative; top: auto; right: auto; z-index: auto; order: -2; align-self: center; flex: none; width: min(9rem, 24vh); height: min(9rem, 24vh); }
+[data-surface="phone"] .mascot .mascot-head > path:first-child { fill: var(--raised-hover); }
+[data-surface="phone"] .mascot-full { position: absolute; inset: 0; clip-path: inset(calc(91% - var(--level, 0%) * 0.76) 0 0 0); transition: clip-path 0.6s linear; }
+[data-surface="phone"] .mascot-full .mascot-head > path:first-child { fill: var(--accent); }
+[data-surface="phone"] .mascot-full .mascot-eyes, [data-surface="phone"] .mascot-full .mascot-mouth { stroke: var(--bg); }
+[data-step="many"] .console > .mascot { width: 5rem; height: 5rem; }
+@media (max-height: 600px) {
+  [data-surface="phone"] .hero { padding: 12px 0 8px; }
+  [data-surface="phone"] .console > .mascot { width: 5.5rem; height: 5.5rem; }
+  [data-surface="phone"] h1 { margin-top: 12px; font-size: 1.75rem; }
+  .step-places { margin-top: 16px; }
+  .step-places li + li { margin-top: 8px; }
+  .step-actions, [data-surface="phone"] .results { padding-top: 16px; }
+  .step-actions, [data-surface="phone"] .easy { gap: 8px; }
+}
+
+/* Paste */
+[data-surface="phone"][data-step]:not([data-step="paste"]) :is(#inspect-form, #status, .step-folds) { display: none; }
+[data-surface="phone"] .input-shell { justify-content: center; margin-top: 24px; padding: 6px; border: 2px solid var(--accent); border-radius: 18px; background: var(--surface); }
+[data-surface="phone"] .input-shell > svg { display: none; }
+/* iPhones zoom into any box with smaller text. */
+[data-surface="phone"] #url-input { height: 3.5rem; padding: 0 12px; font-size: 1.0625rem; }
+[data-surface="phone"] #url-input:placeholder-shown { text-align: center; }
+[data-surface="phone"] #url-input::placeholder { color: var(--accent); opacity: 1; }
+[data-surface="phone"] #inspect-button { height: 3.5rem; margin: 0; border-radius: 13px; font-size: 1.0625rem; }
+[data-surface="phone"] .status-message { margin: 14px auto 0; padding: 0; border: 0; max-width: 34ch; text-align: center; font-size: 1rem; line-height: 1.5; }
+[data-surface="phone"] .status-message:is([data-state="busy"], [data-state="success"]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* What to press, at the bottom */
+[data-surface="phone"] #jobs, [data-surface="phone"] #media-title { display: none; }
+[data-surface="phone"] .results { margin-top: auto; padding: 24px 0 0; border: 0; }
+[data-surface="phone"] .easy { grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 0; }
+[data-surface="phone"] .easy-button { width: 100%; min-height: 4rem; border-radius: 18px; background: var(--accent); color: var(--bg); font-size: 1.1875rem; text-decoration: none; }
+[data-surface="phone"] .easy-button:active { transform: scale(0.98); }
+[data-surface="phone"] .more-choices { text-align: left; }
+[data-surface="phone"] .more-choices summary { min-height: 3rem; font-size: 1rem; }
+.step-actions { display: grid; gap: 12px; margin-top: auto; padding-top: 24px; }
+.results:not([hidden]) ~ .step-actions, .console:has(.results:not([hidden])) ~ .step-actions { margin-top: 0; padding-top: 8px; }
+.step-note { color: var(--text-2); font-size: 1rem; line-height: 1.5; }
+.step-back, [data-step="find"] #take { min-height: 3rem; padding: 8px 16px; background: none; color: var(--text-2); font-size: 1rem; font-weight: 500; }
+[data-step="find"] #take { order: 1; }
+
+/* Where the phone put it */
+.step-places { margin: 24px auto 0; padding-left: 1.5em; text-align: left; font-size: 1.125rem; line-height: 1.45; }
+.step-places li + li { margin-top: 12px; }
+.step-places li::marker { color: var(--accent); font-weight: 600; }
+.step-places:has(li:only-child) { padding: 0; list-style: none; text-align: center; }
+
+.step-files { margin: 20px 0 0; padding: 0; list-style: none; text-align: left; }
+.step-files li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; min-height: 4rem; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.step-files strong { flex: 1 1 55%; min-width: 0; font-size: 1.0625rem; line-height: 1.35; font-weight: 500; overflow-wrap: anywhere; }
+.step-files span { color: var(--text-2); font-size: 0.9375rem; font-variant-numeric: tabular-nums; }
+.step-files :is(a, button) { display: inline-flex; align-items: center; justify-content: center; min-width: 5rem; min-height: 2.75rem; padding: 0 16px; border-radius: 14px; background: var(--accent); color: var(--bg); font-size: 1.0625rem; font-weight: 600; }
+.step-files a.is-taken { background: none; color: var(--text-2); font-weight: 500; }
+
+/* Folded away under the first step */
+.step-folds { display: grid; }
+.step-folds details { border-top: 1px solid var(--line); text-align: left; }
+.step-folds summary { display: flex; align-items: center; justify-content: space-between; min-height: 3.25rem; color: var(--text-2); font-size: 1rem; cursor: pointer; list-style: none; }
+.step-folds summary::-webkit-details-marker { display: none; }
+.step-folds .step-files { margin: 0; }
+.one-tap { padding-bottom: 4px; color: var(--text-2); font-size: 1rem; line-height: 1.55; }

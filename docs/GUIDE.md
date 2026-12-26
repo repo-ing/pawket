@@ -87,10 +87,10 @@ The address bar, a share sheet or the Mac app can open the page with a link, and
 
 Your phone can save through your computer. On the Pawket page, open **More**, and under **Use it on your phone** press **Turn on**. Point the phone's camera at the code and tap the link that shows up.
 
-- **Paste a link** on the phone, press **Save video** or **Save song**, then **Save to this phone**. The computer must be on, with Pawket open, and on the same Wi-Fi.
+- **Paste a link** on the phone, press **Save video** or **Save song**, then **Save to this phone**. The page shows one step at a time and says where the file went. It is always dark. The computer must be on, with Pawket open, and on the same Wi-Fi.
 - **Keep it handy.** Add the page to your phone's Home Screen. If it stops opening, the computer has a new address on your Wi-Fi: scan the code again.
 - **iPhone.** Files go to the Files app, under Downloads. To put a video in Photos, open it there, tap Share, then Save.
-- **iPhone, from any app.** Under **Save from any app** on the phone’s page, copy your code and add the shortcut. Then tap **Share**, **Pawket**, and **Video** or **Song**. Videos go to Photos and songs to the folder you pick in Files. Keep the shortcut open until it is done. The first time, the iPhone asks whether it may reach your home network and add to Photos: allow both.
+- **iPhone, from any app.** Open **Add Pawket to your Share button** on the phone’s page, copy your code and add the shortcut. Then tap **Share**, **Pawket**, and **Video** or **Song**. Videos go to Photos and songs to the folder you pick in Files. Keep the shortcut open until it is done. The first time, the iPhone asks whether it may reach your home network and add to Photos: allow both.
 - **If the page doesn't open**, your computer's firewall may be asking: press **Allow** when it says Pawket wants to accept incoming connections. Some guest and work Wi-Fi keeps devices apart, and then it can't work.
 - **Who can use it.** Only phones that scanned the code. They see their own saves, not your folders or history. **Make a new code** shuts out every phone that scanned the old one, and **Turn off** closes it. It stays on, also after a restart, until you turn it off.
 - **Use it at home.** The page isn't encrypted, so somebody else on the same Wi-Fi could see what you save.

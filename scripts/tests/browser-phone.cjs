@@ -15,14 +15,16 @@ const key = '0123456789abcdef0123456789abcdef';
 const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png' };
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1';
 const LINK = 'https://www.example.com/clip';
-const media = url => ({ source_url: url, title: 'A clip', unsupported: [], formats: [
+const media = (url, items) => ({ source_url: url, title: 'A clip', unsupported: [], formats: items ? Array.from({ length: items }, (_, index) => (
+  { id: `a${index + 1}`, url, extension: 'mp3', kind: 'audio', item: index + 1, label: `Song ${index + 1}`, choice: { mode: 'audio', audio: 'mp3', kbps: 192 } }
+)) : [
   { id: 'v', url, extension: 'mp4', kind: 'video', width: 1920, height: 1080, choice: { mode: 'video', sound: true, everywhere: true } },
   { id: 'a', url, extension: 'mp3', kind: 'audio', choice: { mode: 'audio', audio: 'mp3', kbps: 192 } },
 ] });
 
 /** One page with an engine of its own. */
-async function open(browser, base, { phone = false, hash = '', on = false, width, agent } = {}) {
-  const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height: 844 }, userAgent: agent, isMobile: phone, hasTouch: phone });
+async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent } = {}) {
+  const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height }, colorScheme: light ? 'light' : 'dark', userAgent: agent, isMobile: phone, hasTouch: phone });
   const page = await context.newPage();
   const engine = { errors: [], asked: [], posted: [], jobs: [], key: phone ? key : token, down: false,
     phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0 };
@@ -49,13 +51,24 @@ async function open(browser, base, { phone = false, hash = '', on = false, width
       return reply(engine.phone);
     }
     if (phone && pathname === '/v1/phone') return reply({ on: true, link: `${base}/#k=${key}`, lasting: `http://my-mac.local:3988/#k=${key}` });
-    if (pathname === '/v1/inspect') return reply(media(request.postDataJSON().url));
+    if (pathname === '/v1/inspect') {
+      if (engine.hold) return new Promise(() => {});
+      if (engine.refuse) return reply({ error: { code: 'nothing', message: engine.refuse } }, 422);
+      return reply(media(request.postDataJSON().url, engine.items));
+    }
     if (pathname === '/v1/jobs' && request.method() === 'POST') {
       const body = request.postDataJSON();
       engine.posted.push(body);
-      engine.jobs.unshift({ id: 'j1', title: 'A clip', client: body.client, source_url: body.url, status: 'running',
+      const id = `j${engine.posted.length}`;
+      engine.jobs.unshift({ id, title: 'A clip', client: body.client, source_url: body.url, status: 'running',
         bytes_done: 5, bytes_total: 10, delivered: false, cancellable: true, retryable: false });
-      return reply({ id: 'j1', jobs: engine.jobs });
+      return reply({ id, jobs: engine.jobs });
+    }
+    const change = pathname.match(/^\/v1\/jobs\/(\w+)\/(cancel|retry)$/);
+    if (change) {
+      const isRetry = change[2] === 'retry';
+      Object.assign(engine.jobs.find(job => job.id === change[1]), { status: isRetry ? 'running' : 'cancelled', cancellable: isRetry, retryable: !isRetry, error: null });
+      return reply({ jobs: engine.jobs });
     }
     if (pathname === '/v1/jobs') return reply({ jobs: engine.jobs });
     if (!phone && pathname === '/v1/history') return reply({ entries: [] });
@@ -119,77 +132,179 @@ async function computer(browser, base) {
   return 'turn on, code, new code, turn off, no Wi-Fi, link to it';
 }
 
+const step = (page, name) => page.waitForFunction(name => document.documentElement.dataset.step === name, name);
+const title = page => text(page, '#step-title');
+/** The one bright button, which has to be on the screen without scrolling. */
+async function mainButton(page) {
+  const buttons = page.locator('.step-actions .easy-button:visible');
+  const box = await buttons.last().boundingBox();
+  assert.ok(box.height >= 44, 'easy to tap');
+  assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize().height, 'on the screen');
+  return buttons.last().innerText();
+}
+/** Paste, as holding the box and tapping Paste does. */
+const paste = (page, words) => page.locator('#url-input').evaluate((box, words) => {
+  const data = new DataTransfer();
+  data.setData('text/plain', words);
+  const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+  if (box.dispatchEvent(event)) box.value += words;
+}, words);
+
 async function onPhone(browser, base) {
-  const { page, engine, close } = await open(browser, base, { phone: true, hash: `#k=${key}`, agent: iPhone });
-  for (const id of ['paste-button', 'more', 'folders', 'history', 'into-folder']) {
-    assert.equal(await page.locator(`#${id}`).isVisible(), false, `${id} is not for phones`);
+  const { page, engine, close } = await open(browser, base, { phone: true, hash: `#k=${key}`, agent: iPhone, light: true });
+  for (const id of ['paste-button', 'inspect-button', 'more', 'folders', 'history', 'into-folder', 'jobs', 'step-back']) {
+    assert.equal(await page.locator(`#${id}`).isVisible(), false, `${id} is not for this step`);
   }
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(8, 9, 10)', 'dark on a light phone');
   assert.equal(new URL(page.url()).hash, `#k=${key}`, 'a bookmark keeps the key');
-  await page.fill('#url-input', LINK);
-  await page.keyboard.press('Enter');
-  await page.waitForSelector('#save-video:not([hidden]):not([disabled])');
+  assert.equal(await text(page, '#step-count'), 'Step 1 of 3');
+
+  // Something that isn't a link doesn't stay in the way.
+  await paste(page, 'see you at eight');
+  await says(page, 'That’s not a link');
+  assert.equal(await page.inputValue('#url-input'), '');
+  assert.deepEqual(engine.asked.filter(path => path === '/v1/inspect'), []);
+
+  // One question at a time.
+  await paste(page, LINK);
+  await step(page, 'choose');
+  assert.equal(await title(page), 'Video or song?');
+  assert.equal(await text(page, '#step-subject'), 'A clip');
+  assert.equal(await page.locator('#url-input').isVisible(), false);
+  assert.equal(await page.locator('#more-choices').isVisible(), false, 'the best version is picked already');
   assert.ok(await fits(page));
+  await page.tap('#step-back');
+  await step(page, 'paste');
+  assert.equal(await page.inputValue('#url-input'), '', 'ready for another link');
+  await paste(page, LINK);
+  await step(page, 'choose');
   await page.tap('#save-video');
-  await says(page, 'Keep this page open');
+  await step(page, 'getting');
   assert.deepEqual(engine.posted, [{ url: LINK, format_id: 'v', client: 'phone', save_to_folder: false }]);
+  await page.waitForFunction(() => document.querySelector('#step-progress').textContent === '50%');
+  assert.equal(await page.locator('#repo-cat').evaluate(cat => cat.style.getPropertyValue('--level')), '50%', 'the cat fills up');
 
   // The phone locks half way, and the save finishes meanwhile.
   engine.down = true;
-  await says(page, 'Can’t reach your computer');
+  await step(page, 'trouble');
+  assert.equal(await title(page), 'Can’t reach your computer');
   finish(engine);
   engine.down = false;
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.waitForSelector('.take-file');
-  assert.equal(await text(page, '#status'), '');
-  assert.equal(await text(page, '.take-file'), 'Save to this phone');
-  assert.equal(await page.getAttribute('.take-file', 'download'), 'a-clip.mp4');
-  assert.ok((await page.locator('.take-file').boundingBox()).height >= 44, 'easy to tap');
-  assert.ok(await page.locator('#phone-hint').isVisible(), 'iPhones are told where it goes');
+  await step(page, 'ready');
+  assert.equal(await mainButton(page), 'Save to this phone');
+  assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4');
+  assert.match(await text(page, '#step-note'), /tap Download/);
   assert.ok(!engine.asked.some(path => path.endsWith('/delivered')), 'nothing is taken without a tap');
-  assert.ok(await fits(page));
+
+  // The phone may drop the page; it comes back to the same step, even
+  // without the key in the address.
+  await page.goto(`${base}/phone`);
+  await step(page, 'ready');
+  await page.evaluate(() => document.querySelector('#take').addEventListener('click', event => event.preventDefault()));
+  await page.tap('#take');
+  await step(page, 'find');
+  assert.equal(await title(page), 'Put it in your Photos');
+  assert.equal(await page.locator('#step-places li').count(), 3);
+  assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4', 'it can be saved again');
+  assert.equal(await mainButton(page), 'Save something else');
+  await page.tap('#step-go');
+  await step(page, 'paste');
+  assert.ok(await page.locator('#earlier').isVisible(), 'still there for later');
+  await page.tap('#earlier summary');
+  assert.equal(await page.getAttribute('#earlier-files a', 'download'), 'a-clip.mp4');
 
   // Pawket in the Share menu: the code is the one that lasts.
   await page.waitForSelector('#one-tap:not([hidden])');
+  await page.tap('#one-tap summary');
   assert.equal(await page.inputValue('#phone-key'), `http://my-mac.local:3988/#k=${key}`);
   await page.tap('#copy-phone-key');
   await page.waitForFunction(() => document.querySelector('#one-tap-status').textContent !== '');
   assert.equal(await text(page, '#one-tap-status'), 'Copied.');
   assert.ok(await fits(page));
 
-  // Without the key in the address, the phone still knows it.
-  await page.goto(`${base}/phone`);
-  await page.waitForSelector('.take-file');
   // A new code from the computer replaces the old one.
   engine.key = 'f'.repeat(32);
-  await page.fill('#url-input', LINK);
-  await page.keyboard.press('Enter');
-  await says(page, 'Scan the code');
+  await paste(page, LINK);
+  await step(page, 'connect');
   await page.evaluate(key => { location.hash = `#k=${key}`; }, engine.key);
-  await page.waitForSelector('.take-file');
+  await step(page, 'paste');
   assert.deepEqual(engine.errors, []);
   await close();
-  return 'scan, save, lock and come back, take the file, new code';
+  return 'paste, choose, save, lock and come back, take the file, new code';
+}
+
+async function mistakes(browser, base) {
+  const { page, engine, close } = await open(browser, base, { phone: true, width: 320, height: 500, hash: `#k=${key}`, agent: iPhone });
+  // A link with nothing in it.
+  engine.refuse = 'This page has no video.';
+  await paste(page, LINK);
+  await step(page, 'trouble');
+  assert.equal(await text(page, '#step-help'), engine.refuse);
+  assert.equal(await mainButton(page), 'Try again');
+  engine.refuse = null;
+  await page.tap('#step-go');
+  await step(page, 'choose');
+  // A save that stops, and is tried again.
+  await page.tap('#save-song');
+  await step(page, 'getting');
+  Object.assign(engine.jobs[0], { status: 'failed', cancellable: false, retryable: true, error: { code: 'x', message: 'The site hung up.' } });
+  await step(page, 'trouble');
+  assert.equal(await text(page, '#step-help'), 'The site hung up.');
+  await page.tap('#step-go');
+  await step(page, 'getting');
+  // Changed their mind.
+  await page.tap('#step-back');
+  await step(page, 'paste');
+  await page.waitForFunction(() => document.querySelector('#status').textContent === 'Download cancelled.');
+  assert.equal(engine.jobs[0].status, 'cancelled');
+  // A link that takes too long.
+  engine.hold = true;
+  await paste(page, LINK);
+  await step(page, 'looking');
+  await page.tap('#step-back');
+  await step(page, 'paste');
+  engine.hold = false;
+  await paste(page, LINK);
+  await step(page, 'choose');
+  assert.ok(await fits(page));
+  assert.deepEqual(engine.errors, []);
+  await close();
+
+  // A playlist: every file has a button of its own.
+  const list = await open(browser, base, { phone: true, width: 320, hash: `#k=${key}`, agent: iPhone });
+  list.engine.items = 3;
+  await paste(list.page, LINK);
+  await step(list.page, 'choose');
+  assert.ok(await list.page.locator('#more-choices').isVisible(), 'pick from the list');
+  assert.equal(await text(list.page, '#save-song'), 'Save 3 songs');
+  await list.page.tap('#save-song');
+  await step(list.page, 'many');
+  assert.equal(await list.page.locator('#step-files li').count(), 3);
+  finish(list.engine, 'three.mp3');
+  await list.page.waitForSelector('#step-files a');
+  assert.equal(await title(list.page), '1 of 3 ready');
+  assert.ok(await fits(list.page));
+  assert.deepEqual(list.engine.errors, []);
+  await list.close();
+  return 'wrong links, a failed save, cancel, too slow, a playlist';
 }
 
 async function strangers(browser, base) {
   const { page, engine, close } = await open(browser, base, { phone: true, width: 320 });
-  assert.match(await text(page, '#status'), /^Scan the code/);
-  await page.fill('#url-input', LINK);
-  await page.keyboard.press('Enter');
-  await says(page, 'Scan the code');
+  await step(page, 'connect');
+  assert.equal(await page.locator('#url-input').isVisible(), false);
   assert.deepEqual(engine.asked, [], 'nothing is asked without a key');
-  assert.equal(await page.locator('#one-tap').isVisible(), false);
   assert.ok(await fits(page));
   await close();
 
   const android = await open(browser, base, { phone: true, width: 320, hash: `#k=${key}`, agent: 'Mozilla/5.0 (Linux; Android 16) Chrome/150 Mobile' });
   await android.page.goto(`${base}/phone?text=${encodeURIComponent(`Look ${LINK}`)}#k=${key}`);
-  await android.page.waitForSelector('#save-song:not([hidden]):not([disabled])');
+  await step(android.page, 'choose');
   await android.page.tap('#save-song');
-  await android.page.waitForSelector('.job progress');
+  await step(android.page, 'getting');
   finish(android.engine, 'a-clip.mp3');
-  await android.page.waitForSelector('.take-file');
-  assert.equal(await android.page.locator('#phone-hint').isVisible(), false);
+  await step(android.page, 'ready');
+  assert.equal(await android.page.locator('#step-note').isVisible(), false);
   assert.equal(await android.page.locator('#one-tap').isVisible(), false, 'only iPhones have Shortcuts');
   assert.ok(await fits(android.page));
   assert.deepEqual([...engine.errors, ...android.engine.errors], []);
@@ -223,7 +338,7 @@ async function main() {
   try {
     browser = await chromium.launch({ headless: true,
       executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH || undefined });
-    const results = await Promise.allSettled([computer, onPhone, strangers].map(async check => {
+    const results = await Promise.allSettled([computer, onPhone, mistakes, strangers].map(async check => {
       try { return await check(browser, base); } catch (error) { error.message = `${check.name}: ${error.message}`; throw error; }
     }));
     for (const result of results) {

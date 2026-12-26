@@ -22,16 +22,20 @@
         <span class="brand-mark pawket-logo" aria-hidden="true"></span>
         <span>Pawket</span><span class="brand-by">by <span class="repoing-wordmark" role="img" aria-label="repo.ing"></span></span>
       </a>
+      <p id="step-count" class="step-count only-on-phone">Step 1 of 3</p>
     </div>
   </header>
 
   <main>
     <section class="hero" aria-labelledby="headline">
-      <h1 id="headline">Paste a link. Keep the file.</h1>
-      <p class="lede not-on-phone">Copy the link to a video or a song, then press Paste.</p><p class="lede only-on-phone">Copy the link to a video or a song, then paste it in the box.</p>
+      <h1 id="headline" tabindex="-1"><span class="not-on-phone">Paste a link. Keep the file.</span><span id="step-title" class="only-on-phone">Paste your link</span></h1>
+      <p class="lede not-on-phone">Copy the link to a video or a song, then press Paste.</p>
+      <p id="step-subject" class="step-subject only-on-phone" hidden></p>
+      <p id="step-progress" class="step-progress only-on-phone" hidden></p>
+      <p id="step-help" class="step-help only-on-phone">In YouTube, TikTok or any other app, tap Share, then Copy link.</p>
 
-      <div class="console" id="download" aria-label="Download media">
-        <div class="mascot" id="repo-cat" data-mood="idle" aria-hidden="true"><svg class="mascot-svg" viewBox="0 0 96 96" focusable="false"><g class="mascot-head"><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" class="mascot-eyes"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path class="mascot-mouth" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></g></svg></div>
+      <div class="console" id="download" role="group" aria-label="Download media">
+        <div class="mascot" id="repo-cat" data-mood="idle" aria-hidden="true"><svg class="mascot-svg" viewBox="0 0 96 96" focusable="false"><g class="mascot-head"><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" class="mascot-eyes"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path class="mascot-mouth" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></g></svg><svg class="mascot-svg mascot-full only-on-phone" viewBox="0 0 96 96" focusable="false"><g class="mascot-head"><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" class="mascot-eyes"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path class="mascot-mouth" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></g></svg></div>
         <form id="inspect-form">
           <label class="visually-hidden" for="url-input">Link to save</label>
           <div class="input-shell">
@@ -65,23 +69,33 @@
         <section id="jobs" class="jobs" hidden aria-labelledby="jobs-title">
           <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><span id="jobs-count" class="jobs-count"></span><div class="jobs-actions"><button id="cancel-jobs" type="button" class="ghost-button" hidden>Cancel all</button><button id="notify-button" type="button" class="ghost-button not-on-phone" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button not-on-phone" title="Clear finished downloads">Clear</button></div></div>
           <ul id="jobs-list" class="jobs-list" tabindex="-1" aria-labelledby="jobs-title"></ul>
-          <p id="phone-hint" class="phone-hint" hidden>It goes to the Files app, under Downloads. To put it in Photos, open it there, tap Share, then Save.</p>
         </section>
       </div>
-      <p id="supported-note" class="supported-note">YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages.<span class="not-on-phone"><br>You can also write it out: “save this playlist example.com/mix to my gym folder”.</span></p>
+      <ol id="step-places" class="step-places only-on-phone" hidden></ol>
+      <ul id="step-files" class="step-files only-on-phone" hidden></ul>
+      <div class="step-actions only-on-phone">
+        <a id="take" class="easy-button" hidden></a>
+        <button id="step-go" class="easy-button" type="button" hidden></button>
+        <p id="step-note" class="step-note" hidden></p>
+        <button id="step-back" class="step-back" type="button" hidden></button>
+      </div>
+      <div class="step-folds only-on-phone">
+        <details id="earlier" hidden><summary><span>Earlier saves</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><ul id="earlier-files" class="step-files"></ul></details>
+        <details id="one-tap" class="one-tap" hidden>
+          <summary><span>Add Pawket to your Share button</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <p>Then you can save from any app. You do this once.</p>
+          <ol>
+            <li><label for="phone-key">Copy your code.</label>
+              <div class="one-tap-code"><input id="phone-key" type="text" readonly autocomplete="off"><button id="copy-phone-key" type="button" class="secondary-button">Copy</button></div></li>
+            <li><a href="https://repo-ing.github.io/pawket/iphone/Pawket.shortcut">Add the shortcut</a>. When it asks, paste your code.</li>
+            <li>In any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</li>
+          </ol>
+          <p id="one-tap-status" class="phone-status" role="status"></p>
+        </details>
+      </div>
+      <p id="supported-note" class="supported-note not-on-phone">YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages.<span class="not-on-phone"><br>You can also write it out: “save this playlist example.com/mix to my gym folder”.</span></p>
     </section>
 
-    <section id="one-tap" class="one-tap only-on-phone" hidden aria-labelledby="one-tap-title">
-      <h2 id="one-tap-title">Save from any app</h2>
-      <p>Add Pawket to your Share button. You do this once.</p>
-      <ol>
-        <li><label for="phone-key">Copy your code.</label>
-          <div class="one-tap-code"><input id="phone-key" type="text" readonly autocomplete="off"><button id="copy-phone-key" type="button" class="secondary-button">Copy</button></div></li>
-        <li><a href="https://repo-ing.github.io/pawket/iphone/Pawket.shortcut">Add the shortcut</a>. When it asks, paste your code.</li>
-        <li>In any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</li>
-      </ol>
-      <p id="one-tap-status" class="phone-status" role="status"></p>
-    </section>
 
     <section id="folders" class="history" hidden aria-labelledby="folders-title">
       <div class="history-head"><h2 id="folders-title">Folders</h2></div>

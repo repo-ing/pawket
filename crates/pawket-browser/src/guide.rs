@@ -1,0 +1,441 @@
+//! What a phone shows: one step at a time, with one thing to do on it.
+//! Works out the step and its words; `browser::phone` puts them on the page.
+
+/// Said when what was pasted has no link in it.
+pub const NOT_A_LINK: &str =
+    "That’s not a link. Go back to the other app, tap Share, then Copy link.";
+pub const ELSE: &str = "Use a different link";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Connect,
+    Paste,
+    Looking,
+    Choose,
+    Getting,
+    Ready,
+    /// The file was handed to the phone: how to find it there.
+    Find,
+    /// More than one file, as a list.
+    Many,
+    Trouble,
+}
+
+impl Step {
+    /// For the styles.
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Connect => "connect",
+            Step::Paste => "paste",
+            Step::Looking => "looking",
+            Step::Choose => "choose",
+            Step::Getting => "getting",
+            Step::Ready => "ready",
+            Step::Find => "find",
+            Step::Many => "many",
+            Step::Trouble => "trouble",
+        }
+    }
+
+    pub fn count(self) -> &'static str {
+        match self {
+            Step::Connect | Step::Trouble => "",
+            Step::Paste | Step::Looking => "Step 1 of 3",
+            Step::Choose => "Step 2 of 3",
+            Step::Getting | Step::Ready | Step::Many => "Step 3 of 3",
+            Step::Find => "Done",
+        }
+    }
+}
+
+/// What the main button does when it is not the file itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    TryAgain,
+    Another,
+}
+
+/// One file this phone asked for.
+#[derive(Clone, Debug, Default)]
+pub struct Save {
+    pub title: String,
+    pub status: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub filename: Option<String>,
+    pub error: Option<String>,
+    pub can_retry: bool,
+    /// The computer has the file and can send it.
+    pub is_ready: bool,
+    pub is_taken: bool,
+}
+
+impl Save {
+    pub fn is_active(&self) -> bool {
+        !self.is_ready && matches!(self.status.as_str(), "queued" | "running" | "done")
+    }
+
+    fn percent(&self) -> Option<u8> {
+        let total = self.bytes_total.filter(|total| *total > 0)?;
+        Some((self.bytes_done.min(total) * 100 / total) as u8)
+    }
+
+    /// How far it is, in a word or two.
+    pub fn progress(&self) -> String {
+        match (self.status.as_str(), self.percent()) {
+            ("queued", _) => "Waiting its turn".to_owned(),
+            // The last part, such as making the MP3, has no numbers.
+            ("done", _) | (_, Some(100)) => "Almost done".to_owned(),
+            (_, Some(percent)) if percent > 0 => format!("{percent}%"),
+            (_, None) if self.bytes_done > 0 => "On its way".to_owned(),
+            _ => "Starting".to_owned(),
+        }
+    }
+
+    pub fn problem(&self) -> String {
+        self.error
+            .clone()
+            .unwrap_or_else(|| "The save stopped before it was done.".to_owned())
+    }
+
+    fn kind(&self) -> Kind {
+        let name = self.filename.as_deref().unwrap_or_default();
+        let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+        match end.to_ascii_lowercase().as_str() {
+            "mp4" | "mov" | "m4v" => Kind::Video,
+            "jpg" | "jpeg" | "png" | "gif" | "heic" | "webp" => Kind::Photo,
+            "mp3" | "m4a" | "aac" | "wav" | "flac" | "opus" | "ogg" => Kind::Song,
+            _ => Kind::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Video,
+    Photo,
+    Song,
+    Other,
+}
+
+/// What the link has, for the choosing step.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub title: String,
+    pub has_video: bool,
+    pub has_song: bool,
+    /// How many big buttons there are; none when it is a plain list.
+    pub buttons: usize,
+    /// Something to know first, such as a playlist that was cut short.
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Situation {
+    /// The phone has no code, or one that no longer works.
+    pub is_stranger: bool,
+    /// Something went wrong; whether the computer is out of reach.
+    pub trouble: Option<(String, bool)>,
+    pub is_looking: bool,
+    pub found: Option<Found>,
+    pub saves: Vec<Save>,
+    pub is_iphone: bool,
+}
+
+/// One screen. An empty text is not shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub step: Step,
+    pub title: String,
+    /// The name of what is being saved.
+    pub subject: String,
+    pub help: String,
+    pub progress: String,
+    /// How full the cat is, of 100.
+    pub level: u8,
+    pub places: Vec<&'static str>,
+    /// The words on the link to the file.
+    pub take: &'static str,
+    pub go: Option<Go>,
+    pub note: &'static str,
+    pub back: &'static str,
+}
+
+impl Screen {
+    fn new(step: Step, title: &str) -> Self {
+        Screen {
+            step,
+            title: title.to_owned(),
+            subject: String::new(),
+            help: String::new(),
+            progress: String::new(),
+            level: 0,
+            places: Vec::new(),
+            take: "",
+            go: None,
+            note: "",
+            back: "",
+        }
+    }
+}
+
+pub fn screen(now: &Situation) -> Screen {
+    if now.is_stranger {
+        let mut screen = Screen::new(Step::Connect, "Connect this phone");
+        screen.help = "On your computer, open Pawket and press More. Then point this phone’s camera at the code.".to_owned();
+        return screen;
+    }
+    if let Some((message, is_away)) = &now.trouble {
+        let title = if *is_away {
+            "Can’t reach your computer"
+        } else {
+            "That didn’t work"
+        };
+        let mut screen = Screen::new(Step::Trouble, title);
+        screen.help = message.clone();
+        screen.go = Some(Go::TryAgain);
+        screen.back = if *is_away { "" } else { ELSE };
+        return screen;
+    }
+    if now.is_looking {
+        let mut screen = Screen::new(Step::Looking, "Finding it");
+        screen.help = "This takes a few seconds.".to_owned();
+        screen.back = ELSE;
+        return screen;
+    }
+    if let Some(found) = &now.found {
+        let title = match (found.buttons, found.has_video, found.has_song) {
+            (0, ..) => "Pick one to save",
+            (1, ..) => "Found it",
+            (2, true, true) => "Video or song?",
+            _ => "What do you want?",
+        };
+        let mut screen = Screen::new(Step::Choose, title);
+        screen.subject = found.title.clone();
+        screen.help = found.note.clone();
+        screen.back = ELSE;
+        return screen;
+    }
+    match now.saves.as_slice() {
+        [] => {
+            let mut screen = Screen::new(Step::Paste, "Paste your link");
+            screen.help =
+                "In YouTube, TikTok or any other app, tap Share, then Copy link.".to_owned();
+            screen
+        }
+        [save] => one(save, now.is_iphone),
+        saves => many(saves),
+    }
+}
+
+fn one(save: &Save, is_iphone: bool) -> Screen {
+    let mut screen = if save.is_taken {
+        find(save.kind(), is_iphone)
+    } else if save.is_ready {
+        let mut screen = Screen::new(Step::Ready, "It’s ready");
+        screen.level = 100;
+        screen.take = "Save to this phone";
+        if is_iphone {
+            screen.note = "When your iPhone asks, tap Download.";
+        }
+        screen.back = "Skip this one";
+        screen
+    } else if save.is_active() {
+        let mut screen = Screen::new(Step::Getting, "Getting it ready");
+        screen.help = "Keep this page open.".to_owned();
+        screen.progress = save.progress();
+        screen.level = save.percent().unwrap_or(0);
+        screen.back = "Cancel";
+        screen
+    } else {
+        let mut screen = Screen::new(Step::Trouble, "That didn’t work");
+        screen.help = save.problem();
+        if save.can_retry {
+            screen.go = Some(Go::TryAgain);
+        }
+        screen.back = ELSE;
+        screen
+    };
+    screen.subject = save.title.clone();
+    screen
+}
+
+/// A web page can't see where the phone put the file, or whether the person
+/// said yes. It can say where to look.
+fn find(kind: Kind, is_iphone: bool) -> Screen {
+    const FILES: &str = "Open the Files app, then Downloads.";
+    let (title, places) = match (is_iphone, kind) {
+        (true, Kind::Video) => (
+            "Put it in your Photos",
+            vec![FILES, "Tap your video.", "Tap Share, then Save Video."],
+        ),
+        (true, Kind::Photo) => (
+            "Put it in your Photos",
+            vec![FILES, "Tap your photo.", "Tap Share, then Save Image."],
+        ),
+        (true, Kind::Song) => ("Play your song", vec![FILES, "Tap your song."]),
+        _ => ("Where to find it", vec![FILES]),
+    };
+    let mut screen = Screen::new(Step::Find, title);
+    screen.level = 100;
+    screen.places = places;
+    screen.go = Some(Go::Another);
+    screen.take = "Didn’t get it? Save it again";
+    screen
+}
+
+fn many(saves: &[Save]) -> Screen {
+    let count = |test: fn(&Save) -> bool| saves.iter().filter(|save| test(save)).count();
+    let ready = count(|save| save.is_ready);
+    let is_all_taken = count(|save| save.is_ready && !save.is_taken) == 0;
+    let is_active = count(Save::is_active) > 0;
+    let mut screen = if is_active {
+        let mut screen = Screen::new(Step::Many, &format!("{ready} of {} ready", saves.len()));
+        screen.help = "Keep this page open. Tap each one to save it to this phone.".to_owned();
+        screen.back = "Cancel the rest";
+        screen
+    } else if is_all_taken && ready > 0 {
+        let mut screen = Screen::new(Step::Many, "All saved");
+        screen.help = "They’re in the Files app, under Downloads.".to_owned();
+        screen.go = Some(Go::Another);
+        screen
+    } else {
+        let mut screen = Screen::new(Step::Many, &format!("{ready} of {} ready", saves.len()));
+        screen.help = "Tap each one to save it to this phone.".to_owned();
+        screen.back = "Skip the rest";
+        screen
+    };
+    screen.level = (ready * 100 / saves.len()) as u8;
+    screen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(done: u64, total: Option<u64>) -> Save {
+        Save {
+            title: "Snowy Nights".to_owned(),
+            status: "running".to_owned(),
+            bytes_done: done,
+            bytes_total: total,
+            ..Save::default()
+        }
+    }
+
+    fn ready(name: &str) -> Save {
+        Save {
+            status: "done".to_owned(),
+            filename: Some(name.to_owned()),
+            is_ready: true,
+            ..running(10, Some(10))
+        }
+    }
+
+    fn with(saves: Vec<Save>) -> Situation {
+        Situation {
+            saves,
+            is_iphone: true,
+            ..Situation::default()
+        }
+    }
+
+    #[test]
+    fn goes_from_the_link_to_the_file() {
+        let mut now = with(Vec::new());
+        assert_eq!(screen(&now).step, Step::Paste);
+        now.is_looking = true;
+        assert_eq!(screen(&now).step, Step::Looking);
+        now.is_looking = false;
+        now.found = Some(Found {
+            title: "Snowy Nights".to_owned(),
+            has_video: true,
+            has_song: true,
+            buttons: 2,
+            note: String::new(),
+        });
+        let choose = screen(&now);
+        assert_eq!(
+            (choose.step, choose.title.as_str()),
+            (Step::Choose, "Video or song?")
+        );
+
+        let getting = screen(&with(vec![running(42, Some(100))]));
+        assert_eq!((getting.step, getting.level), (Step::Getting, 42));
+        assert_eq!(getting.progress, "42%");
+        let done = screen(&with(vec![ready("a.mp4")]));
+        assert_eq!((done.step, done.take), (Step::Ready, "Save to this phone"));
+        assert!(done.go.is_none(), "one main button");
+    }
+
+    #[test]
+    fn every_screen_has_one_way_on() {
+        let failed = Save {
+            status: "failed".to_owned(),
+            can_retry: true,
+            ..running(0, None)
+        };
+        let taken = Save {
+            is_taken: true,
+            ..ready("a.mp3")
+        };
+        for saves in [vec![ready("a.mp4")], vec![failed], vec![taken]] {
+            let screen = screen(&with(saves));
+            let is_file_first = screen.step == Step::Ready;
+            assert_ne!(is_file_first, screen.go.is_some(), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn trouble_comes_first_and_says_what_to_do() {
+        let mut now = with(vec![running(1, Some(2))]);
+        now.trouble = Some(("Check the Wi-Fi.".to_owned(), true));
+        let away = screen(&now);
+        assert_eq!(away.title, "Can’t reach your computer");
+        assert_eq!(away.back, "", "a different link won’t help");
+        now.trouble = Some(("No files at that link.".to_owned(), false));
+        assert_eq!(screen(&now).back, ELSE);
+        now.is_stranger = true;
+        assert_eq!(screen(&now).step, Step::Connect);
+    }
+
+    #[test]
+    fn says_where_the_file_went() {
+        let taken = |name: &str| Save {
+            is_taken: true,
+            ..ready(name)
+        };
+        assert_eq!(screen(&with(vec![taken("a.MP4")])).places.len(), 3);
+        assert_eq!(screen(&with(vec![taken("a.mp3")])).title, "Play your song");
+        let mut android = with(vec![taken("a.mp4")]);
+        android.is_iphone = false;
+        assert_eq!(screen(&android).places.len(), 1);
+    }
+
+    #[test]
+    fn counts_a_playlist() {
+        let mut saves = vec![ready("a.mp3"), ready("b.mp3"), running(1, None)];
+        let some = screen(&with(saves.clone()));
+        assert_eq!(
+            (some.step, some.title.as_str()),
+            (Step::Many, "2 of 3 ready")
+        );
+        assert_eq!(some.back, "Cancel the rest");
+        saves.pop();
+        saves.iter_mut().for_each(|save| save.is_taken = true);
+        let all = screen(&with(saves));
+        assert_eq!(
+            (all.title.as_str(), all.go),
+            ("All saved", Some(Go::Another))
+        );
+    }
+
+    #[test]
+    fn progress_never_looks_stuck_or_wrong() {
+        assert_eq!(running(0, None).progress(), "Starting");
+        assert_eq!(running(5, None).progress(), "On its way");
+        assert_eq!(running(10, Some(10)).progress(), "Almost done");
+        assert_eq!(running(20, Some(10)).progress(), "Almost done");
+        assert_eq!(running(3, Some(0)).progress(), "On its way");
+    }
+}

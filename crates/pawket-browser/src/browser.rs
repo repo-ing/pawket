@@ -4,6 +4,7 @@ mod easy;
 mod folders;
 mod phone;
 mod picker_view;
+mod steps;
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -83,6 +84,7 @@ struct State {
     /// The phone link, as last heard from the engine.
     phone: phone::Link,
     changing_phone: bool,
+    steps: steps::Steps,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -271,6 +273,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         adding_music: None,
         phone: phone::Link::default(),
         changing_phone: false,
+        steps: steps::Steps::default(),
     }));
 
     input("api-base")?.set_value(&state.borrow().connection.base);
@@ -578,13 +581,11 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     if let Some(body) = document.body() {
         body.set_attribute("data-pawket-ready", "true")?;
     }
-    if state.borrow().connection.token.is_empty() {
-        let next = if surface == Surface::Phone {
-            phone::SCAN
-        } else {
-            "Almost there. Open Connection below and paste your pairing code."
-        };
-        status(next, "idle");
+    if surface != Surface::Phone && state.borrow().connection.token.is_empty() {
+        status(
+            "Almost there. Open Connection below and paste your pairing code.",
+            "idle",
+        );
     }
     // A right-click "Save with Pawket" opens the popup with a link to look up.
     let should_inspect =
@@ -622,15 +623,18 @@ async fn inspect(state: Shared) {
             .unwrap_or_default(),
     };
     if let Err(message) = valid_source(&source) {
+        let Ok(field) = input("url-input") else {
+            return;
+        };
+        if phone::is_phone() {
+            steps::refuse(&field);
+            return;
+        }
         status(&message, "error");
-        let _ = input("url-input").and_then(|field| field.focus());
+        let _ = field.focus();
         return;
     }
     if state.borrow().connection.token.is_empty() {
-        if state.borrow().surface == Surface::Phone {
-            status(phone::SCAN, "error");
-            return;
-        }
         show_connection(&state, true);
         status(
             "Pair with Pawket first. Open Connection and paste your pairing code.",
@@ -642,6 +646,7 @@ async fn inspect(state: Shared) {
     let (connection, revision) = begin_request(&state);
     busy(true, "Looking…");
     status("Looking for files…", "busy");
+    steps::looking(&state, true);
     let body = serde_json::json!({ "url": source });
     let result = request_json(&connection, "/v1/inspect", Some(body), 45_000).await;
     if !finish_request(&state, revision) {
@@ -654,7 +659,11 @@ async fn inspect(state: Shared) {
         })
     }) {
         Ok(media) if media.formats.is_empty() => {
-            status("No files found at that link.", "error");
+            let error = ApiError {
+                message: "No files found at that link.".to_owned(),
+                pairing: false,
+            };
+            show_error(&state, error);
             refocus("url-input");
         }
         Ok(media) => {
@@ -674,6 +683,7 @@ async fn inspect(state: Shared) {
                 return;
             }
             set_badge("online", "Ready");
+            steps::looking(&state, false);
             // Looking up locks the link box, which drops the keyboard's
             // place. The results are what comes next.
             refocus("media-title");
@@ -756,9 +766,12 @@ async fn save_asked(state: &Shared, kind: Option<ask::Kind>) -> bool {
 
 /// What to say when a playlist is longer than Pawket lists.
 fn only_part_of_playlist(state: &Shared) -> Option<String> {
-    let state = state.borrow();
-    let left_out = &state.media.as_ref()?.unsupported;
-    left_out
+    shortened(state.borrow().media.as_ref()?)
+}
+
+fn shortened(media: &MediaInfo) -> Option<String> {
+    media
+        .unsupported
         .iter()
         .find(|part| part.kind == "playlist")
         .map(|part| part.reason.clone())
@@ -846,6 +859,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
     let mut started = 0usize;
     let mut failure: Option<ApiError> = None;
     let mut saved_into = None;
+    let mut ids = Vec::new();
     for format_id in &format_ids {
         if format_ids.len() > 1 {
             // On the button, so screen readers don't hear every number.
@@ -870,6 +884,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
                     let mut state = state.borrow_mut();
                     state.watched_jobs.push(id.to_owned());
                     state.batch.push(id.to_owned());
+                    ids.push(id.to_owned());
                     saved_into = saved_into.or_else(|| folder_of(&value, id));
                 }
             }
@@ -883,8 +898,9 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
         return;
     }
     state.borrow_mut().jobs_revision += 1;
+    steps::began(&state, ids);
     match failure {
-        Some(error) if started == 0 => show_error(&state, error),
+        Some(error) if started == 0 || surface == Surface::Phone => show_error(&state, error),
         Some(error) => status(
             &format!(
                 "Started {started} of {} downloads. Then this happened: {}",
@@ -1303,6 +1319,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
                 return false;
             }
         },
+        Err(error) if surface == Surface::Phone => return steps::lost(state, error).await,
         Err(error) => {
             show_error(state, error);
             return false;
@@ -1325,11 +1342,18 @@ async fn refresh_jobs(state: &Shared) -> bool {
     if state.borrow().jobs_revision != revision {
         return true;
     }
+    // A terminal row can still be cleaning up its previous attempt. Keep
+    // watching until Retry becomes available, including in a reopened popup.
+    // None identifies an older engine that does not expose action flags.
+    let needs_polling = mine.iter().any(Job::needs_polling);
+    if surface == Surface::Phone {
+        steps::heard(state, mine);
+        return needs_polling;
+    }
     let pending = state.borrow().job_actions.clone();
-    if render_jobs(&connection, surface, &mine, &pending).is_err() {
+    if render_jobs(&connection, &mine, &pending).is_err() {
         hidden("jobs", true);
     }
-    phone::show_hint(&state.borrow(), &mine);
     if std::mem::take(&mut state.borrow_mut().show_jobs) {
         bring_jobs_into_view();
     }
@@ -1337,10 +1361,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
         load_history(state.clone()).await;
         folders::load(state).await;
     }
-    // A terminal row can still be cleaning up its previous attempt. Keep
-    // watching until Retry becomes available, including in a reopened popup.
-    // None identifies an older engine that does not expose action flags.
-    mine.iter().any(Job::needs_polling)
+    needs_polling
 }
 
 /// Hand a finished file to the browser, once. The engine lets only the
@@ -1392,7 +1413,7 @@ fn jobs_shape(jobs: &[Job], rows: &[usize], waiting: usize, pending: &[String]) 
     format!("{waiting}|{}", rows.join("|"))
 }
 
-fn show_job_progress(row: &Element, surface: Surface, job: &Job) -> Result<(), JsValue> {
+fn show_job_progress(row: &Element, job: &Job) -> Result<(), JsValue> {
     if let Some(bar) = row.query_selector("progress")? {
         // Without a value the bar shows as "working, size unknown".
         if let Some(total) = job
@@ -1404,7 +1425,7 @@ fn show_job_progress(row: &Element, surface: Surface, job: &Job) -> Result<(), J
         }
     }
     if let Some(detail) = row.query_selector("span")? {
-        let text = job_detail(surface, job);
+        let text = job_detail(job);
         if detail.text_content().as_deref() != Some(text.as_str()) {
             detail.set_text_content(Some(&text));
         }
@@ -1412,12 +1433,7 @@ fn show_job_progress(row: &Element, surface: Surface, job: &Job) -> Result<(), J
     Ok(())
 }
 
-fn render_jobs(
-    connection: &Connection,
-    surface: Surface,
-    jobs: &[Job],
-    pending: &[String],
-) -> Result<(), JsValue> {
+fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Result<(), JsValue> {
     const SHAPE: &str = "data-shape";
     let document = document()?;
     let list = element("jobs-list")?;
@@ -1428,7 +1444,7 @@ fn render_jobs(
         let drawn = list.children();
         for (position, &index) in rows.iter().enumerate() {
             if let Some(row) = drawn.item(position as u32) {
-                show_job_progress(&row, surface, &jobs[index])?;
+                show_job_progress(&row, &jobs[index])?;
             }
         }
         return Ok(());
@@ -1459,7 +1475,7 @@ fn render_jobs(
             row.append_child(&bar)?;
         }
         row.append_child(&*document.create_element("span")?)?;
-        show_job_progress(&row, surface, job)?;
+        show_job_progress(&row, job)?;
         let actions = document.create_element("div")?;
         actions.set_class_name("job-actions");
         for (action, label) in job_actions(job) {
@@ -1486,13 +1502,7 @@ fn render_jobs(
                 let again: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
                 again.set_href(&href);
                 again.set_download(filename);
-                if surface == Surface::Phone {
-                    again.set_class_name("take-file");
-                    again.set_text_content(Some("Save to this phone"));
-                    again.set_attribute("aria-label", &format!("Save to this phone: {heading}"))?;
-                } else {
-                    again.set_text_content(Some("Download again"));
-                }
+                again.set_text_content(Some("Download again"));
                 again.set_attribute("rel", "noopener noreferrer")?;
                 actions.append_child(&again)?;
             }
@@ -1558,15 +1568,15 @@ const PICTURES: [&str; 9] = [
 ];
 
 /// One line describing where a job stands, and the engine's note about it.
-fn job_detail(surface: Surface, job: &Job) -> String {
-    let status = job_status(surface, job);
+fn job_detail(job: &Job) -> String {
+    let status = job_status(job);
     match job.note.as_deref().filter(|_| job.status == "done") {
         Some(note) => format!("{status} · {note}"),
         None => status,
     }
 }
 
-fn job_status(surface: Surface, job: &Job) -> String {
+fn job_status(job: &Job) -> String {
     match job.status.as_str() {
         "queued" => "Waiting its turn".to_owned(),
         // Sites like YouTube take a few seconds before the first byte arrives.
@@ -1585,7 +1595,6 @@ fn job_status(surface: Surface, job: &Job) -> String {
             job.folder.as_deref().unwrap_or("Pawket"),
             job.filename.as_deref().unwrap_or("File")
         ),
-        "done" if surface == Surface::Phone => format!("Ready · {}", human_bytes(job.bytes_done)),
         "done" => format!("Saved · {}", human_bytes(job.bytes_done)),
         "cancelled" => "Cancelled".to_owned(),
         "interrupted" => job
@@ -1735,13 +1744,8 @@ async fn check_health(state: Shared) {
         }
         _ => {
             set_badge("offline", "Not running");
-            if !state.borrow().busy && state.borrow().media.is_none() {
-                let message = if state.borrow().surface == Surface::Phone {
-                    phone::UNREACHABLE
-                } else {
-                    "Pawket isn’t running. Start it, then try again."
-                };
-                status(message, "error");
+            if !state.borrow().busy && state.borrow().media.is_none() && !phone::is_phone() {
+                status("Pawket isn’t running. Start it, then try again.", "error");
             }
         }
     }
@@ -2047,16 +2051,16 @@ fn busy(value: bool, inspect_label: &str) {
 }
 
 fn show_error(state: &Shared, error: ApiError) {
+    if state.borrow().surface == Surface::Phone {
+        steps::failed(state, error);
+        return;
+    }
     if error.pairing && state.borrow().surface == Surface::Web {
         // The page gets its code from Pawket itself; a new one takes a reload.
         status(
             "Pawket restarted. Reload this page, then try again.",
             "error",
         );
-        return;
-    }
-    if error.pairing && state.borrow().surface == Surface::Phone {
-        status(phone::SCAN, "error");
         return;
     }
     if error.pairing {
@@ -2083,8 +2087,9 @@ fn status(message: &str, kind: &str) {
         element.set_text_content(Some(message));
         let _ = element.set_attribute("data-state", kind);
     }
-    // Repo Cat reacts to the same states: idle, busy, success, error.
-    if let Ok(cat) = element("repo-cat") {
+    // Repo Cat reacts to the same states: idle, busy, success, error. On a
+    // phone it goes by the step instead.
+    if let Some(cat) = element("repo-cat").ok().filter(|_| !phone::is_phone()) {
         let mood = if kind == "ready" { "success" } else { kind };
         let _ = cat.set_attribute("data-mood", mood);
     }
