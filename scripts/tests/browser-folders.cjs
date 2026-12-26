@@ -182,6 +182,7 @@ async function sentence(browser, base) {
 
   // One press stops all of them, last in line first.
   // Every row's button and bar say which song they belong to.
+  await page.waitForFunction(() => document.querySelectorAll('#jobs-list [aria-label]').length > 1);
   const names = await page.locator('#jobs-list [aria-label]').evaluateAll(all => all.map(e => e.getAttribute('aria-label')));
   assert.ok(names.length > 1 && new Set(names).size === names.length, names.join(' | '));
   await page.click('#cancel-jobs');
