@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'scripts/release/windows/**'
+      - 'crates/pawket-quiet/**'
+      - 'crates/pawket/src/server/always/**'
       - '.github/workflows/windows-installer.yml'
 permissions:
   contents: read
@@ -15,15 +17,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Prepare compiler and public engine
+      - name: Prepare the installer's compiler
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
           "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
-          gh release download v0.3.0 --pattern pawket-windows-x64.zip
-      - run: python scripts/release/windows/build.py pawket-windows-x64.zip Pawket-Setup.exe
+      - name: Build Pawket
+        run: cargo +stable build --release --locked -p pawket -p pawket-quiet
+      - name: Build the installer
+        shell: bash
+        run: |
+          archive=dist/pawket-windows-x64.zip
+          python scripts/release/package.py windows-x64 target/release/pawket.exe "$archive"
+          python scripts/release/windows/build.py "$archive" Pawket-Setup.exe --sha256 "$(sha256sum "$archive" | cut -d ' ' -f 1)"
       - run: ./scripts/release/windows/test.ps1 -Installer ./Pawket-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
