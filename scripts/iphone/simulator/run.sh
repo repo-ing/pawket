@@ -11,7 +11,7 @@ mkdir -p "$2/shots" "$2/pawket"
 out=$(cd "$2" && pwd)
 shift 2
 tests=("$@")
-[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut TextProbe BigText)
+[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut TextChanges BigText)
 clip=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
 port=4351
 
@@ -52,26 +52,26 @@ xcodebuild build-for-testing -quiet -project "$here/Phone.xcodeproj" -scheme Pho
 failed=0
 for test in "${tests[@]}"; do
   size=large
-  case $test in BigText | TextProbe) size=accessibility-extra-extra-extra-large ;; esac
+  case $test in BigText) size=accessibility-extra-extra-extra-large ;; esac
   xcrun simctl ui "$sim" content_size $size
   printf %s "$clip" | xcrun simctl pbcopy "$sim"
   xcrun simctl terminate "$sim" com.apple.mobilesafari 2>/dev/null
   start=$SECONDS
+  # While the page is open, for the test that watches it change.
+  [ "$test" != TextChanges ] || (sleep 60; xcrun simctl ui "$sim" content_size accessibility-extra-extra-extra-large) &
   TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots TEST_RUNNER_PAWKET_PROBE=http://$address:4352/probe.html \
     xcodebuild test-without-building -project "$here/Phone.xcodeproj" -scheme PhoneTests \
     -destination "id=$sim" -derivedDataPath "$out/build" -only-testing "PhoneTests/PhoneTests/test$test" \
-    -test-timeouts-enabled YES -default-test-execution-time-allowance 300 > "$out/$test.log" 2>&1
+    -test-timeouts-enabled YES -default-test-execution-time-allowance 600 > "$out/$test.log" 2>&1
   code=$?
   word=passed
   [ $code -eq 0 ] || { word=FAILED; failed=1; }
   echo "$test: $word in $((SECONDS - start)) s"
   grep -h -E 'NOTE: |error: ' "$out/$test.log" | sort -u | sed 's/#k=[a-z0-9]*/#k=…/g; s/^/    /'
-done
-
-echo "On the phone:"
-find "$home" \( -name 'sintel*' -o -path '*/DCIM/*' \) -type f 2>/dev/null | while read -r file; do
-  about=$(ffprobe -v error -show_entries stream=codec_name,height:format=duration -of csv=p=0 "$file" 2>/dev/null | tr '\n' ' ')
-  echo "    ${file#"$home"/}: $about"
+  find "$home" \( -name 'sintel*' -o -path '*/Media/DCIM/*' \) -type f -newer "$out/boot.log" 2>/dev/null | while read -r file; do
+    about=$(ffprobe -v error -show_entries stream=codec_name:format=duration -of csv=p=0 "$file" 2>/dev/null | sort -u | head -4 | tr '\n' ' ')
+    echo "    on the phone: $(basename "$(dirname "$file")")/$(basename "$file") $about"
+  done
 done
 rm -rf "$out/build"
 exit $failed

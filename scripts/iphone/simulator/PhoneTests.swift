@@ -29,25 +29,39 @@ final class PhoneTests: XCTestCase {
         try save("Save song", ends: "Play your song")
     }
 
-    /// What Safari tells a page about the phone's text size.
-    func testTextProbe() throws {
-        for turn in 1 ... 2 {
-            XCUIDevice.shared.system.open(URL(string: setting("PROBE"))!)
-            sleep(turn == 1 ? 12 : 5)
-            shot("probe-\(turn)")
-            for line in safari.webViews.staticTexts.allElementsBoundByIndex.map(\.label) where line.contains("=") { note(line) }
-            XCUIDevice.shared.press(.home)
-            sleep(2)
-        }
+    /// The text size changes while the page is open. `run.sh` does that after
+    /// a minute.
+    func testTextChanges() throws {
+        try open()
+        let paste = safari.webViews.buttons["Paste"]
+        try need(paste, "the Paste button")
+        sleep(3)
+        note("before: \(Int(paste.frame.height)) high")
+        shot("before")
+        XCUIDevice.shared.press(.home)
+        sleep(75)
+        safari.activate()
+        sleep(8)
+        shot("back")
+        note("back on the page: \(Int(paste.frame.height)) high")
+        let height = paste.frame.height
+        XCUIDevice.shared.system.open(URL(string: setting("PROBE"))!)
+        let line = safari.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS '5s html='")).firstMatch
+        if line.waitForExistence(timeout: 60) { note(line.label) }
+        shot("probe")
+        XCTAssertGreaterThan(height, 70, "the button grew with the text")
     }
 
     /// Run with the phone's text at its largest.
     func testBigText() throws {
         try open()
-        shot("big-paste")
         let paste = safari.webViews.buttons["Paste"]
+        try need(paste, "the Paste button")
+        sleep(8)
+        shot("big-paste")
+        tree(safari, "big")
         let window = safari.windows.firstMatch.frame
-        note("Paste is \(Int(paste.frame.width)) by \(Int(paste.frame.height)), the window \(Int(window.width)) by \(Int(window.height))")
+        note("Paste is at \(paste.frame), in a window of \(window.size)")
         XCTAssertTrue(paste.isHittable, "the main button is on the screen")
         XCTAssertGreaterThan(paste.frame.height, 70, "the button grew with the text")
         XCTAssertLessThanOrEqual(paste.frame.maxX, window.maxX, "nothing sticks out")
@@ -64,9 +78,11 @@ final class PhoneTests: XCTestCase {
         try reveal(add, in: safari)
         shot("home-share")
         add.tap()
-        try need(safari.buttons["Add"], "Add")
+        let confirm = safari.buttons["Add"]
+        try need(confirm, "Add")
+        for _ in 0 ..< 20 where !confirm.isEnabled { sleep(1) }
         shot("home-add")
-        safari.buttons["Add"].tap()
+        confirm.tap()
         let icon = springboard.icons["Pawket"]
         try need(icon, "the icon", 20)
         shot("home-icon")
@@ -124,9 +140,23 @@ final class PhoneTests: XCTestCase {
         menu(shortcuts, "Paste").tap()
         sleep(1)
         shot("shortcut-pasted")
-        any(shortcuts, "Add Shortcut", "Done").tap()
-        sleep(3)
+        tree(shortcuts, "keyboard")
+        note("Add Shortcut can be pressed with the keyboard up: \(shortcuts.buttons["Add Shortcut"].isHittable)")
+        let keys = shortcuts.keyboards.firstMatch.frame
+        let corner = CGPoint(x: keys.maxX - 40, y: keys.minY - 84)
+        if let close = shortcuts.buttons.allElementsBoundByIndex.first(where: { $0.frame.contains(corner) }) {
+            note("closed the keyboard with '\(close.label)'")
+            close.tap()
+        } else {
+            tap(corner)
+        }
+        sleep(2)
+        shot("shortcut-closed")
+        try need(shortcuts.buttons["Add Shortcut"], "Add Shortcut", 5, in: shortcuts)
+        shortcuts.buttons["Add Shortcut"].tap()
+        sleep(5)
         shot("shortcut-added")
+        tree(shortcuts, "added")
 
         // Any page with a link will do; this one is the video itself.
         XCUIDevice.shared.system.open(URL(string: setting("CLIP"))!)
@@ -136,17 +166,18 @@ final class PhoneTests: XCTestCase {
         try reveal(pawket, in: safari)
         shot("share-pawket")
         pawket.tap()
-        for turn in 0 ..< 40 {
-            for app in [safari, springboard, shortcuts] {
-                for word in ["Video", "Allow", "Always Allow", "Allow Full Access", "Allow Access to All Photos"] where app.buttons[word].exists {
-                    shot("share-\(word.lowercased().replacingOccurrences(of: " ", with: "-"))")
-                    app.buttons[word].tap()
-                }
-            }
-            if turn % 10 == 9 { shot("share-wait") }
-            if any(springboard, "Saved to Photos.").exists { break }
+        var pressed: [String] = []
+        for _ in 0 ..< 40 {
             sleep(1)
+            let words = read()
+            if words.contains(where: { $0.word.contains("Saved to Photos") }) { break }
+            let answers = ["Video", "Always Allow", "Allow", "Allow Once", "Allow Full Access", "Allow Access to All Photos", "OK"]
+            guard let answer = answers.lazy.compactMap({ answer in words.first { $0.word == answer } }).first else { continue }
+            pressed.append(answer.word)
+            shot("share-\(answer.word.lowercased().replacingOccurrences(of: " ", with: "-"))")
+            tap(answer.place)
         }
+        note("answered: \(pressed.joined(separator: ", "))")
         shot("share-end")
         photos.launch()
         sleep(5)
@@ -184,24 +215,30 @@ final class PhoneTests: XCTestCase {
     private func tapSmallPaste(besides button: CGRect) throws {
         for _ in 0 ..< 6 {
             sleep(1)
-            guard let place = read("Paste").first(where: { !button.contains($0) }) else { continue }
+            guard let place = read().first(where: { $0.word == "Paste" && !button.contains($0.place) })?.place else { continue }
             shot("bubble")
-            springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.x, dy: place.y)).tap()
+            tap(place)
             return
         }
         try stuck("no small Paste on the screen")
     }
 
-    /// Where a word stands on the screen, in points.
-    private func read(_ word: String) -> [CGPoint] {
+    private func tap(_ place: CGPoint) {
+        springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.x, dy: place.y)).tap()
+    }
+
+    /// The words on the screen and where they stand, in points.
+    private func read() -> [(word: String, place: CGPoint)] {
         let picture = XCUIScreen.main.screenshot().image
         guard let image = picture.cgImage else { return [] }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { note("can't read the screen: \(error)") }
-        let found = (request.results ?? []).filter { $0.topCandidates(1).first?.string == word }
-        return found.map { CGPoint(x: $0.boundingBox.midX * picture.size.width, y: (1 - $0.boundingBox.midY) * picture.size.height) }
+        return (request.results ?? []).compactMap { found in
+            guard let word = found.topCandidates(1).first?.string else { return nil }
+            return (word, CGPoint(x: found.boundingBox.midX * picture.size.width, y: (1 - found.boundingBox.midY) * picture.size.height))
+        }
     }
 
     private func save(_ choice: String, ends title: String) throws {
@@ -216,7 +253,7 @@ final class PhoneTests: XCTestCase {
         shot("ask")
         safari.buttons["Download"].tap()
         try need(any(safari, title), title, 20)
-        sleep(2)
+        sleep(8)
         shot("find")
     }
 
