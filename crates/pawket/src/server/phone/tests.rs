@@ -244,7 +244,6 @@ async fn a_phones_key_opens_nothing_else() {
         "/v1/history",
         "/v1/folders",
         "/v1/routes",
-        "/v1/phone",
         "/v1/capabilities",
     ] {
         let said = ask(&router, Method::GET, path, &mine, "").await;
@@ -261,6 +260,13 @@ async fn a_phones_key_opens_nothing_else() {
         let said = ask(&router, Method::POST, path, &mine, "{}").await;
         assert_eq!(said.status, StatusCode::NOT_FOUND, "{path}");
     }
+    // It may read its own address, which it needs the key for, and no more.
+    let said = ask(&router, Method::GET, "/v1/phone", &mine, "").await;
+    assert!(said.json()["link"].as_str().unwrap().ends_with(&key));
+    let said = ask(&router, Method::GET, "/v1/phone", &[], "").await;
+    assert_eq!(said.status, StatusCode::UNAUTHORIZED);
+    let said = ask(&router, Method::POST, "/v1/phone", &mine, "{}").await;
+    assert_eq!(said.status, StatusCode::METHOD_NOT_ALLOWED);
     let local = build_router(state.clone(), None);
     let extra = [("host", "127.0.0.1:3987"), mine[0]];
     let said = ask(&local, Method::GET, "/v1/jobs", &extra, "").await;

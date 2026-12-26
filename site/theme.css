@@ -113,7 +113,7 @@ h1 em {
 .actions a:not(.primary) .verb { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .note { margin-top: 18px; font-size: 14px; color: var(--faint); }
-[data-os="mac"] [data-needs="windows"], [data-os="windows"] [data-needs="mac"], [data-os="iphone"] .note { display: none; }
+[data-os="mac"] [data-needs="windows"], [data-os="windows"] [data-needs="mac"], [data-os="phone"] .note { display: none; }
 
 /* App window */
 .window {

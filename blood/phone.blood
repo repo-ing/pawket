@@ -305,6 +305,8 @@ priv fn phone_route(state: ServerState, request: ServerRequest, progress: Progre
     let path = request.path.clone()
     let reads = request.method == "GET" || request.method == "HEAD"
     let posts = request.method == "POST"
+    // Its own address, for the iPhone shortcut.
+    if path == "/v1/phone" { return if reads { ServerReply.json(std.json.encode(state.phone.view())) } else { server_wrong_method("GET, HEAD") } }
     if path == "/v1/inspect" { return if posts { server_inspect(state, request, progress)? } else { server_wrong_method("POST") } }
     if path == "/v1/share" { return if posts { phone_share(state, request, progress)? } else { server_wrong_method("POST") } }
     if path == "/v1/jobs" {

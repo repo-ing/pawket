@@ -39,7 +39,7 @@ X support, yt-dlp stream handling, persistent job recovery, cancellation, manual
 1. Checks with the installed extension's real browser permissions. Completion notifications, drop, paste, share sheets, Services and the Mac shortcut are in place.
 2. Broader live provider and signed-in-media verification. Public links are now checked weekly and the results are published in [Reliability](RELIABILITY.md); signed-in media is not covered yet.
 3. Remote API and streamable HTTP MCP only after deployment/authentication and abuse controls are concrete.
-4. Further native/mobile sharing integrations if daily use demonstrates the need; the current iPhone handoff uses a-Shell mini and SW-DLT.
+4. Further native/mobile sharing integrations if daily use demonstrates the need; phones save through the computer over the phone link, and iPhones can add a shortcut to the Share menu.
 
 Maintain the one-input web experience throughout. Keep advanced preferences in a small disclosure panel. Tool descriptions and schemas should match actual backend behavior.
 

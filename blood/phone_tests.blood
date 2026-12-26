@@ -163,12 +163,16 @@ test "a phone needs its own key, and it opens nothing else" {
             assert said.code() == "pairing_required"
         }
         assert pt_with(state, key, "GET", "/v1/jobs", "").status == 200
-        for path in ["/v1/history", "/v1/folders", "/v1/routes", "/v1/phone", "/v1/capabilities"] {
+        for path in ["/v1/history", "/v1/folders", "/v1/routes", "/v1/capabilities"] {
             assert pt_with(state, key, "GET", path, "").status == 404
         }
         for path in ["/v1/folder/open", "/v1/folder/choose", "/v1/folders/open", "/v1/phone/off", "/v1/history/clear", "/v1/download", "/v1/jobs/clear"] {
             assert pt_with(state, key, "POST", path, "{}").status == 404
         }
+        // It may read its own address, which it needs the key for, and no more.
+        assert pt_with(state, key, "GET", "/v1/phone", "").body.contains(key)
+        assert pt_with(state, "", "GET", "/v1/phone", "").status == 401
+        assert pt_with(state, key, "POST", "/v1/phone", "{}").code() == "method_not_allowed"
         assert pt_with(state, key, "DELETE", "/v1/jobs", "").code() == "method_not_allowed"
         // Nor is it any use for the computer's own page.
         let progress = Progress.new()

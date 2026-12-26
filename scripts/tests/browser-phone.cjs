@@ -38,7 +38,7 @@ async function open(browser, base, { phone = false, hash = '', width, agent } = 
     if (request.headers()['x-pawket-token'] !== engine.key) {
       return reply({ error: { code: 'pairing_required', message: 'Pair first.' } }, 401);
     }
-    if (pathname.startsWith('/v1/phone')) {
+    if (!phone && pathname.startsWith('/v1/phone')) {
       const action = pathname.split('/')[3];
       if (action === 'on' || action === 'forget') {
         engine.made += 1;
@@ -48,6 +48,7 @@ async function open(browser, base, { phone = false, hash = '', width, agent } = 
       if (action === 'off') engine.phone = { on: false };
       return reply(engine.phone);
     }
+    if (phone && pathname === '/v1/phone') return reply({ on: true, link: `${base}/#k=${key}`, lasting: `http://my-mac.local:3988/#k=${key}` });
     if (pathname === '/v1/inspect') return reply(media(request.postDataJSON().url));
     if (pathname === '/v1/jobs' && request.method() === 'POST') {
       const body = request.postDataJSON();
@@ -141,6 +142,14 @@ async function onPhone(browser, base) {
   assert.ok(!engine.asked.some(path => path.endsWith('/delivered')), 'nothing is taken without a tap');
   assert.ok(await fits(page));
 
+  // Pawket in the Share menu: the code is the one that lasts.
+  await page.waitForSelector('#one-tap:not([hidden])');
+  assert.equal(await page.inputValue('#phone-key'), `http://my-mac.local:3988/#k=${key}`);
+  await page.tap('#copy-phone-key');
+  await page.waitForFunction(() => document.querySelector('#one-tap-status').textContent !== '');
+  assert.equal(await text(page, '#one-tap-status'), 'Copied.');
+  assert.ok(await fits(page));
+
   // Without the key in the address, the phone still knows it.
   await page.goto(`${base}/phone`);
   await page.waitForSelector('.take-file');
@@ -163,6 +172,7 @@ async function strangers(browser, base) {
   await page.keyboard.press('Enter');
   await says(page, 'Scan the code');
   assert.deepEqual(engine.asked, [], 'nothing is asked without a key');
+  assert.equal(await page.locator('#one-tap').isVisible(), false);
   assert.ok(await fits(page));
   await close();
 
@@ -174,6 +184,7 @@ async function strangers(browser, base) {
   finish(android.engine, 'a-clip.mp3');
   await android.page.waitForSelector('.take-file');
   assert.equal(await android.page.locator('#phone-hint').isVisible(), false);
+  assert.equal(await android.page.locator('#one-tap').isVisible(), false, 'only iPhones have Shortcuts');
   assert.ok(await fits(android.page));
   assert.deepEqual([...engine.errors, ...android.engine.errors], []);
   await android.close();

@@ -345,6 +345,8 @@ fn router(state: AppState, assets: Option<&FilePath>) -> Router {
     page_files(assets)
         .route("/", get(index))
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        // Its own address, for the iPhone shortcut.
+        .route("/v1/phone", get(address))
         .route("/v1/inspect", post(inspect))
         .route("/v1/jobs", get(list).post(start))
         .route("/v1/jobs/{id}/{action}", post(act))
@@ -424,6 +426,10 @@ async fn index() -> Html<String> {
         // With it, a Home Screen icon would open the page without its key.
         .replace(r#"<link rel="manifest" href="/manifest.webmanifest">"#, "");
     Html(page)
+}
+
+async fn address(State(state): State<AppState>) -> Response {
+    Json(state.phone.view()).into_response()
 }
 
 fn jobs_of(state: &AppState, client: &str) -> Vec<crate::jobs::JobView> {

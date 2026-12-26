@@ -2,13 +2,14 @@
 //! it on and shows the code to scan, and what is different on the phone.
 
 use super::{
-    document, element, hidden, request_json, set_button_text, status, valid_token, watch_jobs,
-    window, Connection, Job, Shared, State, Surface,
+    document, element, hidden, input, request_json, set_button_text, status, valid_token,
+    watch_jobs, window, Connection, Job, Shared, State, Surface,
 };
 use crate::qr;
 use serde::Deserialize;
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::HtmlDocument;
 
 const PANEL: &str = "phone";
 const CODE: &str = "phone-qr";
@@ -29,6 +30,9 @@ pub(super) struct Link {
     /// The address with the key, for the code.
     #[serde(default)]
     link: Option<String>,
+    /// The same by this computer's name, which outlives its number.
+    #[serde(default)]
+    lasting: Option<String>,
     #[serde(default)]
     problem: Option<String>,
 }
@@ -37,6 +41,7 @@ pub(super) struct Link {
 
 pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     if state.borrow().surface == Surface::Phone {
+        bind_one_tap(state)?;
         return bind_waking(state);
     }
     if element(PANEL).is_err() {
@@ -194,19 +199,60 @@ fn bind_waking(state: &Shared) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// iPhones can have Pawket in the Share menu, through a shortcut that asks
+/// for this phone's code once.
+fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
+    if !is_iphone() || state.borrow().connection.token.is_empty() {
+        return Ok(());
+    }
+    super::bind("copy-phone-key", "click", |_| {
+        let is_copied = input("phone-key").is_ok_and(|field| {
+            let _ = field.focus();
+            field.select();
+            // The newer clipboard needs https, which a home network has not.
+            document()
+                .ok()
+                .and_then(|page| page.dyn_into::<HtmlDocument>().ok())
+                .is_some_and(|page| page.exec_command("copy").unwrap_or(false))
+        });
+        if let Ok(line) = element("one-tap-status") {
+            line.set_text_content(Some(if is_copied {
+                "Copied."
+            } else {
+                "Press and hold the code to copy it."
+            }));
+        }
+    })?;
+    let connection = state.borrow().connection.clone();
+    spawn_local(async move {
+        let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await else {
+            return;
+        };
+        let link: Link = serde_json::from_value(value).unwrap_or_default();
+        if let (Some(code), Ok(field)) = (link.lasting.or(link.link), input("phone-key")) {
+            field.set_value(&code);
+            hidden("one-tap", false);
+        }
+    });
+    Ok(())
+}
+
+fn is_iphone() -> bool {
+    window()
+        .and_then(|window| window.navigator().user_agent())
+        .is_ok_and(|agent| agent.contains("iPhone") || agent.contains("iPad"))
+}
+
 /// What to do with a finished file, where the phone needs telling: iPhones
 /// put every download in Files, videos too.
 pub(super) fn show_hint(state: &State, jobs: &[Job]) {
     if state.surface != Surface::Phone {
         return;
     }
-    let is_iphone = window()
-        .and_then(|window| window.navigator().user_agent())
-        .is_ok_and(|agent| agent.contains("iPhone") || agent.contains("iPad"));
     let has_picture = jobs.iter().any(|job| {
         let name = job.filename.as_deref().unwrap_or_default();
         let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
         job.url.is_some() && ["mp4", "mov", "m4v", "jpg", "jpeg", "png", "gif"].contains(&kind)
     });
-    hidden(HINT, !(is_iphone && has_picture));
+    hidden(HINT, !(is_iphone() && has_picture));
 }

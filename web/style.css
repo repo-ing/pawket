@@ -407,3 +407,12 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 [data-surface="phone"] .job-actions > * { flex: 1; min-height: 2.75rem; }
 /* iPhones zoom into any box with smaller text. */
 [data-surface="phone"] #url-input { font-size: 1rem; }
+.one-tap { max-width: 720px; margin: -32px auto 56px; color: var(--text-2); font-size: 0.9375rem; line-height: 1.6; }
+.one-tap h2 { margin-bottom: 4px; color: var(--text); font-size: 1.125rem; line-height: 1.3; font-weight: 550; }
+.one-tap ol { margin: 14px 0 0; padding-left: 1.4em; }
+.one-tap li + li { margin-top: 12px; }
+.one-tap strong { color: var(--text); font-weight: 550; }
+.one-tap a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.one-tap-code { display: flex; gap: 8px; margin-top: 6px; }
+.one-tap-code input { flex: 1; min-width: 0; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }
+.one-tap-code button { height: 2.75rem; }
