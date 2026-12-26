@@ -33,8 +33,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
         if: runner.arch == 'ARM64'
-      - name: FFmpeg
-        run: brew install --quiet ffmpeg
+      # Homebrew would build FFmpeg from its source on an Intel Mac.
+      - name: The media tools that come with Pawket
+        run: |
+          python3 scripts/release/media_tools.py "macos-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}" "$RUNNER_TEMP/media"
+          echo "$RUNNER_TEMP/media/tools" >> "$GITHUB_PATH"
       - name: Build Pawket in Blood
         if: runner.arch == 'ARM64'
         working-directory: blood

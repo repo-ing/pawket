@@ -74,7 +74,7 @@ for test in "${tests[@]}"; do
   echo "$test: $word in $((SECONDS - start)) s"
   grep -h -E 'NOTE: |error: ' "$out/$test.log" | sort -u | sed 's/#k=[a-z0-9]*/#k=…/g; s/^/    /'
   find "$home" \( -name 'sintel*' -o -path '*/Media/DCIM/*' \) -type f -newer "$out/boot.log" 2>/dev/null | while read -r file; do
-    about=$(ffprobe -v error -show_entries stream=codec_name:format=duration -of csv=p=0 "$file" 2>/dev/null | sort -u | head -4 | tr '\n' ' ')
+    about=$(ffmpeg -hide_banner -i "$file" 2>&1 | grep -o -E 'Duration: [0-9:.]+|(Video|Audio): [a-z0-9]+' | tr '\n' ' ')
     echo "    on the phone: $(basename "$(dirname "$file")")/$(basename "$file") $about"
   done
 done
