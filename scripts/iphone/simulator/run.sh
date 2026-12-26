@@ -39,11 +39,18 @@ sim=$(xcrun simctl list devices available --json | jq -r '
 xcrun simctl list devices available | grep "$sim"
 xcrun simctl bootstatus "$sim" -b > "$out/boot.log" 2>&1
 # A new iPhone is busy with itself at first, too busy to show anything.
-for _ in $(seq 20); do
-  sleep 10
-  start=$SECONDS
-  xcrun simctl io "$sim" screenshot "$out/warm.png" > /dev/null 2>&1 && [ $((SECONDS - start)) -lt 3 ] && [ $SECONDS -gt 90 ] && break
-done
+settle() {
+  local since=$SECONDS start
+  for _ in $(seq 20); do
+    sleep 10
+    start=$SECONDS
+    xcrun simctl io "$sim" screenshot "$out/warm.png" > /dev/null 2>&1 && [ $((SECONDS - start)) -lt 3 ] && [ $((SECONDS - since)) -gt 60 ] && break
+  done
+}
+settle
+# And Safari takes so long to open the first time that a test gives up on it.
+xcrun simctl openurl "$sim" "${link%%#*}health"
+settle
 echo "Ready after $SECONDS s"
 xcrun simctl listapps "$sim" | grep -o 'CFBundleIdentifier = "[^"]*"' | sort -u > "$out/apps.txt"
 home=$(xcrun simctl getenv "$sim" HOME)

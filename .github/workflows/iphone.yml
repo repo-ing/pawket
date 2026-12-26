@@ -28,7 +28,7 @@ jobs:
           - mac: macos-26-intel
             pawket: target/release/pawket
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
@@ -48,7 +48,7 @@ jobs:
         if: runner.arch != 'ARM64'
         run: cargo build --release --locked -p pawket
       - name: Use it on an iPhone
-        run: scripts/iphone/simulator/run.sh ${{ matrix.pawket }} "$RUNNER_TEMP/iphone" Fold SaveVideo
+        run: scripts/iphone/simulator/run.sh ${{ matrix.pawket }} "$RUNNER_TEMP/iphone" SaveVideo Fold
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4
