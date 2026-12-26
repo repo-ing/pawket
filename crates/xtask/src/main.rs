@@ -50,8 +50,12 @@ fn build_web() -> Result<()> {
         None => workspace.join("target"),
     };
     println!("Building Rust browser client for wasm32-unknown-unknown…");
+    // The built files are public: leave the builder's own folders out of them.
+    let home = env::var("HOME").or_else(|_| env::var("USERPROFILE"));
+    let hide = home.map(|home| format!("--remap-path-prefix={home}=~"));
     let status = Command::new(&cargo)
         .current_dir(workspace)
+        .env("CARGO_ENCODED_RUSTFLAGS", hide.unwrap_or_default())
         .args([
             "build",
             "--locked",

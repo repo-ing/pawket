@@ -246,6 +246,55 @@ pub(crate) fn encode_args(conversion: Conversion, kbps: Option<u32>) -> Vec<Stri
     args
 }
 
+/// The same video with `captions`, an SRT file, inside it as its track number
+/// `nth`, for players to show when asked. Picture and sound are copied.
+pub(crate) async fn add_captions(
+    executable: &Path,
+    video: &Path,
+    extension: &str,
+    captions: &Path,
+    language: &str,
+    nth: usize,
+    directory: &Path,
+) -> Result<(TempPath, u64)> {
+    let (container, codec) = match extension.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => ("mp4", "mov_text"),
+        "mov" => ("mov", "mov_text"),
+        "webm" => ("webm", "webvtt"),
+        "mkv" => ("matroska", "srt"),
+        _ => return Err(PawketError::FormatUnavailable),
+    };
+    let video = File::open(video).await?.into_std().await;
+    let captions = File::open(captions).await?.into_std().await;
+    let (output, path) = storage::create_temporary(directory).await?;
+    let mut command = Command::new(executable);
+    // Opened files only, as above. Descriptor 2 is the captions.
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "quiet",
+            "-nostdin",
+            "-xerror",
+            "-abort_on",
+            "empty_output+empty_output_stream",
+        ])
+        .args(["-protocol_whitelist", "fd", "-format_whitelist"])
+        .args(["mov,matroska,webm", "-fd", "0", "-i", "fd:"])
+        .args(["-protocol_whitelist", "fd", "-format_whitelist"])
+        .args(["srt", "-fd", "2", "-i", "fd:"])
+        .args(["-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:0"])
+        .args(["-c", "copy", "-c:s", codec])
+        .arg(format!("-metadata:s:s:{nth}"))
+        .arg(format!("language={language}"))
+        .args(["-disposition:s", "0", "-f", container, "-fd", "1", "fd:"])
+        .stdin(Stdio::from(video))
+        .stdout(Stdio::from(output.into_std().await))
+        .stderr(Stdio::from(captions))
+        .kill_on_drop(true);
+    finish(command, path).await
+}
+
 #[cfg(test)]
 async fn run(
     executable: &Path,
@@ -354,7 +403,11 @@ pub(crate) async fn run_with_effort(
         .stdout(Stdio::from(output))
         .stderr(stderr)
         .kill_on_drop(true);
+    finish(command, path).await
+}
 
+/// Run FFmpeg, which writes into `path`, and make sure that it did.
+async fn finish(mut command: Command, path: TempPath) -> Result<(TempPath, u64)> {
     let status = timeout(ENCODE_TIMEOUT, command.status())
         .await
         .map_err(|_| PawketError::ConversionFailed)?
@@ -476,6 +529,89 @@ mod tests {
         assert!(encode_args(Conversion::Wav, None).contains(&"pcm_s16le".to_string()));
         assert!(encode_args(Conversion::Mute, None).contains(&"-an".to_string()));
         assert!(encode_args(Conversion::Opus, None).contains(&"160k".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PAWKET_TEST_FFMPEG"]
+    async fn puts_captions_inside_and_leaves_the_rest_alone() {
+        let ffmpeg = PathBuf::from(std::env::var_os("PAWKET_TEST_FFMPEG").unwrap());
+        let probe = |file: PathBuf, shown: &'static str| {
+            let ffprobe = ffmpeg.with_file_name("ffprobe");
+            async move {
+                let mut command = Command::new(ffprobe);
+                command.args(["-v", "error", "-show_entries", shown, "-of", "csv=p=0"]);
+                let output = command.arg(file).output().await.unwrap();
+                String::from_utf8_lossy(&output.stdout).replace('\n', " ")
+            }
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let captions = folder.path().join("captions");
+        std::fs::write(&captions, "1\n00:00:00,100 --> 00:00:00,900\nHello <3\n\n").unwrap();
+        for (extension, video, audio, codec) in [
+            ("mp4", "libx264", "aac", "mov_text"),
+            ("webm", "libvpx-vp9", "libopus", "webvtt"),
+            ("mkv", "libx264", "libopus", "subrip"),
+        ] {
+            let source = folder.path().join(format!("video.{extension}"));
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .args(["testsrc2=size=160x90:rate=10", "-f", "lavfi", "-i", "sine"])
+                .args(["-t", "1", "-c:v", video, "-c:a", audio])
+                .arg(&source)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            let add = |file: PathBuf, language: &'static str, nth| {
+                let (ffmpeg, captions, folder) = (&ffmpeg, &captions, folder.path());
+                async move {
+                    add_captions(ffmpeg, &file, extension, captions, language, nth, folder)
+                        .await
+                        .unwrap()
+                }
+            };
+            let (first, _) = add(source.clone(), "eng", 0).await;
+            let (second, bytes) = add(first.to_path_buf(), "jpn", 1).await;
+            assert_eq!(bytes, second.metadata().unwrap().len());
+            let streams = probe(
+                second.to_path_buf(),
+                "stream=codec_name:stream_tags=language",
+            );
+            let streams = streams.await;
+            assert_eq!(streams.matches(codec).count(), 2, "{extension}: {streams}");
+            assert!(
+                streams.contains("eng") && streams.contains("jpn"),
+                "{streams}"
+            );
+            let packets = "stream=nb_read_packets";
+            let count = |file: PathBuf, track: &'static str| {
+                let mut command = Command::new(ffmpeg.with_file_name("ffprobe"));
+                command.args(["-v", "error", "-count_packets", "-select_streams", track]);
+                command
+                    .args(["-show_entries", packets, "-of", "csv=p=0"])
+                    .arg(file);
+                async move { command.output().await.unwrap().stdout }
+            };
+            for track in ["v:0", "a:0"] {
+                let before = count(source.clone(), track).await;
+                assert_eq!(
+                    count(second.to_path_buf(), track).await,
+                    before,
+                    "{extension}"
+                );
+            }
+        }
+        // Sound on its own has no place for them.
+        let refused = add_captions(
+            &ffmpeg,
+            &captions,
+            "m4a",
+            &captions,
+            "eng",
+            0,
+            folder.path(),
+        );
+        assert_eq!(refused.await.unwrap_err().code(), "format_unavailable");
     }
 
     #[tokio::test]

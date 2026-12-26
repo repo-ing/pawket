@@ -65,6 +65,37 @@ pub fn subtitle_every_segment(track: CaptionTrack, data: str) -> Vec<Segment> {
     found
 }
 
+/// The same as an SRT file. One caption is gone by the time the next one comes: players show
+/// overlapping ones on top of each other.
+pub fn subtitle_to_srt(segments: Vec<Segment>) -> str {
+    let file = ""
+    let count = 0u64
+    for n in 0..segments.len() {
+        let start = segments[n].start_ms
+        let end = segments[n].end_ms
+        for later in n + 1..segments.len() {
+            if segments[later].start_ms <= start { continue }
+            end = std.num.min(end, segments[later].start_ms)
+            break
+        }
+        if end <= start { continue }
+        count += 1
+        file.push("$count\n${subtitle_time(start)} --> ${subtitle_time(end)}\n${segments[n].text}\n\n")
+    }
+    file
+}
+
+priv fn subtitle_time(ms: u64) -> str {
+    let seconds = ms / 1000
+    "${subtitle_digits(seconds / 3600, 2)}:${subtitle_digits(seconds / 60 % 60, 2)}:${subtitle_digits(seconds % 60, 2)},${subtitle_digits(ms % 1000, 3)}"
+}
+
+priv fn subtitle_digits(n: u64, width: u64) -> str {
+    let text = "$n"
+    while text.len < width { text = "0$text" }
+    text
+}
+
 /// How far into a file reading is. For automatic captions (`rolling`), a cue that follows straight
 /// on from the previous one drops the lines it repeats: that is how rolling captions show each line
 /// twice. Uploaded captions keep every line, so a chorus or a repeated "No." stays.
@@ -387,4 +418,10 @@ test "a hostile caption file is read in a moment" {
     assert subtitle_every_segment(subtitle_track(true), twice).len() == 1
     assert subtitle_every_segment(subtitle_track(true), "-->\n".repeat(size)).len() == 0
     assert subtitle_every_segment(subtitle_track(true), "00:01 --> 00:02\n").len() == 0
+}
+
+test "writes SRT without overlaps" {
+    let data = "WEBVTT\n\n00:01.000 --> 00:04.000\nOne\n\n00:03.500 --> 01:00:05.250\nTwo\n"
+    assert subtitle_to_srt(subtitle_every_segment(subtitle_track(false), data)) == "1\n00:00:01,000 --> 00:00:03,500\nOne\n\n2\n00:00:03,500 --> 01:00:05,250\nTwo\n\n"
+    assert subtitle_to_srt([]) == ""
 }

@@ -41,6 +41,90 @@ pub fn choice_infer(format: MediaFormat, provider: str) -> Choice {
     }
 }
 
+/// Above this, making a video play everywhere means a long wait.
+priv const EASY_HEIGHT: u32 = 1080
+/// Sharp enough that nobody should wait for more.
+priv const GOOD_HEIGHT: u32 = 720
+
+/// The file for someone who only said "video" or "song", as an index into `formats`: it plays on
+/// any device and doesn't take long. A link without that kind of file gives its best other one. Of
+/// several files behind one link it is the first. The page's own rule is in
+/// `crates/pawket-browser/src/picker.rs`; keep the two the same.
+pub fn easy_format(formats: Vec<MediaFormat>, wanted: MediaKind) -> Option<u64> {
+    let order: Vec<MediaKind> = if wanted == MediaKind.Audio { [MediaKind.Audio, MediaKind.Video, MediaKind.Image] }
+        else { [MediaKind.Video, MediaKind.Image, MediaKind.Audio] }
+    for kind in order {
+        let found = match kind {
+            .Video => easy_video(formats),
+            .Audio => easy_song(formats),
+            .Image => easy_first(formats, kind),
+        }
+        if found is .Some(_) { return found }
+    }
+    Option.None
+}
+
+/// The choice of the format at `i`, when it is that kind and belongs to the link's first item.
+priv fn easy_choice(formats: Vec<MediaFormat>, i: u64, kind: MediaKind) -> Option<Choice> {
+    if formats[i].item != formats[0].item { return Option.None }
+    let choice = formats[i].choice.clone() ?? return Option.None
+    if choice.mode == kind { Option.Some(choice) } else { Option.None }
+}
+
+priv fn easy_first(formats: Vec<MediaFormat>, kind: MediaKind) -> Option<u64> {
+    for i in 0..formats.len() { if easy_choice(formats, i, kind) is .Some(_) { return Option.Some(i) } }
+    Option.None
+}
+
+priv fn easy_song(formats: Vec<MediaFormat>) -> Option<u64> {
+    let any_mp3: Option<u64> = Option.None
+    for i in 0..formats.len() {
+        let choice = easy_choice(formats, i, MediaKind.Audio) ?? continue
+        if choice.audio != Option.Some(AudioFormat.Mp3) { continue }
+        if choice.kbps == Option.Some(CONVERT_DEFAULT_MP3_KBPS) { return Option.Some(i) }
+        if any_mp3 is .None { any_mp3 = Option.Some(i) }
+    }
+    if any_mp3 is .Some(_) { any_mp3 } else { easy_first(formats, MediaKind.Audio) }
+}
+
+/// No height counts as less than any.
+priv fn easy_height(choice: Choice) -> u32 { choice.height ?? 0 }
+
+/// The first of the tallest that play everywhere, because the engine lists its best first. A slow
+/// one has to be made first.
+priv fn easy_tallest(formats: Vec<MediaFormat>, sound: bool, slow: bool) -> Option<(u64, Choice)> {
+    let best: Option<(u64, Choice)> = Option.None
+    for i in 0..formats.len() {
+        let choice = easy_choice(formats, i, MediaKind.Video) ?? continue
+        if choice.sound != sound || !choice.compatible { continue }
+        if (formats[i].conversion == Option.Some(Conversion.Mp4)) != slow { continue }
+        if slow && easy_height(choice) > EASY_HEIGHT { continue }
+        let better = match best {
+            .Some(before) => easy_height(choice) > easy_height(before.1) || (choice.height is .Some(_) && before.1.height is .None),
+            .None => true,
+        }
+        if better { best = Option.Some((i, choice)) }
+    }
+    best
+}
+
+priv fn easy_video(formats: Vec<MediaFormat>) -> Option<u64> {
+    let sound = false
+    for i in 0..formats.len() { if easy_choice(formats, i, MediaKind.Video) is .Some(c) && c.sound { sound = true } }
+    let ready = easy_tallest(formats, sound, false)
+    let slow = easy_tallest(formats, sound, true)
+    if ready is .Some(now) {
+        let is_sharp = now.1.height is .None || easy_height(now.1) >= GOOD_HEIGHT
+        let no_better = match slow { .Some(later) => easy_height(later.1) <= easy_height(now.1), .None => true }
+        if is_sharp || no_better { return Option.Some(now.0) }
+    }
+    if slow is .Some(later) { return Option.Some(later.0) }
+    for i in 0..formats.len() {
+        if easy_choice(formats, i, MediaKind.Video) is .Some(c) && c.sound == sound { return Option.Some(i) }
+    }
+    Option.None
+}
+
 /// A format with only what these tests look at.
 priv fn choice_sample(kind: MediaKind, extension: str) -> MediaFormat {
     MediaFormat { id: "", url: "", extension: extension.clone(), mime_type: "", kind }
@@ -65,4 +149,44 @@ test "describes videos, audio and photos" {
 test "a choice serializes compactly for clients" {
     let text = std.json.encode(Choice.audio(AudioFormat.Flac, Option.None))
     assert text == "{\"mode\":\"audio\",\"sound\":true,\"compatible\":false,\"audio\":\"flac\"}"
+}
+
+priv fn easy_sample(choice: Choice, conversion: Option<Conversion>) -> MediaFormat {
+    MediaFormat { conversion, choice: Option.Some(choice.clone()), ..choice_sample(choice.mode, "") }
+}
+
+test "someone who only said video or song gets one that plays anywhere" {
+    let formats: Vec<MediaFormat> = [
+        easy_sample(Choice.video(Option.Some(2160), true, false), Option.None),
+        easy_sample(Choice.video(Option.Some(2160), true, true), Option.Some(Conversion.Mp4)),
+        easy_sample(Choice.video(Option.Some(1080), false, true), Option.None),
+        easy_sample(Choice.video(Option.Some(1080), true, true), Option.None),
+        easy_sample(Choice.video(Option.Some(720), true, true), Option.None),
+        easy_sample(Choice.audio(AudioFormat.Mp3, Option.Some(320)), Option.None),
+        easy_sample(Choice.audio(AudioFormat.Mp3, Option.Some(192)), Option.None),
+    ]
+    assert easy_format(formats, MediaKind.Video) == Option.Some(3)
+    assert easy_format(formats, MediaKind.Audio) == Option.Some(6)
+    // Only a blurry one is ready, so a better one is made. Never above 1080p.
+    let old: Vec<MediaFormat> = [
+        easy_sample(Choice.video(Option.Some(2160), true, true), Option.Some(Conversion.Mp4)),
+        easy_sample(Choice.video(Option.Some(1080), true, true), Option.Some(Conversion.Mp4)),
+        easy_sample(Choice.video(Option.Some(360), true, true), Option.None),
+    ]
+    assert easy_format(old, MediaKind.Video) == Option.Some(1)
+    // Nothing plays everywhere: the best there is.
+    assert easy_format([easy_sample(Choice.video(Option.Some(480), true, false), Option.None)], MediaKind.Video) == Option.Some(0)
+}
+
+test "a link without the kind asked for still gives something" {
+    let photo = easy_sample(Choice { mode: MediaKind.Image }, Option.None)
+    assert easy_format([photo.clone()], MediaKind.Video) == Option.Some(0)
+    assert easy_format([photo.clone()], MediaKind.Audio) == Option.Some(0)
+    let song = easy_sample(Choice.audio(AudioFormat.Original, Option.None), Option.None)
+    assert easy_format([song], MediaKind.Video) == Option.Some(0)
+    assert easy_format([], MediaKind.Video) is .None
+    // Of several files behind one link, the first.
+    let first = MediaFormat { item: Option.Some(1), ..photo.clone() }
+    let second = MediaFormat { item: Option.Some(2), ..easy_sample(Choice.video(Option.Some(720), true, true), Option.None) }
+    assert easy_format([first, second], MediaKind.Video) == Option.Some(0)
 }

@@ -89,6 +89,81 @@ pub fn choose_caption<'a>(
         .or_else(|| ranked().find(|t| main_language(&t.lang) == main_language(wanted)))
 }
 
+/// The captions that go inside a saved video: what people wrote, and what is
+/// said when they wrote it in another language only.
+pub(crate) fn captions_to_keep(tracks: &[CaptionTrack]) -> Vec<CaptionTrack> {
+    let written = tracks.iter().find(|track| !track.automatic);
+    let heard = tracks.iter().find(|track| track.automatic);
+    let is_same =
+        |a: &CaptionTrack, b: &CaptionTrack| main_language(&a.lang) == main_language(&b.lang);
+    written
+        .into_iter()
+        .chain(heard.filter(|heard| !written.is_some_and(|written| is_same(written, heard))))
+        .cloned()
+        .collect()
+}
+
+/// Languages by their two letters and the three that video files name them by.
+const LANGUAGES: [(&str, &str); 48] = [
+    ("ar", "ara"),
+    ("bg", "bul"),
+    ("bn", "ben"),
+    ("ca", "cat"),
+    ("cs", "ces"),
+    ("da", "dan"),
+    ("de", "deu"),
+    ("el", "ell"),
+    ("en", "eng"),
+    ("es", "spa"),
+    ("et", "est"),
+    ("fa", "fas"),
+    ("fi", "fin"),
+    ("fil", "fil"),
+    ("fr", "fra"),
+    ("gu", "guj"),
+    ("he", "heb"),
+    ("hi", "hin"),
+    ("hr", "hrv"),
+    ("hu", "hun"),
+    ("id", "ind"),
+    ("it", "ita"),
+    ("iw", "heb"),
+    ("ja", "jpn"),
+    ("kn", "kan"),
+    ("ko", "kor"),
+    ("lt", "lit"),
+    ("lv", "lav"),
+    ("ml", "mal"),
+    ("mr", "mar"),
+    ("ms", "msa"),
+    ("nl", "nld"),
+    ("no", "nor"),
+    ("pa", "pan"),
+    ("pl", "pol"),
+    ("pt", "por"),
+    ("ro", "ron"),
+    ("ru", "rus"),
+    ("sk", "slk"),
+    ("sl", "slv"),
+    ("sv", "swe"),
+    ("ta", "tam"),
+    ("te", "tel"),
+    ("th", "tha"),
+    ("tr", "tur"),
+    ("uk", "ukr"),
+    ("vi", "vie"),
+    ("zh", "zho"),
+];
+
+/// How a video file names the language of a track; `und` when it can't.
+pub(crate) fn language_in_files(lang: &str) -> &'static str {
+    let main = main_language(lang);
+    LANGUAGES
+        .iter()
+        .find(|(short, long)| *short == main || *long == main)
+        .map_or("und", |(_, long)| long)
+}
+
 impl Engine {
     /// The same inspection with its caption tracks listed. A quicker route,
     /// such as YouTube's own catalog, may have answered without them, so
@@ -198,6 +273,33 @@ mod tests {
             "en"
         );
         assert_eq!(choose_caption(&[], None), None);
+    }
+
+    #[test]
+    fn a_video_keeps_what_was_written_and_what_is_said() {
+        let kept = |tracks: &[CaptionTrack]| {
+            captions_to_keep(tracks)
+                .iter()
+                .map(|track| track.lang.clone())
+                .collect::<Vec<_>>()
+        };
+        let own = [
+            track("en", false),
+            track("de", false),
+            track("en-orig", true),
+        ];
+        assert_eq!(kept(&own), ["en"]);
+        // Only a translation was written: what is said comes along.
+        let foreign = [track("en", false), track("ja-orig", true)];
+        assert_eq!(kept(&foreign), ["en", "ja-orig"]);
+        assert_eq!(kept(&[track("en-orig", true)]), ["en-orig"]);
+        assert!(kept(&[]).is_empty());
+    }
+
+    #[test]
+    fn languages_are_named_as_in_video_files() {
+        let named = ["en-orig", "pt-BR", "ES", "spa", "tlh"].map(language_in_files);
+        assert_eq!(named, ["eng", "por", "spa", "spa", "und"]);
     }
 
     #[test]

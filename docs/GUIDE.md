@@ -1,5 +1,7 @@
 # Pawket guide
 
+This guide describes the code in `main`. The simpler page, [folders and Apple Music](#everyday-shortcuts), [captions inside videos](#captions-inside-videos) and [saving on your phone](#on-your-phone) come with 0.7.0. The downloads are still 0.6.0, where you press **Find**, choose a format, and press **Save**.
+
 For the Windows installer or Apple silicon Mac app, see [Download Pawket](../README.md#download-pawket). The instructions below cover the portable ZIPs and developer tools.
 
 ## Install
@@ -82,6 +84,27 @@ Every way in ends the same way: the link lands in the box and Pawket looks it up
 - **Notifications:** on the Pawket page, choose **Notify me** above the download list and allow notifications. When a save finishes or fails while the page is out of sight, a system notification says so. When the page is in view, the list already shows it, so you get no notification. Notifications need the page left open in a tab or window; closing the extension window ends them. Browsers slow down or pause tabs left in the background for a long time, so a notification may come late. Android browsers don't offer the switch.
 
 The address bar, a share sheet or the Mac app can open the page with a link, and Pawket looks it up as if you had pasted it. A link from another website opens the plain page instead: the browser marks such visits, and Pawket drops the link. Every lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
+
+### Captions inside videos
+
+When a site has captions for a video, Pawket puts them inside the file. The picture and sound stay the same, and most players hide captions until you turn them on.
+
+- **Which ones:** the ones somebody wrote for the site, or else the automatic ones. When the written ones are only in another language than the one spoken, you get both.
+- **Needs** yt-dlp and FFmpeg, which come with the Mac and Windows apps. MP4, MOV, WebM and MKV files can hold them.
+- **Never in the way:** when the captions can't be fetched, you get the video without them.
+
+### On your phone
+
+Your phone can save through your computer. On the Pawket page, open **More**, and under **Use it on your phone** press **Turn on**. Point the phone's camera at the code and tap the link that shows up.
+
+- **Paste a link** on the phone and press **Save video** or **Save song**. The file comes to the phone when it’s ready. The page shows one step at a time and says where the file went. It is always dark. The computer must be on, with Pawket open, and on the same Wi-Fi.
+- **Easy to read.** The page is in Spanish or Portuguese on a phone set to one of them, and in English otherwise. On an iPhone, its text is as big as the text size you chose in Settings, up to twice the usual size. VoiceOver says each step, and how far along a save is.
+- **Keep it handy.** Add the page to your phone's Home Screen. If it stops opening, the computer has a new address on your Wi-Fi: scan the code again.
+- **iPhone.** Files go to the Files app, under Downloads. To put a video in Photos, open it there, tap Share, then Save.
+- **iPhone, from any app.** Open **Add Pawket to your Share button** on the phone’s page and tap **Get the shortcut**. That also copies your code. Open the shortcut in the Files app, under Downloads, and paste the code when it asks. Then tap **Share**, **Pawket**, and **Video** or **Song**. Videos go to Photos and songs to the folder you pick in Files. Keep the shortcut open until it is done. The first time, the iPhone asks whether it may reach your home network and add to Photos: allow both.
+- **If the page doesn't open**, your computer's firewall may be asking: press **Allow** when it says Pawket wants to accept incoming connections. Some guest and work Wi-Fi keeps devices apart, and then it can't work.
+- **Who can use it.** Only phones that scanned the code. They see their own saves, not your folders or history. **Make a new code** shuts out every phone that scanned the old one, and **Turn off** closes it. It stays on, also after a restart, until you turn it off.
+- **Use it at home.** The page isn't encrypted, so somebody else on the same Wi-Fi could see what you save.
 
 ### How Pawket picks a route
 
@@ -213,7 +236,7 @@ The repository includes a ready-to-load `extension` directory with the compiled 
 3. Select this project's `extension` folder.
 4. On the local Pawket website, open **More** at the bottom, then **Chrome extension**, press **Show pairing code** and then **Copy code**.
 5. Open the extension, open **Connection**, and save that pairing code.
-6. Open an X post (or another supported page) and click the Pawket icon. The current tab URL is filled in. Inspect, choose a file, and save.
+6. Open an X post (or another supported page) and click the Pawket icon. The link of the current tab is filled in and looked up. Press **Save video** or **Save song**.
 
 The pairing code changes when the native engine restarts. Reload the local Pawket page, copy its new code from the same place, and pair the extension again. When updating, also reload the updated extension at `chrome://extensions`. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. **Alt+Shift+P** opens it on the current tab. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. If the engine itself restarts, unfinished jobs are remembered as **Interrupted** and await an explicit **Retry**. See [Cancel, retry and restart](#cancel-retry-and-restart).
 
@@ -439,6 +462,7 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 - HLS playlists, keys and segments come over the same checked connections: every address in a playlist, and every redirect, must be public HTTPS on port 443. Playlists are capped at 16 MiB. FFmpeg gets only open files and pipes, never an address from a playlist, and may read only the containers HLS uses. An HLS save starts with 8 connections to a host (4 for separate sound), adds more while that makes it faster (up to 16, and 8 for sound), and halves them when the site answers 429 or 503. Its progress is recorded about four times a second, less often on a slow disk, in hidden `.pawket-stream-…` files that a finished save removes and that are cleared after a day.
 - Whisper gets the sound as an opened file and a language code from a fixed list, never a link, a title or a path from a site. It runs one at a time with a time limit, and stops with the call that started it.
 - The local HTTP API checks Host, Origin, and its pairing token; completed file links use unguessable download tickets.
+- The phone link is the only part that listens beyond this computer. It is off until you turn it on, answers on the home network address only, needs its own key, and opens a small part of the API. See [The phone link](API.md#the-phone-link).
 - Queue recovery stores the original pasted link, including its query string, selected-format identity and final local path when applicable. The queue does not store extracted CDN links, cookies, pairing codes or download tickets. A signed media link pasted directly is still an original source link and is retained locally; if it expires, paste a fresh link.
 - There are no analytics, external font requests, cloud accounts, or hard-coded API keys. Logins are opt-in: only `--cookies-from-browser` or `--cookies` hands yt-dlp your sessions.
 - Outbound proxy transport is intentionally unsupported until it can preserve destination validation. Do not remove a required proxy to work around this limit.

@@ -2,7 +2,7 @@
 //! turned them on. Shown only while the page is out of sight: on screen, the
 //! Downloads list already says so.
 
-use super::{document, element, status, Job, Shared};
+use super::{document, element, say, status, Job, Shared, Surface};
 use crate::notice::{self, JobState};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -44,18 +44,29 @@ pub(super) fn bind() -> Result<(), JsValue> {
 /// news in one quiet line, not from the list, which changes all the time.
 /// Returns true when something finished.
 pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) -> bool {
+    let reasons: Vec<Option<String>> = jobs
+        .iter()
+        .map(|job| job.error.as_ref().map(|error| say::say(&error.message)))
+        .collect();
     let states: Vec<JobState<'_>> = jobs
         .iter()
-        .map(|job| JobState {
+        .zip(&reasons)
+        .map(|(job, reason)| JobState {
             id: &job.id,
             status: &job.status,
             title: &job.title,
             filename: job.filename.as_deref(),
-            error: job.error.as_ref().map(|error| error.message.as_str()),
+            error: reason.as_deref(),
         })
         .collect();
     let previous = std::mem::take(&mut state.borrow_mut().watched_jobs);
-    let notices = notice::finished_since(&previous, &states);
+    let mut notices = notice::finished_since(&previous, &states);
+    if state.borrow().surface == Surface::Phone {
+        // It is on the computer still; the phone's own save comes next.
+        for ready in notices.iter_mut().filter(|notice| !notice.is_problem) {
+            ready.heading = "Ready to save to this phone".to_owned();
+        }
+    }
     let progress = {
         let mut state = state.borrow_mut();
         state.watched_jobs = notice::active_ids(&states);
@@ -65,7 +76,7 @@ pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) -> bool {
         }
         progress
     };
-    if let Some(news) = notice::news(&notices, &progress) {
+    if let Some(news) = notice::news(&notices, &progress, say::language()) {
         if let Ok(line) = element("jobs-news") {
             line.set_text_content(Some(&news));
         }

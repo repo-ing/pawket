@@ -267,3 +267,39 @@ test "Whisper gets the sound as an opened file and its answer is read" {
         assert std.sys.Fs.list(folder.path())?.len() == 5
     }
 }
+
+test "puts captions inside and leaves the rest alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ffmpeg = fftest_program() ?? return
+        let folder = std.r#test.TempDir.with_prefix("pawket")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let captions = folder.join("captions")?
+        std.sys.write_text(captions, "1\n00:00:00,100 --> 00:00:00,900\nHello <3\n\n")?
+        let cases: Vec<(str, str, str, str)> = [
+            ("mp4", "libx264", "aac", "mov_text"), ("webm", "libvpx-vp9", "libopus", "webvtt"), ("mkv", "libx264", "libopus", "subrip"),
+        ]
+        for case in cases {
+            let source = folder.join("video.${case.0}")?
+            assert fftest_run(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10", "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", case.1.clone(), "-c:a", case.2.clone(), source.clone()])?.ok
+            let (first, _) = convert_add_captions(ffmpeg, source, case.0, captions, "eng", 0, folder.path(), progress)?
+            let (second, bytes) = convert_add_captions(ffmpeg, first, case.0, captions, "jpn", 1, folder.path(), progress)?
+            assert bytes == std.sys.Fs.stat(second)?.len
+            let streams = fftest_probe(ffmpeg, second)?
+            std.test.assert_msg(streams.split(case.3).len() == 3, streams)
+            // Copied, so every picture and sound is the one it was.
+            for track in ["0:v:0", "0:a:0"] {
+                let before = fftest_run(ffmpeg, ["-v", "error", "-i", source.clone(), "-map", track.clone(), "-f", "md5", "-"])?
+                let after = fftest_run(ffmpeg, ["-v", "error", "-i", second.clone(), "-map", track.clone(), "-f", "md5", "-"])?
+                assert before.ok && after.ok && before.out.view_of() == after.out.view_of()
+            }
+            for path in [source, first, second] { std.sys.Fs.remove(path)? }
+        }
+        // Sound on its own has no place for them.
+        let refused = try { let _ = convert_add_captions(ffmpeg, captions, "m4a", captions, "eng", 0, folder.path(), progress)?; "" } catch { e => e.code() }
+        assert refused == "format_unavailable"
+        // Nothing temporary is left behind.
+        assert std.sys.Fs.list(folder.path())?.len() == 1
+    }
+}

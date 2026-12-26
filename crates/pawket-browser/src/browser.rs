@@ -2,7 +2,10 @@ mod alerts;
 mod arrivals;
 mod easy;
 mod folders;
+mod phone;
 mod picker_view;
+mod say;
+mod steps;
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -23,6 +26,8 @@ const DEFAULT_ENGINE: &str = "http://127.0.0.1:3987";
 const MIN_ITEMS_FOR_SAVE_ALL: usize = 2;
 const MAX_HISTORY_SHOWN: usize = 8;
 const JOB_POLL_MS: i32 = 600;
+/// A phone shows one save, big, and waits for it.
+const PHONE_POLL_MS: i32 = 300;
 
 type Shared = Rc<RefCell<State>>;
 
@@ -30,6 +35,8 @@ type Shared = Rc<RefCell<State>>;
 enum Surface {
     Web,
     Extension,
+    /// The website, opened on a phone through this computer.
+    Phone,
 }
 
 impl Surface {
@@ -38,6 +45,7 @@ impl Surface {
         match self {
             Surface::Web => "web",
             Surface::Extension => "extension",
+            Surface::Phone => "phone",
         }
     }
 }
@@ -76,6 +84,10 @@ struct State {
     folder: Option<String>,
     /// The folder whose songs are being added to Apple Music.
     adding_music: Option<String>,
+    /// The phone link, as last heard from the engine.
+    phone: phone::Link,
+    changing_phone: bool,
+    steps: steps::Steps,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,10 +211,10 @@ struct ApiError {
 }
 
 pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(), JsValue> {
-    let surface = if surface == "extension" {
-        Surface::Extension
-    } else {
-        Surface::Web
+    let surface = match surface {
+        "extension" => Surface::Extension,
+        "phone" => Surface::Phone,
+        _ => Surface::Web,
     };
     let document = document()?;
     let origin = window()?.location().origin()?;
@@ -233,6 +245,13 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         }
     }
 
+    if surface == Surface::Phone {
+        if let Some(scanned) = phone::scanned(&origin) {
+            write_connection(&scanned);
+            connection = scanned;
+        }
+    }
+
     let state = Rc::new(RefCell::new(State {
         surface,
         origin,
@@ -255,6 +274,9 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         show_jobs: false,
         folder: None,
         adding_music: None,
+        phone: phone::Link::default(),
+        changing_phone: false,
+        steps: steps::Steps::default(),
     }));
 
     input("api-base")?.set_value(&state.borrow().connection.base);
@@ -267,12 +289,12 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     // share sheet or the desktop app sent, with the link somewhere in it.
     let arrived = match surface {
         Surface::Extension => Some(current_url.to_owned()),
-        Surface::Web => intake::link_in(current_url),
+        Surface::Web | Surface::Phone => intake::link_in(current_url),
     }
     .filter(|link| valid_source(link).is_ok());
     // Something was shared, but no web link was in it.
     let shared_nothing =
-        surface == Surface::Web && !current_url.trim().is_empty() && arrived.is_none();
+        surface != Surface::Extension && !current_url.trim().is_empty() && arrived.is_none();
     if let Some(link) = &arrived {
         input("url-input")?.set_value(link);
     }
@@ -280,6 +302,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     alerts::bind()?;
     folders::bind(&state)?;
     easy::bind(&state)?;
+    phone::bind(&state)?;
 
     bind("inspect-form", "submit", {
         let state = state.clone();
@@ -561,7 +584,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     if let Some(body) = document.body() {
         body.set_attribute("data-pawket-ready", "true")?;
     }
-    if state.borrow().connection.token.is_empty() {
+    if surface != Surface::Phone && state.borrow().connection.token.is_empty() {
         status(
             "Almost there. Open Connection below and paste your pairing code.",
             "idle",
@@ -603,8 +626,15 @@ async fn inspect(state: Shared) {
             .unwrap_or_default(),
     };
     if let Err(message) = valid_source(&source) {
+        let Ok(field) = input("url-input") else {
+            return;
+        };
+        if phone::is_phone() {
+            steps::refuse(&field);
+            return;
+        }
         status(&message, "error");
-        let _ = input("url-input").and_then(|field| field.focus());
+        let _ = field.focus();
         return;
     }
     if state.borrow().connection.token.is_empty() {
@@ -619,6 +649,7 @@ async fn inspect(state: Shared) {
     let (connection, revision) = begin_request(&state);
     busy(true, "Looking…");
     status("Looking for files…", "busy");
+    steps::looking(&state, true);
     let body = serde_json::json!({ "url": source });
     let result = request_json(&connection, "/v1/inspect", Some(body), 45_000).await;
     if !finish_request(&state, revision) {
@@ -631,7 +662,11 @@ async fn inspect(state: Shared) {
         })
     }) {
         Ok(media) if media.formats.is_empty() => {
-            status("No files found at that link.", "error");
+            let error = ApiError {
+                message: "No files found at that link.".to_owned(),
+                pairing: false,
+            };
+            show_error(&state, error);
             refocus("url-input");
         }
         Ok(media) => {
@@ -651,6 +686,7 @@ async fn inspect(state: Shared) {
                 return;
             }
             set_badge("online", "Ready");
+            steps::looking(&state, false);
             // Looking up locks the link box, which drops the keyboard's
             // place. The results are what comes next.
             refocus("media-title");
@@ -733,9 +769,12 @@ async fn save_asked(state: &Shared, kind: Option<ask::Kind>) -> bool {
 
 /// What to say when a playlist is longer than Pawket lists.
 fn only_part_of_playlist(state: &Shared) -> Option<String> {
-    let state = state.borrow();
-    let left_out = &state.media.as_ref()?.unsupported;
-    left_out
+    shortened(state.borrow().media.as_ref()?)
+}
+
+fn shortened(media: &MediaInfo) -> Option<String> {
+    media
+        .unsupported
         .iter()
         .find(|part| part.kind == "playlist")
         .map(|part| part.reason.clone())
@@ -743,6 +782,10 @@ fn only_part_of_playlist(state: &Shared) -> Option<String> {
 
 /// The folder to save into, inside the Pawket folder.
 fn chosen_folder(state: &Shared) -> Option<String> {
+    // What a phone saves goes to the phone, not into a folder here.
+    if state.borrow().surface == Surface::Phone {
+        return None;
+    }
     match input(folders::BOX) {
         Ok(folder_box) => Some(folder_box.value().trim().to_owned()),
         Err(_) => state.borrow().folder.clone(),
@@ -819,6 +862,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
     let mut started = 0usize;
     let mut failure: Option<ApiError> = None;
     let mut saved_into = None;
+    let mut ids = Vec::new();
     for format_id in &format_ids {
         if format_ids.len() > 1 {
             // On the button, so screen readers don't hear every number.
@@ -843,6 +887,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
                     let mut state = state.borrow_mut();
                     state.watched_jobs.push(id.to_owned());
                     state.batch.push(id.to_owned());
+                    ids.push(id.to_owned());
                     saved_into = saved_into.or_else(|| folder_of(&value, id));
                 }
             }
@@ -856,8 +901,9 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
         return;
     }
     state.borrow_mut().jobs_revision += 1;
+    steps::began(&state, ids);
     match failure {
-        Some(error) if started == 0 => show_error(&state, error),
+        Some(error) if started == 0 || surface == Surface::Phone => show_error(&state, error),
         Some(error) => status(
             &format!(
                 "Started {started} of {} downloads. Then this happened: {}",
@@ -874,7 +920,11 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, butt
             let place = saved_into
                 .map(|folder| format!(" to “{folder}”"))
                 .unwrap_or_default();
-            let mut message = format!("Saving{files}{place}. You can close this window.");
+            let mut message = if surface == Surface::Phone {
+                format!("Saving{files}. Keep this page open.")
+            } else {
+                format!("Saving{files}{place}. You can close this window.")
+            };
             let shortened = only_part_of_playlist(&state).unwrap_or_default();
             if !shortened.is_empty() {
                 message = format!("{message} {shortened}");
@@ -1014,7 +1064,8 @@ fn show_media(state: &Shared) -> Result<(), JsValue> {
         if let Ok(choices) = element("more-choices") {
             choices.set_attribute("open", "")?;
         }
-        return render_formats(state, &media);
+        render_formats(state, &media)?;
+        return say::translate(&element("formats")?);
     }
     element("media-title")?.set_text_content(Some(&media.title));
     let save = picker_view::render(&element("formats")?, &media, &selection, &checked)?;
@@ -1238,13 +1289,17 @@ fn watch_jobs(state: Shared) {
         return;
     }
     state.borrow_mut().is_polling = true;
+    let pause = match state.borrow().surface {
+        Surface::Phone => PHONE_POLL_MS,
+        _ => JOB_POLL_MS,
+    };
     spawn_local(async move {
         loop {
             let has_active = refresh_jobs(&state).await;
             if !has_active && state.borrow().job_actions.is_empty() {
                 break;
             }
-            sleep_ms(JOB_POLL_MS).await;
+            sleep_ms(pause).await;
         }
         state.borrow_mut().is_polling = false;
     });
@@ -1272,6 +1327,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
                 return false;
             }
         },
+        Err(error) if surface == Surface::Phone => return steps::lost(state, error).await,
         Err(error) => {
             show_error(state, error);
             return false;
@@ -1286,12 +1342,21 @@ async fn refresh_jobs(state: &Shared) -> bool {
     let mut collected = false;
     for job in mine
         .iter()
-        .filter(|job| job.status == "done" && !job.delivered)
+        // A phone asks before it takes a file, so there the person presses.
+        .filter(|job| surface != Surface::Phone && job.status == "done" && !job.delivered)
     {
         collected |= collect_file(&connection, surface, job).await;
     }
     if state.borrow().jobs_revision != revision {
         return true;
+    }
+    // A terminal row can still be cleaning up its previous attempt. Keep
+    // watching until Retry becomes available, including in a reopened popup.
+    // None identifies an older engine that does not expose action flags.
+    let needs_polling = mine.iter().any(Job::needs_polling);
+    if surface == Surface::Phone {
+        steps::heard(state, mine);
+        return needs_polling;
     }
     let pending = state.borrow().job_actions.clone();
     if render_jobs(&connection, &mine, &pending).is_err() {
@@ -1304,10 +1369,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
         load_history(state.clone()).await;
         folders::load(state).await;
     }
-    // A terminal row can still be cleaning up its previous attempt. Keep
-    // watching until Retry becomes available, including in a reopened popup.
-    // None identifies an older engine that does not expose action flags.
-    mine.iter().any(Job::needs_polling)
+    needs_polling
 }
 
 /// Hand a finished file to the browser, once. The engine lets only the
@@ -1584,7 +1646,8 @@ fn page_download(url: &str, filename: &str) -> Result<(), JsValue> {
 
 /// Fetch and show recent downloads. Surfaces without a history list skip it.
 async fn load_history(state: Shared) {
-    if element("history-list").is_err() {
+    // What this computer saved is not the phone's business.
+    if element("history-list").is_err() || state.borrow().surface == Surface::Phone {
         return;
     }
     let connection = state.borrow().connection.clone();
@@ -1689,7 +1752,7 @@ async fn check_health(state: Shared) {
         }
         _ => {
             set_badge("offline", "Not running");
-            if !state.borrow().busy && state.borrow().media.is_none() {
+            if !state.borrow().busy && state.borrow().media.is_none() && !phone::is_phone() {
                 status("Pawket isn’t running. Start it, then try again.", "error");
             }
         }
@@ -1725,7 +1788,7 @@ async fn request_json(
     }
     // Plain GETs such as /health stay header-free; history needs pairing.
     if is_post
-        || ["/v1/history", "/v1/jobs", "/v1/folders"]
+        || ["/v1/history", "/v1/jobs", "/v1/folders", "/v1/phone"]
             .iter()
             .any(|private| path.starts_with(private))
     {
@@ -1839,7 +1902,7 @@ fn normalize_base(value: &str, surface: Surface, origin: &str) -> Result<String,
     }
     let base = url.origin();
     let local = base == "http://127.0.0.1:3987" || base == "http://localhost:3987";
-    if local || (surface == Surface::Web && base == origin) {
+    if (surface != Surface::Phone && local) || (surface != Surface::Extension && base == origin) {
         Ok(base)
     } else {
         Err("Pawket only connects to this computer, on port 3987.".to_owned())
@@ -1996,6 +2059,10 @@ fn busy(value: bool, inspect_label: &str) {
 }
 
 fn show_error(state: &Shared, error: ApiError) {
+    if state.borrow().surface == Surface::Phone {
+        steps::failed(state, error);
+        return;
+    }
     if error.pairing && state.borrow().surface == Surface::Web {
         // The page gets its code from Pawket itself; a new one takes a reload.
         status(
@@ -2013,18 +2080,24 @@ fn show_error(state: &Shared, error: ApiError) {
 
 fn network_error() -> ApiError {
     ApiError {
-        message: "Can’t reach Pawket. Make sure it’s running, then try again.".to_owned(),
+        message: if phone::is_phone() {
+            phone::UNREACHABLE
+        } else {
+            "Can’t reach Pawket. Make sure it’s running, then try again."
+        }
+        .to_owned(),
         pairing: false,
     }
 }
 
 fn status(message: &str, kind: &str) {
     if let Ok(element) = element("status") {
-        element.set_text_content(Some(message));
+        element.set_text_content(Some(&say::say(message)));
         let _ = element.set_attribute("data-state", kind);
     }
-    // Repo Cat reacts to the same states: idle, busy, success, error.
-    if let Ok(cat) = element("repo-cat") {
+    // Repo Cat reacts to the same states: idle, busy, success, error. On a
+    // phone it goes by the step instead.
+    if let Some(cat) = element("repo-cat").ok().filter(|_| !phone::is_phone()) {
         let mood = if kind == "ready" { "success" } else { kind };
         let _ = cat.set_attribute("data-mood", mood);
     }
@@ -2038,6 +2111,7 @@ fn set_badge(kind: &str, label: &str) {
 }
 
 fn set_button_text(id: &str, label: &str) {
+    let label = &say::say(label);
     if let Ok(element) = element(id) {
         // Preserve an optional SVG icon supplied by the HTML shell.
         if let Ok(Some(text)) = element.query_selector("[data-button-label]") {

@@ -42,9 +42,14 @@ pub fn ServerRequest.header_count(r: ServerRequest, name: str) -> u64 {
 }
 
 /// What every connection thread shares: whether to stop, and how many threads have nothing to do.
-pub struct ServerGate { pub stopping: std.sync.WaitFlag, priv free: Atomic<u64> }
+/// Each address the server listens on has its own.
+pub struct ServerGate { pub stopping: std.sync.WaitFlag, priv free: Atomic<u64>, priv door: ServerDoor }
 
-pub fn ServerGate.new() -> ServerGate { ServerGate { stopping: std.sync.WaitFlag.new(), free: Atomic.new(0u64) } }
+/// Who comes in through an address: this computer's own browser, or a phone on the same Wi-Fi.
+@derive(Eq, Copy)
+pub enum ServerDoor { Here, Phone }
+
+pub fn ServerGate.new(door: ServerDoor) -> ServerGate { ServerGate { stopping: std.sync.WaitFlag.new(), free: Atomic.new(0u64), door } }
 
 pub fn ServerGate.close(move g: ServerGate) {
     let ServerGate { stopping, .. } = move g
@@ -126,6 +131,8 @@ priv fn ServerLine.write_file(mut l: ServerLine, file: ServerFile, gate: ServerG
     let at = file.start
     let left = file.len
     while left > 0 {
+        // Turned off means off, also for a file on its way.
+        if gate.door == ServerDoor.Phone && gate.stopping.is_set() { fail std.sys.io(std.sys.IoKind.TimedOut, "the phone link was turned off") }
         let piece = if left > 1_048_576 { 1_048_576 } else { left }
         // None: the socket is full. Some(0): the file became shorter.
         let n: Option<u64> = try { Option.Some(std.sys.Net.sendfile(l.fd, file.fd, at, piece)?) } catch {
@@ -163,25 +170,25 @@ priv fn server_plain(text: str) -> bool {
 }
 
 /// Sends `reply` and ends it. False when the connection is no longer usable.
-priv fn ServerLine.send(mut l: ServerLine, state: ServerState, move reply: ServerReply, head_only: bool, close: bool) -> bool
+priv fn ServerLine.send(mut l: ServerLine, state: ServerState, gate: ServerGate, move reply: ServerReply, head_only: bool, close: bool) -> bool
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let head = server_head(reply, close)
     let empty: [u8] = b""
     let sent = try {
         if head_only {
-            l.write(head.view_of(), empty, state.gate)?
+            l.write(head.view_of(), empty, gate)?
         } else {
             match reply.content {
                 .Text { text } => {
                     let body: [u8] = text
-                    l.write(head.view_of(), body, state.gate)?
+                    l.write(head.view_of(), body, gate)?
                 },
-                .Web { index, .. } => l.write(head.view_of(), state.page[index].bytes, state.gate)?,
+                .Web { index, .. } => l.write(head.view_of(), state.page[index].bytes, gate)?,
                 .File { file } => {
-                    l.write(head.view_of(), empty, state.gate)?
-                    l.write_file(file, state.gate)?
+                    l.write(head.view_of(), empty, gate)?
+                    l.write_file(file, gate)?
                 },
-                .Empty => l.write(head.view_of(), empty, state.gate)?,
+                .Empty => l.write(head.view_of(), empty, gate)?,
             }
         }
         true
@@ -301,47 +308,51 @@ priv fn server_watch(fd: std.os.Fd, gate: ServerGate, progress: Progress, done: 
 }
 
 /// Answers one request. Work it starts stops when the browser hangs up, as in the Rust version.
-priv fn ServerLine.answer(l: ServerLine, state: ServerState, request: ServerRequest) -> ServerReply needs { Machine, std.sys.Stdio } {
+priv fn ServerLine.answer(l: ServerLine, state: ServerState, gate: ServerGate, request: ServerRequest) -> ServerReply needs { Machine, std.sys.Stdio } {
     let progress = Progress.new()
     defer Progress.release(move progress)
-    if request.method != "POST" { return server_answer(state, request, progress) }
+    if request.method != "POST" { return server_answer_at(gate.door, state, request, progress) }
     let done = std.sync.WaitFlag.new()
     scope {
-        let watch = fork { server_watch(l.fd, state.gate, progress, done) }
-        let reply = server_answer(state, request, progress)
+        let watch = fork { server_watch(l.fd, gate, progress, done) }
+        let reply = server_answer_at(gate.door, state, request, progress)
         done.notify_all()
         std.tasks.Task.join_ok(move watch)
         reply
     }
 }
 
+priv fn server_answer_at(door: ServerDoor, state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } {
+    match door { .Here => server_answer(state, request, progress), .Phone => phone_answer(state, request, progress) }
+}
+
 /// Serves one connection until either side is done with it.
-priv fn server_connection(state: ServerState, move fd: std.os.Fd) needs { Machine, std.sys.Stdio } {
+priv fn server_connection(state: ServerState, gate: ServerGate, move fd: std.os.Fd) needs { Machine, std.sys.Stdio } {
     match ServerLine.open(move fd) {
         .Some(line) => {
-            server_talk(state, mut line)
+            server_talk(state, gate, mut line)
             ServerLine.close(move line)
         },
         .None => {},
     }
 }
 
-priv fn server_talk(state: ServerState, mut line: ServerLine) needs { Machine, std.sys.Stdio } {
+priv fn server_talk(state: ServerState, gate: ServerGate, mut line: ServerLine) needs { Machine, std.sys.Stdio } {
     let served = 0u64
     loop {
-        let heard = try { line.hear(state.gate, served)? } catch { _ => ServerHeard.Gone }
+        let heard = try { line.hear(gate, served)? } catch { _ => ServerHeard.Gone }
         match heard {
             .Gone => return,
             .Refused { status } => {
                 let reply = server_response_headers(ServerReply.error(status, "invalid_request", "Pawket could not read this request."), Option.None)
-                if line.send(state, move reply, false, true) { line.finish() }
+                if line.send(state, gate, move reply, false, true) { line.finish() }
                 return
             },
             .Request { request, size, keep } => {
-                let reply = line.answer(state, request)
-                let keep_open = keep && !state.gate.stopping.is_set()
+                let reply = line.answer(state, gate, request)
+                let keep_open = keep && !gate.stopping.is_set()
                 line.rx.consume(if size < line.rx.len() { size } else { line.rx.len() })
-                if !line.send(state, move reply, request.method == "HEAD", !keep_open) { return }
+                if !line.send(state, gate, move reply, request.method == "HEAD", !keep_open) { return }
                 if !keep_open {
                     line.finish()
                     return
@@ -364,15 +375,15 @@ priv fn ServerLine.finish(mut l: ServerLine) needs { std.sys.Poll, std.sys.Net, 
     } catch { _ => {} }
 }
 
-/// Takes connections from `listener`, one at a time, until the server stops.
-pub fn server_worker(state: ServerState, listener: std.os.Fd) needs { Machine, std.sys.Stdio } {
-    let _ = state.gate.free.fetch_add(1, .Relaxed)
+/// Takes connections from `listener`, one at a time, until its gate says stop.
+pub fn server_worker(state: ServerState, gate: ServerGate, listener: std.os.Fd) needs { Machine, std.sys.Stdio } {
+    let _ = gate.free.fetch_add(1, .Relaxed)
     try {
         let poll = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poll) ?? {} }
         std.sys.Poll.register_fd(mut poll, listener.borrow(), LINE_TOKEN, std.sys.Interest.of(.Readable))?
         let events: Vec<std.sys.PollEvent> = []
-        while !state.gate.stopping.is_set() {
+        while !gate.stopping.is_set() {
             if std.sys.Poll.wait(mut poll, mut events, Option.Some(LINE_LOOK_MS * 1_000_000))? == 0 { continue }
             // Another thread may have been faster, or the browser has already given up.
             let taken: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { e => {
@@ -382,13 +393,13 @@ pub fn server_worker(state: ServerState, listener: std.os.Fd) needs { Machine, s
             } }
             match move taken {
                 .Some(fd) => {
-                    let _ = state.gate.free.fetch_sub(1, .Relaxed)
-                    server_connection(state, move fd)
-                    let _ = state.gate.free.fetch_add(1, .Relaxed)
+                    let _ = gate.free.fetch_sub(1, .Relaxed)
+                    server_connection(state, gate, move fd)
+                    let _ = gate.free.fetch_add(1, .Relaxed)
                 },
                 .None => {},
             }
         }
     } catch { _ => {} }
-    let _ = state.gate.free.fetch_sub(1, .Relaxed)
+    let _ = gate.free.fetch_sub(1, .Relaxed)
 }

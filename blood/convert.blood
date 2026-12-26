@@ -315,12 +315,55 @@ pub fn convert_run_with_effort(
     for a in ["-f", conversion.extension(), "-fd", "1", "fd:"] { args.push(a.clone()) }
     let path = convert_empty_file(directory)?
     let run = FdRun { program: executable.clone(), args, input: input.clone(), output: Option.Some(path.clone()), second: separate_audio.clone() }
+    convert_finish(run, path, progress)?
+}
+
+/// The same video with `captions`, an SRT file, inside it as its track number `nth`, for players to
+/// show when asked. Picture and sound are copied. The caller removes the new file in `directory`.
+pub fn convert_add_captions(
+    executable: str,
+    video: str,
+    extension: str,
+    captions: str,
+    language: str,
+    nth: u64,
+    directory: str,
+    progress: Progress,
+) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
+    let (container, codec) = match std.text.ascii_lower_str(extension) {
+        "mp4" | "m4v" => ("mp4", "mov_text"),
+        "mov" => ("mov", "mov_text"),
+        "webm" => ("webm", "webvtt"),
+        "mkv" => ("matroska", "srt"),
+        _ => fail PawketError.FormatUnavailable,
+    }
+    convert_can_open(video)?
+    convert_can_open(captions)?
+    // Opened files only, as above. Descriptor 2 is the captions.
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", "quiet", "-nostdin", "-xerror", "-abort_on", "empty_output+empty_output_stream",
+        "-protocol_whitelist", "fd", "-format_whitelist", "mov,matroska,webm", "-fd", "0", "-i", "fd:",
+        "-protocol_whitelist", "fd", "-format_whitelist", "srt", "-fd", "2", "-i", "fd:",
+        "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:0", "-c", "copy", "-c:s", codec,
+        "-metadata:s:s:$nth", "language=$language", "-disposition:s", "0", "-f", container, "-fd", "1", "fd:",
+    ]
+    let path = convert_empty_file(directory)?
+    let run = FdRun { program: executable.clone(), args, input: video.clone(), output: Option.Some(path.clone()), second: Option.Some(captions.clone()) }
+    convert_finish(run, path, progress)?
+}
+
+/// Runs FFmpeg, which writes into `path`, and makes sure that it did.
+priv fn convert_finish(run: FdRun, path: str, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PawketError } {
     let bytes = try {
         let bytes = convert_run_to_file(run, CONVERT_ENCODE_TIMEOUT_MS, progress)?
         convert_flush(path)?
         bytes
     } catch { e => { std.sys.Fs.remove(path) ?? (); fail e } }
-    (path, bytes)
+    (path.clone(), bytes)
 }
 
 /// Waits until `path` is safely on the disk.

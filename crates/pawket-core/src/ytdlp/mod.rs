@@ -4,6 +4,7 @@
 //! connection yt-dlp makes goes through a loopback proxy that applies the
 //! same public-HTTPS rules as native downloads (see `proxy`). Files are committed through Pawket’s no-overwrite storage.
 
+mod ahead;
 mod captions;
 mod cookies;
 mod offer;
@@ -27,6 +28,7 @@ use crate::{
 use process::{read_capped, Run};
 use proxy::GuardProxy;
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -47,6 +49,8 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(90);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a process may linger after closing its output.
+/// Captions are small, and nobody should wait long for them.
+const CAPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -71,6 +75,7 @@ const ISOLATION: [&str; 2] = ["--ignore-config", "--no-plugin-dirs"];
 #[derive(Clone, Debug)]
 pub(crate) struct Backend {
     worker: Arc<worker::AudioWorker>,
+    ahead: Arc<ahead::Ahead>,
     executable: PathBuf,
     version: String,
     cookies: Option<CookieSource>,
@@ -146,6 +151,11 @@ impl Backend {
         if self.cookies.is_none() {
             self.worker.warm(self).await;
         }
+    }
+
+    /// Begin on a YouTube video before anyone asks to save it.
+    pub(crate) fn read_ahead(&self, video_id: &str) {
+        self.ahead.start(self, video_id);
     }
 
     pub(crate) fn version(&self) -> &str {
@@ -237,6 +247,7 @@ async fn unchecked(executable: PathBuf) -> Result<Backend> {
         .map_err(|_| PawketError::BackendUnavailable)?;
     Ok(Backend {
         worker: Default::default(),
+        ahead: Default::default(),
         executable,
         version: String::new(),
         cookies: None,
@@ -318,15 +329,20 @@ pub(crate) async fn caption_text(
         return Err(PawketError::FormatUnavailable);
     }
     by_route(backend, source.as_str(), |url, args| {
-        fetch_captions(backend, url, args, lang, automatic)
+        let source = args.into_iter().chain(["--".into(), url.into()]);
+        fetch_captions(
+            backend,
+            source.map(OsString::from).collect(),
+            lang,
+            automatic,
+        )
     })
     .await
 }
 
 async fn fetch_captions(
     backend: &Backend,
-    url: Url,
-    route_args: Vec<String>,
+    source: Vec<OsString>,
     lang: &str,
     automatic: bool,
 ) -> Result<String> {
@@ -354,9 +370,7 @@ async fn fetch_captions(
         .args(["--sub-format", "vtt/srt", "-P"])
         .arg(work.path())
         .args(["-o", "captions.%(ext)s"])
-        .args(&route_args)
-        .arg("--")
-        .arg(url.as_str());
+        .args(&source);
     let mut run = Run::spawn(command)?;
     let (stdout, stderr) = (run.stdout()?, run.stderr()?);
     let read = async {
@@ -542,81 +556,119 @@ async fn save(
     // Lives in the worker's folder, so it is never taken for the saved file.
     let details = worker_dir.path().join("details.json");
     let wants_tags = matches!(plan.post, Some((conversion, _)) if conversion.is_audio());
+    let video = crate::youtube::video_id(&url);
+    let early = match &video {
+        Some(id) if !direct_audio && !select::is_item(&format.id) => {
+            backend.ahead.details(id).await
+        }
+        _ => None,
+    };
+    // Its own folder too: when it fails, nothing of it is in the way.
+    let early_dir = tempfile::tempdir_in(work.path())?;
+    let mut is_early = false;
+    let wants_captions = ffmpeg.is_some() && select::is_video(&format.id);
+    let mut captions = Vec::new();
     if !used_worker {
-        let proxy = GuardProxy::start().await?;
-
-        let mut command = backend.command(&proxy);
-        command
-            .args([
-                "--newline",
-                "--progress",
-                "--progress-template",
-                PROGRESS_TEMPLATE,
-            ])
-            .args([
-                "--no-mtime",
-                "--concurrent-fragments",
-                "4",
-                "--playlist-items",
-                "1",
-            ])
-            // -P takes a plain path; only the -o template is expanded.
-            .arg("-P")
-            .arg(work.path())
-            .args(["-o", OUTPUT_TEMPLATE])
-            .args(&route_args);
+        let mut args: Vec<OsString> = [
+            "--newline",
+            "--progress",
+            "--progress-template",
+            PROGRESS_TEMPLATE,
+            "--no-mtime",
+            "--concurrent-fragments",
+            "4",
+            "--playlist-items",
+            "1",
+            "-o",
+            OUTPUT_TEMPLATE,
+        ]
+        .map(OsString::from)
+        .into();
+        args.extend(route_args.iter().map(OsString::from));
         if let Some(ffmpeg) = ffmpeg {
-            command.arg("--ffmpeg-location").arg(ffmpeg);
+            args.extend(["--ffmpeg-location".into(), ffmpeg.into()]);
         }
         if wants_tags {
-            command.args(["--print-to-file", tags::TEMPLATE]);
-            command.arg(tags::template_path(&details.to_string_lossy()));
+            args.extend(["--print-to-file", tags::TEMPLATE].map(OsString::from));
+            args.push(tags::template_path(&details.to_string_lossy()).into());
         }
         if info.provider == crate::hls::PROVIDER {
             // yt-dlp leaves out pieces it can't fetch and calls the save a
             // success; an error beats a file with a hole in it.
-            command.arg("--abort-on-unavailable-fragments");
+            args.push("--abort-on-unavailable-fragments".into());
         }
         if skips_look_up(format, info) {
-            command.args([
-                "--match-filter",
-                "live_status!=?is_live & live_status!=?is_upcoming",
-            ]);
+            args.extend(
+                [
+                    "--match-filter",
+                    "live_status!=?is_live & live_status!=?is_upcoming",
+                ]
+                .map(OsString::from),
+            );
         }
         if direct_audio {
             // Prefer a direct audio track for the shortcut. A manifest-only video
             // is retried with yt-dlp's full default set of clients and protocols.
-            command.args([
-                "--extractor-args",
-                "youtube:player_client=tv_samsung;skip=hls,dash",
-            ]);
+            args.extend(
+                [
+                    "--extractor-args",
+                    "youtube:player_client=tv_samsung;skip=hls,dash",
+                ]
+                .map(OsString::from),
+            );
         }
-        command.args(&plan.args).arg("--").arg(url.as_str());
+        args.extend(plan.args.iter().map(OsString::from));
 
-        let mut run = Run::spawn(command)?;
-        let (stdout, stderr) = (run.stdout()?, run.stderr()?);
-        let errors = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
-        timeout(DOWNLOAD_TIMEOUT, watch_progress(stdout, progress))
-            .await
-            .map_err(|_| PawketError::Network("The download took too long".into()))??;
-        // Any error above drops `run`, which stops yt-dlp and its FFmpeg.
-        let status = run.finish(EXIT_TIMEOUT).await?;
-        let (errors, _) = errors.await.unwrap_or_default();
-        if !status.success() {
-            if direct_audio {
-                let message = String::from_utf8_lossy(&errors);
-                if message.contains("Requested format is not available")
-                    || message.contains("No video formats found")
-                    || message.contains("HTTP Error 403")
-                {
-                    return Err(PawketError::FormatUnavailable);
+        if let (Some(id), Some(early)) = (&video, early) {
+            let file = worker_dir.path().join("video.json");
+            tokio::fs::write(&file, early.as_slice()).await?;
+            let source = ["--load-info-json".into(), file.clone().into()];
+            let (saved, found) = tokio::join!(
+                fetch(backend, &args, early_dir.path(), &source, progress),
+                async {
+                    match wants_captions {
+                        true => captions::read(backend, &file).await,
+                        false => Vec::new(),
+                    }
                 }
+            );
+            is_early = saved?.is_ok();
+            captions = found;
+            if !is_early {
+                backend.ahead.forget(id);
+                progress.set_written(0);
             }
-            return Err(backend.error_from(&errors));
+        }
+        if !is_early {
+            // Which captions there are, for after the save.
+            let listing = std::path::absolute(worker_dir.path())?.join("listing");
+            if wants_captions && captions.is_empty() {
+                let template = tags::template_path(&listing.to_string_lossy());
+                args.extend(["--write-info-json", "--no-write-playlist-metafiles"].map(Into::into));
+                args.extend(["-o".into(), format!("infojson:{template}").into()]);
+            }
+            let source = ["--".into(), url.as_str().into()];
+            if let Err(errors) = fetch(backend, &args, work.path(), &source, progress).await? {
+                if direct_audio {
+                    let message = String::from_utf8_lossy(&errors);
+                    if message.contains("Requested format is not available")
+                        || message.contains("No video formats found")
+                        || message.contains("HTTP Error 403")
+                    {
+                        return Err(PawketError::FormatUnavailable);
+                    }
+                }
+                return Err(backend.error_from(&errors));
+            }
+            if wants_captions && captions.is_empty() {
+                captions = captions::read(backend, &listing.with_extension("info.json")).await;
+            }
         }
     }
     let saved = finished_file(if used_worker {
         worker_dir.path()
+    } else if is_early {
+        early_dir.path()
     } else {
         work.path()
     })
@@ -670,12 +722,48 @@ async fn save(
         }
         (Some(_), None) => return Err(PawketError::ConverterUnavailable),
     };
+    let (file, bytes, _captioned) = match ffmpeg {
+        Some(ffmpeg) if !captions.is_empty() => {
+            progress.set_total(None);
+            captions::put_in(ffmpeg, file, bytes, &extension, &captions, work.path()).await
+        }
+        _ => (file, bytes, Vec::new()),
+    };
     progress.set_written(bytes);
     progress.set_total(Some(bytes));
     let path = storage::commit_temporary(&file, directory, &title, &extension).await?;
     // `work` is removed on drop; the committed hard link keeps the file.
     drop(work);
     Ok(DownloadResult::new(&path, bytes, &info.source_url))
+}
+
+/// One yt-dlp run that saves `source` into `folder`; what it complained about
+/// when it didn't.
+async fn fetch(
+    backend: &Backend,
+    args: &[OsString],
+    folder: &Path,
+    source: &[OsString],
+    progress: &Progress,
+) -> Result<std::result::Result<(), Vec<u8>>> {
+    let proxy = GuardProxy::start().await?;
+    let mut command = backend.command(&proxy);
+    // -P takes a plain path; only the -o template is expanded.
+    command.args(args).arg("-P").arg(folder).args(source);
+    let mut run = Run::spawn(command)?;
+    let (stdout, stderr) = (run.stdout()?, run.stderr()?);
+    let errors = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
+    timeout(DOWNLOAD_TIMEOUT, watch_progress(stdout, progress))
+        .await
+        .map_err(|_| PawketError::Network("The download took too long".into()))??;
+    // Any error above drops `run`, which stops yt-dlp and its FFmpeg.
+    let status = run.finish(EXIT_TIMEOUT).await?;
+    let (errors, _) = errors.await.unwrap_or_default();
+    Ok(if status.success() {
+        Ok(())
+    } else {
+        Err(errors)
+    })
 }
 
 /// Whether a format ID spells out its own yt-dlp selection (such as
@@ -1029,5 +1117,114 @@ esac
         assert!(saved.bytes > 1000);
         assert!(saved.path.starts_with(directory.to_str().unwrap()));
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires PAWKET_TEST_YTDLP, PAWKET_TEST_FFMPEG and direct HTTPS access"]
+    async fn a_video_comes_with_its_captions_inside() {
+        const ID: &str = "jNQXAC9IVRw";
+        let backend = check_executable(live_backend().unwrap()).await.unwrap();
+        let ffmpeg = PathBuf::from(std::env::var_os("PAWKET_TEST_FFMPEG").unwrap());
+        let (info, mut format) = tests_support::a_choice(ID);
+        for is_ahead in [false, true] {
+            if is_ahead {
+                backend.read_ahead(ID);
+            }
+            for (id, has_captions) in [("ytdlp-everywhere", true), ("ytdlp-240p-mute", false)] {
+                format.id = id.into();
+                let folder = tempfile::tempdir().unwrap();
+                let saved = download_with_options(
+                    &backend,
+                    Some(&ffmpeg),
+                    &info,
+                    &format,
+                    folder.path(),
+                    &Progress::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+                let read = Command::new(&ffmpeg)
+                    .args(["-v", "error", "-i", &saved.path])
+                    .args(["-map", "0:s?", "-f", "srt", "-"])
+                    .output()
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&read.stdout);
+                assert_eq!(text.contains("elephants"), has_captions, "{id}: {text}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests_support {
+    use super::*;
+    use crate::MediaKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The sound of a YouTube video, as a look-up lists it.
+    pub(super) fn a_choice(id: &str) -> (MediaInfo, MediaFormat) {
+        let url = format!("https://www.youtube.com/watch?v={id}");
+        let info = MediaInfo {
+            source_url: url.clone(),
+            title: "Clip".into(),
+            formats: Vec::new(),
+            provider: PROVIDER.into(),
+            unsupported: Vec::new(),
+            thumbnail_url: None,
+            captions: Vec::new(),
+        };
+        let format = MediaFormat {
+            id: "ytdlp-audio-m4a".into(),
+            url,
+            extension: "m4a".into(),
+            mime_type: "audio/mp4".into(),
+            kind: MediaKind::Audio,
+            size_bytes: None,
+            label: None,
+            width: None,
+            height: None,
+            bitrate: None,
+            duration_ms: None,
+            has_audio: None,
+            item: None,
+            conversion: None,
+            audio_source_url: None,
+            choice: None,
+        };
+        (info, format)
+    }
+
+    /// A stand-in for yt-dlp that writes down what each run was for: `read`
+    /// a video's details, or save from those (`early`) or from the `link`.
+    /// The kind of run named `broken` fails after leaving a part behind.
+    pub(super) async fn scripted(dir: &Path, broken: &str) -> Backend {
+        let path = dir.join("yt-dlp");
+        let script = format!(
+            r#"#!/bin/sh
+kind=link
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --version) echo 2026.12.12; exit ;;
+  -J) kind=read ;;
+  --load-info-json) kind=early; grep -q Clip "$2" || exit 9 ;;
+  -P) folder=$2 ;;
+  esac
+  shift
+done
+echo $kind >> '{0}/asked'
+[ $kind = read ] || printf '\000\000\000\030ftypM4A 0000' > "$folder/Clip.m4a"
+[ $kind = '{broken}' ] && echo 'ERROR: HTTP Error 403: Forbidden' >&2 && exit 1
+[ $kind = read ] && echo '{{"title":"Clip"}}'
+exit 0
+"#,
+            dir.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        check_executable(path).await.unwrap()
     }
 }

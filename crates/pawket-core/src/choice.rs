@@ -98,9 +98,145 @@ pub(crate) fn infer(format: &MediaFormat, provider: &str) -> Choice {
     }
 }
 
+/// Above this, making a video play everywhere means a long wait.
+const EASY_HEIGHT: u32 = 1080;
+/// Sharp enough that nobody should wait for more.
+const GOOD_HEIGHT: u32 = 720;
+
+/// The file for someone who only said "video" or "song", as an index into
+/// `formats`: it plays on any device and doesn't take long. A link without
+/// that kind of file gives its best other one. Of several files behind one
+/// link it is the first. The page's own rule is in
+/// `crates/pawket-browser/src/picker.rs`; keep the two the same.
+pub fn easy_format(formats: &[MediaFormat], wanted: MediaKind) -> Option<usize> {
+    let item = formats.first()?.item;
+    let of = |mode: MediaKind| {
+        formats
+            .iter()
+            .enumerate()
+            .filter(move |(_, f)| f.item == item)
+            .filter_map(|(index, f)| f.choice.as_ref().map(|choice| (index, f, choice)))
+            .filter(move |(_, _, choice)| choice.mode == mode)
+    };
+    let video = || {
+        let has_sound = of(MediaKind::Video).any(|(_, _, c)| c.sound);
+        // The first of the tallest, because the engine lists its best first.
+        let tallest = |slow: bool| {
+            of(MediaKind::Video)
+                .filter(|(_, f, c)| {
+                    let is_slow = f.conversion == Some(Conversion::Mp4);
+                    c.sound == has_sound && c.compatible && is_slow == slow
+                })
+                .filter(|(_, _, c)| !slow || c.height.is_none_or(|h| h <= EASY_HEIGHT))
+                .map(|(index, _, c)| (index, c.height))
+                .rev()
+                .max_by_key(|(_, height)| *height)
+        };
+        let (ready, slow) = (tallest(false), tallest(true));
+        ready
+            .filter(|(_, height)| {
+                height.is_none_or(|h| h >= GOOD_HEIGHT)
+                    || slow.is_none_or(|(_, other)| other <= *height)
+            })
+            .or(slow)
+            .map(|(index, _)| index)
+            .or_else(|| {
+                of(MediaKind::Video)
+                    .find(|(_, _, c)| c.sound == has_sound)
+                    .map(|(index, ..)| index)
+            })
+    };
+    let song = || {
+        let kbps = Some(crate::convert::DEFAULT_MP3_KBPS);
+        of(MediaKind::Audio)
+            .find(|(_, _, c)| c.audio == Some(AudioFormat::Mp3) && c.kbps == kbps)
+            .or_else(|| of(MediaKind::Audio).find(|(_, _, c)| c.audio == Some(AudioFormat::Mp3)))
+            .or_else(|| of(MediaKind::Audio).next())
+            .map(|(index, ..)| index)
+    };
+    let photo = || of(MediaKind::Image).next().map(|(index, ..)| index);
+    match wanted {
+        MediaKind::Audio => song().or_else(video).or_else(photo),
+        _ => video().or_else(photo).or_else(song),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(choice: Choice, conversion: Option<Conversion>) -> MediaFormat {
+        MediaFormat {
+            kind: choice.mode,
+            conversion,
+            choice: Some(choice),
+            ..MediaFormat::default()
+        }
+    }
+
+    #[test]
+    fn someone_who_only_said_video_or_song_gets_one_that_plays_anywhere() {
+        let video = |height, sound, compatible| Choice::video(Some(height), sound, compatible);
+        let mp3 = |kbps| file(Choice::audio(AudioFormat::Mp3, Some(kbps)), None);
+        let formats = vec![
+            file(video(2160, true, false), None),
+            file(video(2160, true, true), Some(Conversion::Mp4)),
+            file(video(1080, false, true), None),
+            file(video(1080, true, true), None),
+            file(video(720, true, true), None),
+            mp3(320),
+            mp3(192),
+        ];
+        assert_eq!(easy_format(&formats, MediaKind::Video), Some(3));
+        assert_eq!(easy_format(&formats, MediaKind::Audio), Some(6));
+
+        // Only a blurry one is ready, so a better one is made. Never above 1080p.
+        let old = vec![
+            file(video(2160, true, true), Some(Conversion::Mp4)),
+            file(video(1080, true, true), Some(Conversion::Mp4)),
+            file(video(360, true, true), None),
+        ];
+        assert_eq!(easy_format(&old, MediaKind::Video), Some(1));
+        // Nothing plays everywhere: the best there is.
+        let odd = vec![file(video(480, true, false), None)];
+        assert_eq!(easy_format(&odd, MediaKind::Video), Some(0));
+    }
+
+    #[test]
+    fn a_link_without_the_kind_asked_for_still_gives_something() {
+        let photo = file(
+            Choice {
+                mode: MediaKind::Image,
+                ..Choice::default()
+            },
+            None,
+        );
+        assert_eq!(
+            easy_format(std::slice::from_ref(&photo), MediaKind::Video),
+            Some(0)
+        );
+        assert_eq!(
+            easy_format(std::slice::from_ref(&photo), MediaKind::Audio),
+            Some(0)
+        );
+        let song = file(Choice::audio(AudioFormat::Original, None), None);
+        assert_eq!(easy_format(&[song], MediaKind::Video), Some(0));
+        assert_eq!(easy_format(&[], MediaKind::Video), None);
+
+        // Of several files behind one link, the first.
+        let clip = file(Choice::video(Some(720), true, true), None);
+        let (first, second) = (
+            MediaFormat {
+                item: Some(1),
+                ..photo
+            },
+            MediaFormat {
+                item: Some(2),
+                ..clip
+            },
+        );
+        assert_eq!(easy_format(&[first, second], MediaKind::Video), Some(0));
+    }
 
     #[test]
     fn describes_videos_audio_and_photos() {

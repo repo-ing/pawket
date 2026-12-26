@@ -1,7 +1,7 @@
 //! Links that arrive without typing: dropped onto the page, pasted anywhere
 //! on it, or handed over by a share sheet or the desktop app.
 
-use super::{clear_result, document, input, inspect, status, Shared};
+use super::{clear_result, document, input, inspect, phone, status, steps, Shared};
 use crate::{ask, intake};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
@@ -76,6 +76,12 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
                 });
                 if !typing && take_pasted(&state, &text) {
                     event.prevent_default();
+                } else if !typing && phone::is_phone() && ask::read(&text).is_none() {
+                    // Something else was on the clipboard.
+                    event.prevent_default();
+                    if let Ok(field) = input("url-input") {
+                        steps::refuse(&field);
+                    }
                 }
                 return;
             }

@@ -11,6 +11,7 @@ priv const SERVER_MAX_PLANS: u64 = 64
 priv const SERVER_SLOTS: u64 = 3
 /// More than the jobs that can be active, so a stopped one that is still cleaning up holds none up.
 priv const SERVER_JOB_WORKERS: u64 = 16
+priv const SERVER_AHEAD_WORKERS: u64 = 2
 priv const SERVER_CLEANUP_MS: u64 = 2000
 priv const SERVER_MAX_CLIENT_CHARS: u64 = 24
 priv const SERVER_ROUTES_FILE: str = "routes.json"
@@ -44,11 +45,14 @@ pub struct ServerState {
     priv history: History,
     priv jobs: JobStore,
     priv work: std.sync.Channel<JobWork>,
+    /// YouTube videos to start on before anyone chose what to save.
+    priv ahead: std.sync.Channel<str>,
     priv port: u16,
     /// A folder to serve `/pkg` and `/bootstrap.js` from instead of the built-in ones.
     priv assets: Option<str>,
     pub page: Vec<WebFile>,
     pub gate: ServerGate,
+    priv phone: PhoneLink,
 }
 
 /// Takes the engine: `close` releases it, and so does a failure here.
@@ -84,10 +88,12 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
             history: History.load(output),
             jobs: move store,
             work: std.sync.Channel.unbounded(),
+            ahead: std.sync.Channel.unbounded(),
             port,
             assets: assets.clone(),
             page: web_page(),
-            gate: ServerGate.new(),
+            gate: ServerGate.new(ServerDoor.Here),
+            phone: PhoneLink.load(output, std.sys.Env.var_non_empty("PAWKET_PHONE_ADDRESS") ?? ""),
         },
         .Err(e) => {
             std.sys.Fs.remove_tree(session) ?? {}
@@ -99,7 +105,8 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
 
 /// Removes the session's folder and lets go of the rest. The person's own files stay.
 pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
-    let ServerState { session, history, jobs, work, gate, files, plans, engine, .. } = move s
+    let ServerState { session, history, jobs, work, ahead, gate, files, plans, engine, phone, .. } = move s
+    std.sync.Channel.close_drain(move ahead) { move _ => {} }
     std.sync.Channel.close_drain(move work) { move left =>
         let JobWork { run, .. } = move left
         JobRun.release(move run)
@@ -110,6 +117,7 @@ pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs, std.sys.Proces
     let _ = files.into_inner()
     let _ = plans.into_inner()
     ServerGate.close(move gate)
+    PhoneLink.close(move phone)
     Engine.release(move engine)
 }
 
@@ -275,7 +283,7 @@ pub fn server_answer(state: ServerState, request: ServerRequest, progress: Progr
     // History, folders and jobs list what the person saved, so reading them needs pairing too.
     // Learned routes name the sites the person visited.
     let path = request.path.clone()
-    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/folders") || path.starts_with("/v1/jobs") || path.starts_with("/v1/routes")
+    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/folders") || path.starts_with("/v1/jobs") || path.starts_with("/v1/phone") || path.starts_with("/v1/routes")
     if path.starts_with("/v1/") && (request.method == "POST" || private_read) && !server_same_secret(request.header("x-pawket-token") ?? "", state.token) {
         // Keep CORS headers on errors so extensions can display pairing help.
         return server_response_headers(ServerReply.error(401, "pairing_required", "Pawket needs pairing. Open Connection and paste your pairing code."), cors)
@@ -364,6 +372,14 @@ priv fn server_route(state: ServerState, request: ServerRequest, progress: Progr
         if !posts { return server_wrong_method("POST") }
         return server_named_folder_action(state, action, request, progress)?
     }
+    if server_one_piece(path, "/v1/phone/") is .Some(action) {
+        if !posts { return server_wrong_method("POST") }
+        return phone_set(state, action)?
+    }
+    if path == "/v1/phone" {
+        if !reads { return server_wrong_method("GET, HEAD") }
+        return ServerReply.json(std.json.encode(state.phone.view()))
+    }
     if path == "/v1/folders" {
         if !reads { return server_wrong_method("GET, HEAD") }
         return server_list_folders(state)?
@@ -414,9 +430,11 @@ priv fn server_read(state: ServerState, path: str, request: ServerRequest) -> Se
         return server_asset(state.assets ?? "", path[1..path.len], server_wanted_range(request))
     }
     let .Some(index) = web_find(state.page, path) else { return server_not_found() }
+    let headers: Vec<(str, str)> = [("Content-Type", state.page[index].content_type.clone())]
+    if path == WEB_SHORTCUT_ADDRESS { headers.push(("Content-Disposition", "attachment; filename=\"Pawket.shortcut\"")) }
     ServerReply {
         status: 200,
-        headers: [("Content-Type", state.page[index].content_type.clone())],
+        headers,
         content: ServerContent.Web { index, len: state.page[index].bytes.len() },
     }
 }
@@ -529,6 +547,7 @@ priv fn server_inspect(state: ServerState, request: ServerRequest, progress: Pro
     }
     defer state.lookups.release(1)
     server_prune_files(state)
+    server_start_ahead(state, input.url)
     let info = try { state.engine.inspect(input.url, progress)? } catch { e => fail server_engine_refusal(e) }
     ServerReply.json(std.json.encode(server_remember(state, input.url, info)?))
 }
@@ -629,7 +648,12 @@ priv fn server_download(state: ServerState, request: ServerRequest, progress: Pr
 
 /// Starts a download that keeps running after this request is answered.
 priv fn server_start_job(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
-    let input = server_input<DownloadInput>(request)?
+    let id = server_enqueue(state, server_input<DownloadInput>(request)?, progress)?
+    ServerReply.json(std.json.encode(JobReport { id, jobs: state.jobs.list() }))
+}
+
+/// Queues the file a request means, and answers the new job's id.
+priv fn server_enqueue(state: ServerState, input: DownloadInput, progress: Progress) -> str needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
     try { state.jobs.check_admission()? } catch { e => fail server_job_refusal(e) }
     let source = try { server_without_fragment(validate_url(input.url)?.text) } catch { e => fail server_engine_refusal(e) }
     // Using a kept inspection needs no work slot. One-shot requests inspect the source now, so
@@ -651,16 +675,22 @@ priv fn server_start_job(state: ServerState, request: ServerRequest, progress: P
         // The name it really has, which may differ in capitals.
         if named is .Some(_) { folder = Option.Some(std.path.file_name(path) ?? path) }
     }
-    let id = server_id()?
     let spec = JobSpec { source_url: source, selection: Selection.capture(input.format_id, info, format), save_to_folder, folder }
-    let run = try { state.jobs.enqueue(id, info.title, format.label, server_client_tag(input), spec)? } catch { e => fail server_job_refusal(e) }
+    server_queue(state, server_client_tag(input), spec, info, format)?
+}
+
+priv fn server_queue(state: ServerState, client: str, spec: JobSpec, info: MediaInfo, format: MediaFormat) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { ServerRefusal } {
+    let id = server_id()?
+    let run = try { state.jobs.enqueue(id, info.title, format.label, client, spec)? } catch { e => fail server_job_refusal(e) }
     // A queued playlist would otherwise hold its whole list once per item.
     let slim = info.clone()
     slim.formats = [format.clone()]
     slim.captions = []
     slim.unsupported = []
-    server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.Some((slim, format)) })
-    ServerReply.json(std.json.encode(JobReport { id, jobs: state.jobs.list() }))
+    server_spawn_job(state, JobWork { run: move run, spec: spec.clone(), inspected: Option.Some((slim, format.clone())) })
+    id
 }
 
 priv fn server_without_fragment(url: str) -> str {
@@ -692,6 +722,19 @@ priv fn server_job_worker(state: ServerState) needs { Machine, std.sys.Stdio } {
             .Some(work) => server_run_job(state, move work),
             .None => return,
         }
+    }
+}
+
+/// The look-up goes on meanwhile.
+priv fn server_start_ahead(state: ServerState, link: str) needs { Machine } {
+    if state.engine.expect_save(link) is .Some(id) { let _ = state.ahead.send(id) }
+}
+
+/// Starts on videos one after the other until the server stops.
+priv fn server_ahead_worker(state: ServerState, progress: Progress) needs { Machine } {
+    loop {
+        let id = state.ahead.recv() ?? return
+        state.engine.read_ahead(id, progress)
     }
 }
 
@@ -1007,6 +1050,10 @@ priv fn server_listen(host: std.sys.IpAddr, port: u16) -> ServerListener needs {
     if !server_is_loopback(host) {
         fail ServerProblem { message: "This release binds to loopback only. Public hosting requires a separate authenticated deployment." }
     }
+    server_bind(host, port)?
+}
+
+priv fn server_bind(host: std.sys.IpAddr, port: u16) -> ServerListener needs { std.sys.Net, std.sys.Fs } fails { ServerProblem } {
     let fd = try { std.sys.Net.listen(std.sys.SocketAddr.from_ip(host, port), std.sys.ListenOptions { reuse_addr: true })? } catch {
         e => fail ServerProblem { message: "Could not start Pawket on ${host.text()}:$port: ${e.kind.message()}" }
     }
@@ -1055,9 +1102,11 @@ pub fn server_run(move engine: Engine, move updater: Option<Updater>, host: std.
     defer Progress.release(move background)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, listener) }) }
+        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, state.gate, listener) }) }
         for _ in 0..SERVER_JOB_WORKERS { tasks.push_linear(fork { server_job_worker(state) }) }
+        for _ in 0..SERVER_AHEAD_WORKERS { tasks.push_linear(fork { server_ahead_worker(state, background) }) }
         tasks.push_linear(fork { state.engine.warm_audio() })
+        tasks.push_linear(fork { phone_keep(state) })
         if open { tasks.push_linear(fork { server_open_browser("$address/", background) }) }
         if updater is .Some(_) { tasks.push_linear(fork { server_keep_ytdlp_new(state, updater, background) }) }
         server_wait_for_signal(watcher)
@@ -1081,6 +1130,7 @@ priv fn server_stop(state: ServerState) needs { std.sys.Fs, std.sys.Clock, std.s
     if problem is .Some(why) { std.sys.Stdio.eprintln("Pawket stopped its jobs but could not save the shutdown state: $why") }
     // Jobs still waiting in the channel are handed out before it reads as closed.
     state.work.close()
+    state.ahead.close()
     for signal in move signals {
         while !signal.wait(1000) {}
         JobSignal.release(move signal)

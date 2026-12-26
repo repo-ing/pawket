@@ -5,6 +5,7 @@
 //! page of transcript never needs the whole file in segments.
 
 use crate::captions::{CaptionTrack, Segment, Transcript};
+use std::fmt::Write;
 
 /// The most text one page of transcript carries, in bytes.
 pub const MAX_TRANSCRIPT_BYTES: usize = 60_000;
@@ -62,6 +63,41 @@ pub(crate) fn every_segment(track: &CaptionTrack, data: &str) -> Vec<Segment> {
     // Stable, so segments that share a start keep the file's order.
     found.sort_by_key(|segment| segment.start_ms);
     found
+}
+
+/// The same as an SRT file. One caption is gone by the time the next one
+/// comes: players show overlapping ones on top of each other.
+pub(crate) fn to_srt(segments: &[Segment]) -> String {
+    let time = |ms: u64| {
+        let (seconds, ms) = (ms / 1000, ms % 1000);
+        let (minutes, seconds) = (seconds / 60, seconds % 60);
+        format!(
+            "{:02}:{:02}:{seconds:02},{ms:03}",
+            minutes / 60,
+            minutes % 60
+        )
+    };
+    let mut file = String::new();
+    let mut count = 0;
+    for (n, segment) in segments.iter().enumerate() {
+        let next = segments[n + 1..]
+            .iter()
+            .map(|it| it.start_ms)
+            .find(|start| *start > segment.start_ms);
+        let end = next.map_or(segment.end_ms, |next| segment.end_ms.min(next));
+        if end <= segment.start_ms {
+            continue;
+        }
+        count += 1;
+        let _ = write!(
+            file,
+            "{count}\n{} --> {}\n{}\n\n",
+            time(segment.start_ms),
+            time(end),
+            segment.text
+        );
+    }
+    file
 }
 
 /// Segments in order. For automatic captions, a cue that follows straight on
@@ -312,6 +348,16 @@ mod tests {
         let result = transcript(&track(true), vtt, 0);
         assert_eq!(result.text, "hello everyone and\nwelcome back\nto the show");
         assert!(result.automatic);
+    }
+
+    #[test]
+    fn writes_srt_without_overlaps() {
+        let data = "WEBVTT\n\n00:01.000 --> 00:04.000\nOne\n\n00:03.500 --> 01:00:05.250\nTwo\n";
+        assert_eq!(
+            to_srt(&every_segment(&track(false), data)),
+            "1\n00:00:01,000 --> 00:00:03,500\nOne\n\n2\n00:00:03,500 --> 01:00:05,250\nTwo\n\n"
+        );
+        assert_eq!(to_srt(&[]), "");
     }
 
     #[test]

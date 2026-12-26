@@ -1,0 +1,496 @@
+/// The phone link: a phone on the same Wi-Fi saves through this computer.
+///
+/// Off until someone turns it on. It has its own address, listening only on this computer's
+/// home-network address, and its own key, which is in the code the phone scans. With that key a
+/// phone can look links up, save, and fetch what it saved itself. It can't see or open anything
+/// else here.
+namespace pawket_blood
+
+/// One next to the computer's own address, and a few more if it is taken.
+priv const PHONE_FIRST_PORT: u16 = 3988
+priv const PHONE_LAST_PORT: u16 = 3997
+/// Jobs the phone's page started, and those from its share sheet.
+priv const PHONE_PAGE: str = "phone"
+priv const PHONE_SHARE: str = "phone-share"
+/// Connections from phones served at the same time.
+priv const PHONE_WORKERS: u64 = 8
+/// How often to see whether the link was turned on or off.
+priv const PHONE_LOOK_NS: u64 = 100_000_000
+/// How many looks go by before checking that the computer is still on the same network.
+priv const PHONE_LOOKS_PER_CHECK: u64 = 50
+/// How long turning it on waits for the address.
+priv const PHONE_PATIENCE_MS: u64 = 3_000
+priv const PHONE_CANT: str = "Phones can’t do that. Use Pawket on your computer."
+priv const PHONE_SCAN: str = "Scan the code on your computer’s Pawket page again."
+
+@derive(std.Json)
+priv struct PhoneSetting {
+    on: bool,
+    key: str,
+    /// The last one it had, so phones find it again. Zero: none yet.
+    port: u16 = 0,
+}
+
+/// Where phones reach it, while it is really listening.
+@derive(Eq)
+priv struct PhonePlace { ip: str, port: u16 }
+
+pub struct PhoneLink {
+    priv file: str,
+    priv setting: Mutex<PhoneSetting>,
+    priv place: Mutex<Option<PhonePlace>>,
+    /// The address to use on a computer with several networks. Empty: the likeliest one.
+    priv address: str,
+    /// This computer's name on the network. Empty until it is known.
+    priv name: Mutex<str>,
+}
+
+/// What the computer's own page shows.
+@derive(std.Json)
+pub struct PhoneView {
+    on: bool,
+    /// The address with the key, for the code to scan.
+    @std.Json(omit_empty) link: Option<str> = Option.None,
+    /// The same with this computer's name, which stays when its number changes. For the iPhone
+    /// shortcut.
+    @std.Json(omit_empty) lasting: Option<str> = Option.None,
+    @std.Json(omit_empty) problem: Option<str> = Option.None,
+}
+
+/// A missing or damaged setting means off. `address` is what PAWKET_PHONE_ADDRESS says.
+pub fn PhoneLink.load(output: str, address: str) -> PhoneLink needs { std.sys.Fs } {
+    let file = std.path.join(output, "phone.json")
+    let setting = try {
+        let found = std.json.decode_bytes<PhoneSetting>(std.sys.Fs.read(file)?)?
+        if phone_is_key(found.key) { found } else { PhoneSetting { on: false, key: "" } }
+    } catch { _ => PhoneSetting { on: false, key: "" } }
+    PhoneLink { file, setting: Mutex.new(setting), place: Mutex.new(Option.None), address: address.clone(), name: Mutex.new("") }
+}
+
+pub fn PhoneLink.close(move p: PhoneLink) {
+    let PhoneLink { setting, place, name, .. } = move p
+    let _ = setting.into_inner()
+    let _ = place.into_inner()
+    let _ = name.into_inner()
+}
+
+pub fn PhoneLink.now(p: PhoneLink) -> PhoneSetting { p.setting.with { s => s.clone() } }
+pub fn PhoneLink.where_now(p: PhoneLink) -> Option<PhonePlace> { p.place.with { w => w.clone() } }
+pub fn PhoneLink.move_to(p: PhoneLink, place: Option<PhonePlace>) { p.place.with { mut w => { w = place.clone() } } }
+
+/// Turns the link on or off, or with `forget` makes a new key, so that phones which scanned the old
+/// code can't use it any more.
+pub fn PhoneLink.change(p: PhoneLink, on: bool, forget: bool) needs { std.sys.Fs, std.sys.Random } fails { ServerRefusal } {
+    let fresh = server_id()?
+    let trouble: Option<str> = p.setting.with { mut s =>
+        let next = PhoneSetting { on, key: if forget || s.key.len == 0 { fresh.clone() } else { s.key.clone() }, port: s.port }
+        try {
+            phone_write_private(p.file, server_bytes(std.json.encode(next)))?
+            s = next
+            Option.None
+        } catch { e => Option.Some(e.kind.message()) }
+    }
+    if trouble is .Some(why) { fail server_refuse(500, "storage_error", "Could not save the phone setting: $why") }
+}
+
+pub fn PhoneLink.remember_port(p: PhoneLink, port: u16) needs { std.sys.Fs, std.sys.Stdio } {
+    let trouble: Option<str> = p.setting.with { mut s =>
+        if s.port == port { return Option.None }
+        s.port = port
+        try {
+            phone_write_private(p.file, server_bytes(std.json.encode(s)))?
+            Option.None
+        } catch { e => Option.Some(e.kind.message()) }
+    }
+    // Without it a phone may have to scan again after a restart.
+    if trouble is .Some(why) { std.sys.Stdio.eprintln("Pawket could not save the phone setting: $why") }
+}
+
+/// Readable by this person only, and never half written.
+priv fn phone_write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    // One that a killed Pawket left could have other permissions.
+    std.sys.Fs.remove(part) ?? {}
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 384)?
+    let written: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.write_all(fd, bytes)?) } catch { e => Result.Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(e) { fail e }
+    std.sys.Fs.rename(part, path)?
+}
+
+pub fn PhoneLink.view(p: PhoneLink) -> PhoneView {
+    let setting = p.now()
+    if !setting.on { return PhoneView { on: false } }
+    let place = p.where_now() ?? return PhoneView { on: true, problem: Option.Some("Connect this computer to your Wi-Fi, then try again.") }
+    let name = p.name.with { n => n.clone() }
+    PhoneView {
+        on: true,
+        link: Option.Some("http://${place.ip}:${place.port}/#k=${setting.key}"),
+        lasting: if name.len == 0 { Option.None } else { Option.Some("http://$name:${place.port}/#k=${setting.key}") },
+    }
+}
+
+pub fn PhoneLink.allows(p: PhoneLink, key: str) -> bool {
+    let setting = p.now()
+    setting.on && phone_is_key(setting.key) && server_same_secret(key, setting.key)
+}
+
+/// The phone's way of writing this computer's address: its number, or its name on the home network.
+/// A page on the internet that points its own name at this computer is neither.
+pub fn PhoneLink.is_ours(p: PhoneLink, host: str) -> bool {
+    let place = p.where_now() ?? return false
+    let end = ":${place.port}"
+    if !host.ends_with(end) { return false }
+    let name = std.text.lower(host[0..host.len - end.len])
+    if name == place.ip { return true }
+    name.ends_with(".local") && phone_is_label(name[0..name.len - ".local".len])
+}
+
+priv fn phone_is_label(text: str) -> bool {
+    if text.len == 0 || text.len > 63 { return false }
+    for i in 0..text.len { if !std.text.is_ascii_alnum(text.byte(i)) && text.byte(i) != '-' { return false } }
+    true
+}
+
+priv fn phone_is_key(text: str) -> bool {
+    if text.len != 32 { return false }
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// How likely an address is to be the home network; None when it isn't a private one. Virtual
+/// machines and containers like the last two ranges.
+priv fn phone_rank(ip: std.sys.Ipv4Addr) -> Option<u8> {
+    let part = ip.octets()
+    if part[0] == 192 && part[1] == 168 { return Option.Some(0) }
+    if part[0] == 10 { return Option.Some(1) }
+    if part[0] == 172 && part[1] >= 16 && part[1] <= 31 { return Option.Some(2) }
+    Option.None
+}
+
+/// An address someone chose. Never one that the internet can reach; this computer's own is for
+/// trying the link without a network.
+priv fn phone_chosen_address(text: str) -> Option<std.sys.Ipv4Addr> {
+    let ip = std.sys.Ipv4Addr.parse(std.text.trim(text)) ?? return Option.None
+    if phone_rank(ip) is .Some(_) || ip.octets()[0] == 127 { Option.Some(ip) } else { Option.None }
+}
+
+/// This computer's address on the home network.
+priv fn phone_home_address(chosen: str) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    if chosen.len > 0 { return phone_chosen_address(chosen) }
+    let all = std.sys.Net.local_addrs() ?? return Option.None
+    let best: Option<(u8, std.sys.Ipv4Addr)> = Option.None
+    for ip in all {
+        let rank = phone_rank(ip) ?? continue
+        let better = match best { .Some(before) => rank < before.0, .None => true }
+        if better { best = Option.Some((rank, ip)) }
+    }
+    match best { .Some(found) => Option.Some(found.1), .None => Option.None }
+}
+
+/// The name phones on the same network can use, like `Kitchen-Mac.local`.
+priv fn phone_network_name(progress: Progress) -> str needs { std.sys.Process, std.sys.Clock } {
+    let run = if std.os.target() is .MacOs { ToolRun { program: "/usr/sbin/scutil", args: ["--get", "LocalHostName"] } }
+        else { ToolRun { program: "hostname", args: [] } }
+    run.timeout_ms = 2_000
+    let done = try { run_tool(run, progress)? } catch { _ => return "" }
+    let said = std.text.trim(std.text.from_utf8_lossy(done.out))
+    let label = said[0..std.text.find(said, ".") ?? said.len].clone()
+    if done.ok && phone_is_label(label) { "$label.local" } else { "" }
+}
+
+/// Listens while the link is on, at whatever address the computer has, until the server stops.
+pub fn phone_keep(state: ServerState) needs { Machine, std.sys.Stdio } {
+    {
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let name = phone_network_name(progress)
+        state.phone.name.with { mut n => { n = name.clone() } }
+    }
+    while !state.gate.stopping.wait_timeout(PHONE_LOOK_NS) {
+        if !state.phone.now().on { continue }
+        let ip = phone_home_address(state.phone.address) ?? continue
+        match phone_listen(ip, state.phone.now().port) {
+            .Some(listener) => phone_serve(state, ip, move listener),
+            .None => {},
+        }
+    }
+}
+
+priv fn phone_listen(ip: std.sys.Ipv4Addr, last: u16) -> Option<ServerListener> needs { std.sys.Net, std.sys.Fs } {
+    let ports: Vec<u16> = if last >= PHONE_FIRST_PORT && last <= PHONE_LAST_PORT { [last] } else { [] }
+    for port in PHONE_FIRST_PORT..PHONE_LAST_PORT + 1 { ports.push(port) }
+    for port in ports {
+        let opened: Option<ServerListener> = try { Option.Some(server_bind(std.sys.IpAddr.V4(ip), port)?) } catch { _ => Option.None }
+        match move opened {
+            .Some(listener) => return Option.Some(move listener),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+/// Serves phones at `ip` until the link is turned off, the computer changes networks or the server
+/// stops.
+priv fn phone_serve(state: ServerState, ip: std.sys.Ipv4Addr, move listener: ServerListener) needs { Machine, std.sys.Stdio } {
+    let ServerListener { fd, port } = move listener
+    defer std.sys.Fs.close_quiet(move fd)
+    let gate = ServerGate.new(ServerDoor.Phone)
+    defer ServerGate.close(move gate)
+    state.phone.remember_port(port)
+    state.phone.move_to(Option.Some(PhonePlace { ip: ip.text(), port }))
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..PHONE_WORKERS { tasks.push_linear(fork { server_worker(state, gate, fd) }) }
+        let looks = 0u64
+        while !state.gate.stopping.wait_timeout(PHONE_LOOK_NS) && state.phone.now().on {
+            looks += 1
+            if looks % PHONE_LOOKS_PER_CHECK == 0 && phone_home_address(state.phone.address) != Option.Some(ip) { break }
+        }
+        state.phone.move_to(Option.None)
+        gate.stopping.notify_all()
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+// ---- for the computer's own page
+
+pub fn phone_set(state: ServerState, action: str) -> ServerReply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ServerRefusal } {
+    match action {
+        "on" => state.phone.change(true, false)?,
+        "off" => state.phone.change(false, false)?,
+        "forget" => state.phone.change(state.phone.now().on, true)?,
+        _ => return server_not_found(),
+    }
+    let on = state.phone.now().on
+    let since = std.sys.Clock.now()
+    while (state.phone.where_now() is .Some(_)) != on && server_waited(since) < PHONE_PATIENCE_MS { std.sys.Clock.sleep(std.time.millis(20)) }
+    ServerReply.json(std.json.encode(state.phone.view()))
+}
+
+// ---- for the phone
+
+/// Answers one request that came to the phone link's address.
+pub fn phone_answer(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } {
+    let host = request.header("host") ?? ""
+    if request.header_count("host") != 1 || !state.phone.is_ours(host) {
+        return server_response_headers(ServerReply.error(403, "invalid_host", PHONE_SCAN), Option.None)
+    }
+    // The phone's own page, or no page at all, as with a shortcut.
+    if request.header_count("origin") > 1 || (request.header("origin") ?? "http://$host") != "http://$host" {
+        return server_response_headers(ServerReply.error(403, "origin_denied", "This origin is not allowed."), Option.None)
+    }
+    if server_shared_from_another_site(request) {
+        return server_response_headers(ServerReply { status: 303, headers: [("Location", "/")], content: ServerContent.Empty }, Option.None)
+    }
+    // A finished file has a ticket of its own, so the phone can open it.
+    let needs_key = request.path.starts_with("/v1/") && !request.path.starts_with("/v1/files/")
+    if needs_key && !state.phone.allows(request.header("x-pawket-token") ?? "") {
+        return server_response_headers(ServerReply.error(401, "pairing_required", PHONE_SCAN), Option.None)
+    }
+    let answered: Result<ServerReply, ServerRefusal> = try { Result.Ok(phone_route(state, request, progress)?) } catch { e => Result.Err(e) }
+    match move answered {
+        .Ok(reply) => server_response_headers(move reply, Option.None),
+        .Err(e) => server_response_headers(ServerReply.error(e.status, e.code, e.message), Option.None),
+    }
+}
+
+@derive(std.Json)
+priv struct PhoneHealth { status: str }
+
+priv fn phone_route(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let path = request.path.clone()
+    let reads = request.method == "GET" || request.method == "HEAD"
+    let posts = request.method == "POST"
+    // Its own address, for the iPhone shortcut.
+    if path == "/v1/phone" { return if reads { ServerReply.json(std.json.encode(state.phone.view())) } else { server_wrong_method("GET, HEAD") } }
+    if path == "/v1/inspect" { return if posts { server_inspect(state, request, progress)? } else { server_wrong_method("POST") } }
+    if path == "/v1/share" { return if posts { phone_share(state, request, progress)? } else { server_wrong_method("POST") } }
+    if path == "/v1/jobs" {
+        if posts { return phone_start(state, request, progress)? }
+        if !reads { return server_wrong_method("GET, HEAD, POST") }
+        server_prune_files(state)
+        return ServerReply.json(std.json.encode(JobsReport { jobs: phone_jobs(state, PHONE_PAGE) }))
+    }
+    if path.starts_with("/v1/jobs/") {
+        let pieces = std.text.split_once(path["/v1/jobs/".len..path.len], "/") ?? return phone_cant()
+        if pieces.before.len == 0 || pieces.after.contains("/") { return phone_cant() }
+        if !posts { return server_wrong_method("POST") }
+        return phone_act(state, server_decoded(pieces.before)?, pieces.after, progress)?
+    }
+    if server_one_piece(path, "/v1/share/") is .Some(id) {
+        return if reads { phone_shared(state, server_decoded(id)?)? } else { server_wrong_method("GET, HEAD") }
+    }
+    if server_one_piece(path, "/v1/files/") is .Some(id) {
+        return if reads { phone_file(state, server_decoded(id)?, request)? } else { server_wrong_method("GET, HEAD") }
+    }
+    let is_page = path == "/" || path == "/health"
+    if !is_page && !server_from_assets(state, path) && web_find(state.page, path) is .None { return phone_cant() }
+    if !reads { return server_wrong_method("GET, HEAD") }
+    if path == "/health" { return ServerReply.json(std.json.encode(PhoneHealth { status: "ok" })) }
+    // The same page, without any code in it: the phone brings its own.
+    if path == "/" { return ServerReply.text(200, "text/html; charset=utf-8", phone_page()) }
+    server_read(state, path, request)
+}
+
+priv fn phone_page() -> str {
+    let page = std.text.replace(WEB_INDEX, "__SESSION_TOKEN__", "")
+    let phone = std.text.replace(page, " data-surface=\"web\"", " data-surface=\"phone\"")
+    // With it, a Home Screen icon would open the page without its key.
+    std.text.replace(phone, "<link rel=\"manifest\" href=\"/manifest.webmanifest\">", "")
+}
+
+priv fn phone_cant() -> ServerReply { ServerReply.error(404, "not_found", PHONE_CANT) }
+
+priv fn phone_jobs(state: ServerState, client: str) -> Vec<JobView> {
+    let jobs = state.jobs.list()
+    jobs.retain({ job => job.client == client })
+    jobs
+}
+
+priv fn phone_job(state: ServerState, client: str, id: str) -> Option<JobView> {
+    for job in phone_jobs(state, client) { if job.id == id { return Option.Some(job.clone()) } }
+    Option.None
+}
+
+priv fn phone_start(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let input = server_input<DownloadInput>(request)?
+    // What a phone saves goes to the phone.
+    input.client = Option.Some(PHONE_PAGE)
+    input.save_to_folder = false
+    input.folder = Option.None
+    let id = server_enqueue(state, input, progress)?
+    ServerReply.json(std.json.encode(JobReport { id, jobs: phone_jobs(state, PHONE_PAGE) }))
+}
+
+priv fn phone_act(state: ServerState, id: str, action: str, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    if phone_job(state, PHONE_PAGE, id) is .None { fail server_job_refusal(StoreError.Missing) }
+    if action == "delivered" { return server_job_action(state, id, action, progress)? }
+    if action != "cancel" && action != "retry" { return phone_cant() }
+    let done = server_job_action(state, id, action, progress)?
+    ServerReply.close(move done)
+    ServerReply.json(std.json.encode(JobReport { id: id.clone(), jobs: phone_jobs(state, PHONE_PAGE) }))
+}
+
+@derive(std.Json)
+priv struct ShareInput {
+    url: str,
+    /// "video" (the usual) or "song".
+    want: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct ShareStarted { id: str, title: str }
+
+/// Apps share a sentence with the link somewhere in it.
+priv fn phone_link_in(text: str) -> str {
+    for line in std.text.split(text, "\n") {
+        for word in std.text.split(line, " ") {
+            let link = std.text.trim(word)
+            if link.starts_with("https://") || link.starts_with("http://") { return link.clone() }
+        }
+    }
+    std.text.trim(text).clone()
+}
+
+/// One tap in a share sheet: looks the link up and saves the easy version.
+priv fn phone_share(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
+    let input = server_input<ShareInput>(request)?
+    let wanted = match input.want ?? "video" {
+        "video" => MediaKind.Video,
+        "song" => MediaKind.Audio,
+        _ => fail server_refuse(422, "invalid_request", "Ask for a video or a song."),
+    }
+    try { state.jobs.check_admission()? } catch { e => fail server_job_refusal(e) }
+    let link = phone_link_in(input.url)
+    let info = {
+        if !state.lookups.try_acquire_one() {
+            fail server_refuse(429, "busy", "Pawket is looking up three links already. Try again in a moment.")
+        }
+        defer state.lookups.release(1)
+        server_start_ahead(state, link)
+        try { state.engine.inspect(link, progress)? } catch { e => fail server_engine_refusal(e) }
+    }
+    let index = easy_format(info.formats, wanted) ?? fail server_refuse(422, "format_unavailable", "No files found at that link.")
+    let format = info.formats[index].clone()
+    let source = try { server_without_fragment(validate_url(link)?.text) } catch { e => fail server_engine_refusal(e) }
+    let spec = JobSpec { source_url: source, selection: Selection.capture(Option.None, info, format), save_to_folder: false }
+    let id = server_queue(state, PHONE_SHARE, spec, info, format)?
+    ServerReply.json(std.json.encode(ShareStarted { id, title: info.title.clone() }))
+}
+
+@derive(std.Json)
+priv struct ShareReport {
+    state: str,
+    title: str,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+    url: Option<str>,
+    filename: Option<str>,
+    kind: Option<str>,
+    message: Option<str>,
+}
+
+/// How a share is doing, in as few words as a shortcut can read.
+priv fn phone_shared(state: ServerState, id: str) -> ServerReply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ServerRefusal } {
+    server_prune_files(state)
+    let job = phone_job(state, PHONE_SHARE, id) ?? fail server_job_refusal(StoreError.Missing)
+    let doing = match job.status {
+        .Queued | .Running => "working",
+        .Done => if job.url is .Some(_) { "done" } else { "failed" },
+        _ => "failed",
+    }
+    let message: Option<str> = Option.None
+    if doing == "failed" {
+        message = Option.Some(match job.error { .Some(e) => e.message.clone(), .None => "That file isn’t here any more. Share the link again." })
+    }
+    ServerReply.json(std.json.encode(ShareReport {
+        state: doing,
+        title: job.title.clone(),
+        bytes_done: job.bytes_done,
+        bytes_total: job.bytes_total,
+        url: job.url.clone(),
+        filename: job.filename.clone(),
+        kind: match job.filename { .Some(name) => Option.Some(phone_kind(name).0), .None => Option.None },
+        message,
+    }))
+}
+
+/// What a phone should do with a file, and its proper type, by its name.
+priv fn phone_kind(filename: str) -> (str, str) {
+    let dot = std.text.rfind(filename, ".") ?? return ("file", "application/octet-stream")
+    match std.text.lower(filename[dot + 1..filename.len]) {
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "mov" => ("video", "video/quicktime"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "m4a" => ("audio", "audio/mp4"),
+        "ogg" | "opus" => ("audio", "audio/ogg"),
+        "wav" => ("audio", "audio/wav"),
+        "flac" => ("audio", "audio/flac"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "png" => ("image", "image/png"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "heic" => ("image", "image/heic"),
+        _ => ("file", "application/octet-stream"),
+    }
+}
+
+/// A finished file, if a phone asked for it. Its proper type is what makes a phone offer Photos or
+/// Music for it.
+priv fn phone_file(state: ServerState, id: str, request: ServerRequest) -> ServerReply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ServerRefusal } {
+    let asked = phone_job(state, PHONE_PAGE, id)
+    if asked is .None { asked = phone_job(state, PHONE_SHARE, id) }
+    let expired = server_refuse(404, "file_expired", "That file has expired. Save it again.")
+    let job = asked ?? fail expired
+    if !state.phone.now().on { fail expired }
+    let reply = server_file(state, id, request)?
+    let (_, mime) = phone_kind(job.filename ?? "")
+    for i in 0..reply.headers.len() { if reply.headers[i].0 == "Content-Type" { reply.headers[i] = ("Content-Type", mime.clone()) } }
+    reply
+}

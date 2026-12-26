@@ -53,6 +53,40 @@ pub fn captions_choose_caption(tracks: Vec<CaptionTrack>, wanted: Option<str>) -
     Option.None
 }
 
+/// The captions that go inside a saved video: what people wrote, and what is said when they wrote it
+/// in another language only.
+pub fn captions_to_keep(tracks: Vec<CaptionTrack>) -> Vec<CaptionTrack> {
+    let kept: Vec<CaptionTrack> = []
+    for automatic in [false, true] {
+        for t in tracks {
+            if t.automatic != automatic { continue }
+            if kept.len() == 0 || captions_main_language(kept[0].lang) != captions_main_language(t.lang) { kept.push(t.clone()) }
+            break
+        }
+    }
+    kept
+}
+
+/// Languages by their two letters and the three that video files name them by.
+const CAPTIONS_LANGUAGES: [str; 48] = [
+    "ar ara", "bg bul", "bn ben", "ca cat", "cs ces", "da dan", "de deu", "el ell", "en eng",
+    "es spa", "et est", "fa fas", "fi fin", "fil fil", "fr fra", "gu guj", "he heb", "hi hin",
+    "hr hrv", "hu hun", "id ind", "it ita", "iw heb", "ja jpn", "kn kan", "ko kor", "lt lit",
+    "lv lav", "ml mal", "mr mar", "ms msa", "nl nld", "no nor", "pa pan", "pl pol", "pt por",
+    "ro ron", "ru rus", "sk slk", "sl slv", "sv swe", "ta tam", "te tel", "th tha", "tr tur",
+    "uk ukr", "vi vie", "zh zho",
+]
+
+/// How a video file names the language of a track; `und` when it can't.
+pub fn captions_language_in_files(lang: str) -> str {
+    let main = captions_main_language(lang)
+    for i in 0..CAPTIONS_LANGUAGES.len() {
+        let named = CAPTIONS_LANGUAGES[i].split_once(" ") ?? continue
+        if named.before == main || named.after == main { return named.after.clone() }
+    }
+    "und"
+}
+
 /// The same inspection with its caption tracks listed. A quicker route, such as YouTube's own
 /// catalog, may have answered without them, so yt-dlp is asked when it is configured. Call it only
 /// once the final page is known to be allowed: it fetches that page.
@@ -143,4 +177,24 @@ test "only plain track names are accepted" {
     for bad in ["", "live_chat", "en.*", "--exec=x", "en us", "a/b", "x".repeat(33)] {
         std.test.assert_msg(!captions_is_plain_language(bad), bad)
     }
+}
+
+priv fn captions_kept(tracks: Vec<CaptionTrack>) -> str {
+    let names = ""
+    for t in captions_to_keep(tracks) { names.push("${t.lang} ") }
+    names
+}
+
+test "a video keeps what was written and what is said" {
+    assert captions_kept([captions_track("en", false), captions_track("de", false), captions_track("en-orig", true)]) == "en "
+    // Only a translation was written: what is said comes along.
+    assert captions_kept([captions_track("en", false), captions_track("ja-orig", true)]) == "en ja-orig "
+    assert captions_kept([captions_track("en-orig", true)]) == "en-orig "
+    assert captions_kept([]) == ""
+}
+
+test "languages are named as in video files" {
+    let named = ""
+    for lang in ["en-orig", "pt-BR", "ES", "spa", "tlh"] { named.push("${captions_language_in_files(lang)} ") }
+    assert named == "eng por spa spa und "
 }

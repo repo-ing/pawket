@@ -30,7 +30,7 @@ mod youtube;
 mod ytdlp;
 
 pub use captions::{choose_caption, CaptionTrack, Segment, Transcript};
-pub use choice::{AudioFormat, Choice};
+pub use choice::{easy_format, AudioFormat, Choice};
 pub use edit::{is_audio_extension, AudioOutput, ClipOutput};
 pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
@@ -419,6 +419,17 @@ impl Engine {
     pub async fn warm_audio(&self) {
         if let Some(backend) = self.ytdlp.get() {
             backend.warm_audio().await;
+        }
+    }
+
+    /// Begins on a YouTube link that is being looked up, so that a save
+    /// chosen from it has less to wait for. Other links are left alone.
+    pub fn read_ahead(&self, input: &str) {
+        let id = Url::parse(input.trim())
+            .ok()
+            .and_then(|url| youtube::video_id(&url));
+        if let (Some(backend), Some(id)) = (self.ytdlp.get(), id) {
+            backend.read_ahead(&id);
         }
     }
 

@@ -7,10 +7,10 @@ This Manifest V3 popup shares the Rust/WASM UI crate with the web app. JavaScrip
 Build `crates/pawket-browser` for `wasm32-unknown-unknown`, run `wasm-bindgen --target web`, and put its generated files in `extension/pkg/`. The root build task handles both the web and extension copies.
 
 1. Start the local engine with `pawket serve`.
-2. Open the engine's web interface and open **Connection** to copy its session token.
+2. On the engine's page, open **More**, then **Chrome extension**, and press **Show pairing code** and **Copy code**. That code is the session token.
 3. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select this `extension` directory.
 4. Open the Pawket popup, expand **Connection**, paste the token, and save the connection.
-5. Open a supported media page or direct media URL and click Pawket. Inspect the link, choose an actual offered file, and save it.
+5. Open a supported media page or direct media URL and click Pawket. It looks up the link by itself. Press **Save video** or **Save song**, or pick another file under **More choices**.
 
 The session token changes when the engine restarts. Pair again with the new token. Endpoint and token are stored in this extension's local browser storage. The popup only accepts `http://127.0.0.1:3987` or `http://localhost:3987`, matching its declared host permissions.
 

@@ -1,0 +1,146 @@
+/// Tests of the early start, with a small shell script in place of yt-dlp.
+namespace pawket_blood
+
+/// A stand-in that writes down what each run was for: `read` a video's details, or save from those
+/// (`early`) or from the `link`. The kind of run named in the file `broken` fails after leaving a
+/// part behind.
+const YTDLP_TEST_AHEAD: str = r#"kind=link
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -J) kind=read ;;
+  --load-info-json) kind=early; grep -q Clip "$2" || exit 9 ;;
+  -P) work=$2 ;;
+  esac
+  shift
+done
+echo $kind >> "$dir/asked"
+[ $kind = read ] || printf '....ftypisom' > "$work/Clip.m4a"
+[ $kind = "$(cat "$dir/broken")" ] && echo 'ERROR: HTTP Error 403: Forbidden' >&2 && exit 1
+[ $kind = read ] && echo '{"title":"Clip"}'
+exit 0"#
+
+/// Starts on a video, saves its sound, and says what ran.
+priv fn ytdlp_ahead_runs(dir: str, broken: str) -> str
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.test.Asserts }
+    fails { PawketError, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(dir)?
+    ytdlp_write_new("$dir/broken", broken, 0o600)?
+    let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", YTDLP_TEST_AHEAD)?)?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let id = "jNQXAC9IVRw"
+    assert backend.expect_save(id)
+    assert !backend.expect_save(id)
+    backend.read_ahead(id, progress)
+    // Once is enough.
+    backend.read_ahead(id, progress)
+    let format = ytdlp_format_named("ytdlp-audio-m4a", "https://www.youtube.com/watch?v=$id")
+    let saved = ytdlp_download_with_options(backend, Option.None, ytdlp_info_titled("Listed"), format, "$dir/out", false, progress)?
+    assert saved.filename == "Listed.m4a"
+    assert ytdlp_names_in("$dir/out")? == "Listed.m4a"
+    let left = if backend.ahead.details(id, progress) is .Some(_) { "kept" } else { "gone" }
+    // What failed may be tried again.
+    assert backend.expect_save(id) == (left == "gone")
+    "${ytdlp_joined_words(std.sys.Fs.read_text("$dir/asked")?.trim().clone().split("\n"))}, $left"
+}
+
+test "a save uses what was read ahead, and the link when it can't" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let good = ytdlp_ahead_runs("${t.path()}/good", "")?
+        std.test.assert_msg(good == "read early, kept", good)
+        let refused = ytdlp_ahead_runs("${t.path()}/refused", "early")?
+        std.test.assert_msg(refused == "read early link, gone", refused)
+        let unread = ytdlp_ahead_runs("${t.path()}/unread", "read")?
+        std.test.assert_msg(unread == "read link, gone", unread)
+    }
+}
+
+test "only the latest videos are kept, and a save doesn't wait for one in line" {
+    provide { std.sys.Host } {
+        let ahead = YtdlpAhead.new()
+        defer YtdlpAhead.release(move ahead)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        for n in 0..YTDLP_AHEAD_KEPT + 1 { assert ahead.expect("video$n") }
+        assert !ahead.move_on("video0", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.details("video1", progress) is .None
+        assert !ahead.move_on("video1", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.move_on("video2", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.move_on("video2", YtdlpAheadStage.Reading, YtdlpAheadStage.Ready, "words")
+        assert ahead.details("video2", progress) == Option.Some("words")
+        ahead.forget("video2")
+        assert ahead.details("video2", progress) is .None
+    }
+}
+
+/// The same with a real video, and captions to fetch. The first run in the file `asked` that has
+/// the kind in the file `broken` fails.
+const YTDLP_TEST_CAPTIONED: str = r#"kind=link
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -J) kind=read ;;
+  --load-info-json) [ $kind = captions ] || kind=early; grep -q en-US "$2" || exit 9 ;;
+  --skip-download) kind=captions ;;
+  -o) case "$2" in infojson:*) listing="$(printf %s "${2#infojson:}" | sed 's/%%/%/g').info.json" ;; esac; shift ;;
+  -P) work=$2; shift ;;
+  esac
+  shift
+done
+echo $kind >> "$dir/asked"
+[ $kind = "$(cat "$dir/broken")" ] && echo 'ERROR: HTTP Error 403: Forbidden' >&2 && exit 1
+about='{"title":"Clip","subtitles":{"en-US":[{"ext":"vtt"}]}}'
+[ -n "$listing" ] && echo "$about" > "$listing"
+case $kind in
+read) echo "$about" ;;
+captions) printf 'WEBVTT\n\n00:00.100 --> 00:00.900\nHello there\n' > "$work/captions.en-US.vtt" ;;
+*) cp "$dir/clip.mp4" "$work/Clip.mp4" ;;
+esac
+exit 0"#
+
+/// Saves the video, and says what ran and what its captions say.
+priv fn ytdlp_captioned_runs(ffmpeg: str, dir: str, id: str, broken: str) -> str
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.test.Asserts }
+    fails { PawketError, std.sys.IoError, std.Malformed, ToolError } {
+    std.sys.Fs.make_dir_all(dir)?
+    ytdlp_write_new("$dir/broken", broken, 0o600)?
+    let made = fftest_run(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10", "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "libx264", "-c:a", "aac", "$dir/clip.mp4"])?
+    assert made.ok
+    let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", YTDLP_TEST_CAPTIONED)?)?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    assert backend.expect_save("jNQXAC9IVRw")
+    backend.read_ahead("jNQXAC9IVRw", progress)
+    let format = ytdlp_format_named(id, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    let saved = ytdlp_download_with_options(backend, Option.Some(ffmpeg.clone()), ytdlp_info_titled("Listed"), format, "$dir/100%(id)s", false, progress)?
+    assert ytdlp_names_in("$dir/100%(id)s")? == "Listed.mp4"
+    assert saved.bytes == std.sys.Fs.stat(saved.path)?.len
+    let runs = std.sys.Fs.read_text("$dir/asked")?.trim().clone().split("\n")
+    // Captions and the video are fetched at the same time.
+    runs.sort()
+    let captions = fftest_run(ffmpeg, ["-v", "error", "-i", saved.path.clone(), "-map", "0:s?", "-f", "srt", "-"])?
+    let said = std.text.from_utf8_lossy(captions.out.view_of())
+    "${ytdlp_joined_words(runs)}: ${if said.contains("Hello there") { "captions" } else { "none" }}"
+}
+
+test "a video comes with its captions inside, and without them when they fail" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let ffmpeg = fftest_program() ?? return
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cases: Vec<(str, str, str, str)> = [
+            ("good", "ytdlp-everywhere", "", "captions early read: captions"),
+            ("refused", "ytdlp-720p", "early", "captions early link read: captions"),
+            ("unread", "ytdlp-best", "read", "captions link read: captions"),
+            ("silent", "ytdlp-everywhere", "captions", "captions early read: none"),
+            ("mute", "ytdlp-best-mute", "", "early read: none"),
+        ]
+        for case in cases {
+            let said = ytdlp_captioned_runs(ffmpeg, "${t.path()}/${case.0}", case.1, case.2)?
+            std.test.assert_msg(said == case.3, "${case.0}: $said")
+        }
+    }
+}

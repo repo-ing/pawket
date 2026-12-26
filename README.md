@@ -13,7 +13,7 @@ Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved 
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
-Pawket for iPhone isn’t working right now: the shortcut it used has shut down. A new way to save from a phone is on the way.
+**Next, in 0.7.0:** a simpler page, folders, captions, and a new way to save on your phone. The old iPhone shortcut has shut down. [What’s coming](#coming-in-070)
 
 ## Install
 
@@ -78,6 +78,8 @@ It can't tell speakers apart, read text in pictures or handle live streams, and 
 | **Mac with an M1 or newer chip** (macOS 15+) | **[Download for Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** | Unzip the download, move **Pawket.app** to **Applications**, then open it. |
 | **Intel Mac or Linux** | [Other downloads](https://github.com/repo-ing/pawket/releases/latest) | Extract the ZIP and follow **START.md** inside. |
 
+On a Mac with an M1 or newer chip and macOS 15 or newer, you get the Pawket written in [Blood](blood/README.md), at about half the size. Everyone else gets the Rust one. They work the same way, apart from a few [limits](blood/README.md#known-limits): for one, nobody has audited the code Blood uses for secure connections yet.
+
 The Windows installer and Apple silicon Mac app include the media tools. Pawket opens in your web browser. On Windows, leave the Pawket window running while you download.
 
 The first time you open Pawket, your computer will probably warn you about it. [Here's how to open it anyway](#if-your-computer-warns-you).
@@ -104,7 +106,7 @@ If Windows 11 says **Smart App Control** blocked Pawket, there is no option to r
 
 ## Benchmarks
 
-Each command is timed from a fresh start: a new process, as you'd type it, on the same media for each tool. Every saved file is checked with ffprobe, and a plain file saved as it is must match the original's SHA-256. These are medians of 5 runs after a warm-up, with the tools interleaved, measured on December 18, 2026 on a Mac15,13 (Apple M3, 8 cores, 16 GiB RAM) under macOS 26.5. Pawket is the build at commit cc74f58: version 0.3.8 plus [parallel downloads of direct files](docs/BENCHMARK.md#native-downloads-december-18-2026). The other tools are yt-dlp 2026.12.12 (the standalone macOS build), FFmpeg 9.0.2, aria2 1.37.0, curl 8.7.1, lux 0.24.1, vsd 0.5.0 and N_m3u8DL-RE 0.6.0. "Tie" means within 15%. [Raw results](docs/benchmarks/2026-12-17-native-download/)
+Each command is timed from a fresh start: a new process, as you'd type it, on the same media for each tool. Every saved file is checked with ffprobe, and a plain file saved as it is must match the original's SHA-256. These are medians of 5 runs after a warm-up, with the tools interleaved, measured on December 18, 2026 on a Mac15,13 (Apple M3, 8 cores, 16 GiB RAM) under macOS 26.5. Pawket is the Rust version, built at commit cc74f58: 0.3.8 plus [parallel downloads of direct files](docs/BENCHMARK.md#native-downloads-december-18-2026). The other tools are yt-dlp 2026.12.12 (the standalone macOS build), FFmpeg 9.0.2, aria2 1.37.0, curl 8.7.1, lux 0.24.1, vsd 0.5.0 and N_m3u8DL-RE 0.6.0. "Tie" means within 15%. [Raw results](docs/benchmarks/2026-12-17-native-download/)
 
 Rows marked † were measured on December 22, 2026 with [Pawket's own HLS engine](docs/BENCHMARK.md#hls-engine-december-22-2026) (commit c54e842), under macOS 27.3. For those rows, "pawket 0.3.8" is the build just before the engine. [Raw results](docs/benchmarks/2026-12-22-hls-engine/)
 
@@ -218,16 +220,25 @@ If you used the command-line installer, quit Pawket and run it again with the sa
 ## Save your first file
 
 1. Copy a public video link and paste it into Pawket.
-2. Press **Save video** or **Save song**.
-3. Press **Play** to open it, or **Show me** to see where it is.
+2. Click **Save MP3** for audio. For video, click **Find**, then **Save**.
+3. Click **Open** to find your file.
 
-To keep the source audio track in its existing format, open **More choices**, then pick **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
+To keep the source audio track in its existing format, click **Find**, then choose **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
 
 ![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
 
+## Coming in 0.7.0
+
+This is in `main` now, but not in the downloads above, which are 0.6.0. To try it, [build it from source](docs/GUIDE.md#build-from-source).
+
+- **A simpler page.** Paste a link and press **Save video** or **Save song**. When it’s done, press **Play** or **Show me**. It follows your computer’s light or dark setting and works with the keyboard alone.
+- **Folders.** Save into a folder by name, or write it out: “save this playlist example.com/mix to my gym folder”. On a Mac or Windows PC, **Add to Apple Music** adds a folder’s songs to your library. [How folders work](docs/GUIDE.md#everyday-shortcuts)
+- **On your phone.** Scan a code on your computer’s Pawket page, and your phone saves through the computer over your Wi-Fi. An iPhone can also get Pawket in its Share menu. The phone’s page takes one step at a time, follows the iPhone’s text size, and speaks Spanish and Portuguese too. [How to set it up](docs/GUIDE.md#on-your-phone)
+- **Captions.** They go inside saved videos when the site has them. [Which ones](docs/GUIDE.md#captions-inside-videos)
+
 ## Common questions
 
-**Where did my file go?** Press **Show me** next to it. Files go to **Downloads/Pawket** by default. To change that, open **More** at the bottom of the page and press **Change**. Choose a folder your cloud drive already syncs to see your saves on your other devices.
+**Where did my file go?** In Pawket, click **Open**. Files go to **Downloads/Pawket** by default. Click the folder’s name to change it. Choose a folder your cloud drive already syncs to see your saves on your other devices.
 
 **Why did my computer show a security prompt?** These builds are unsigned on Windows and not notarized on Mac. Check that your download came from this repository’s [official releases](https://github.com/repo-ing/pawket/releases). On a Mac, see [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
 
