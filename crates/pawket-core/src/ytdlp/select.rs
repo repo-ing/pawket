@@ -149,6 +149,19 @@ fn strip_item(id: &str) -> Option<String> {
     Some(format!("ytdlp-{choice}"))
 }
 
+/// True when what is saved has a picture and its sound, so captions belong
+/// with it.
+pub(super) fn is_video(id: &str) -> bool {
+    let id = strip_item(id);
+    match id.as_deref().and_then(|id| id.strip_prefix("ytdlp-")) {
+        Some("best" | "quick-video" | "everywhere") => true,
+        Some(choice) => {
+            choice.starts_with(|c: char| c.is_ascii_digit()) && !choice.ends_with("-mute")
+        }
+        None => false,
+    }
+}
+
 /// True when the format belongs to a playlist entry rather than the page.
 pub(crate) fn is_item(id: &str) -> bool {
     id.starts_with(ITEM_PREFIX)
@@ -157,6 +170,30 @@ pub(crate) fn is_item(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_belong_with_a_picture_and_its_sound() {
+        for id in [
+            "ytdlp-best",
+            "ytdlp-everywhere",
+            "ytdlp-720p",
+            "ytdlp-2160p-h264",
+            "ytdlp-item-3-1080p",
+        ] {
+            assert!(is_video(id), "{id}");
+        }
+        for id in [
+            "ytdlp-mp3",
+            "ytdlp-audio-webm",
+            "ytdlp-quick-original",
+            "ytdlp-best-mute",
+            "ytdlp-720p-mute",
+            "ytdlp-item-x-720p",
+            "direct-1",
+        ] {
+            assert!(!is_video(id), "{id}");
+        }
+    }
 
     #[test]
     fn a_quick_video_asks_yt_dlp_for_what_best_asks() {

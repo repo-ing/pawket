@@ -1,0 +1,45 @@
+/// The captions inside a saved video.
+///
+/// They come along by themselves when the site has them, and players show them when asked. A video
+/// without them is still worth having, so nothing here fails a save.
+namespace pawket_blood
+
+/// Captions are small, and nobody should wait long for them.
+const YTDLP_CAPTIONS_NS: u64 = 20_000_000_000
+/// The most that is read of what yt-dlp wrote down about a video.
+const YTDLP_MAX_DETAILS_BYTES: u64 = 16_777_216
+
+/// Captions ready to go inside a video, as an SRT file.
+struct YtdlpKeptCaptions { language: str, text: str }
+
+/// The captions of the video that yt-dlp described in the file `details`.
+priv fn ytdlp_captions_of(backend: YtdlpBackend, details: str, progress: Progress) -> Vec<YtdlpKeptCaptions>
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found: Vec<YtdlpKeptCaptions> = []
+    let json = std.sys.Fs.read_regular_bounded_nofollow(details, YTDLP_MAX_DETAILS_BYTES) ?? return found
+    let info = ytdlp_read_info(json.view_of()) ?? return found
+    let end = std.sys.Clock.now() + YTDLP_CAPTIONS_NS
+    for track in captions_to_keep(info.captions()) {
+        let left_ms = std.u64.saturating_sub(end, std.sys.Clock.now()) / 1_000_000
+        if left_ms == 0 { break }
+        let data = ytdlp_fetch_captions(backend, ["--load-info-json", details.clone()], track.lang, track.automatic, left_ms, progress) ?? continue
+        let text = subtitle_to_srt(subtitle_every_segment(track, data))
+        if text.len > 0 { found.push(YtdlpKeptCaptions { language: captions_language_in_files(track.lang), text }) }
+    }
+    found
+}
+
+/// Puts `captions` inside `video`, and says which file in `work` has them and how big it is. Where
+/// that can't be done, it is the video as it was.
+priv fn ytdlp_put_captions_in(ffmpeg: str, video: str, bytes: u64, extension: str, captions: Vec<YtdlpKeptCaptions>, work: str, progress: Progress) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let made = (video.clone(), bytes)
+    let nth = 0u64
+    for one in captions {
+        let file = "$work/captions-$nth"
+        try { ytdlp_write_new(file, one.text, 0o600)? } catch { _ => return made }
+        made = convert_add_captions(ffmpeg, made.0, extension, file, one.language, nth, work, progress) ?? continue
+        nth += 1
+    }
+    made
+}

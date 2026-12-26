@@ -49,6 +49,8 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(90);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a process may linger after closing its output.
+/// Captions are small, and nobody should wait long for them.
+const CAPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -327,15 +329,20 @@ pub(crate) async fn caption_text(
         return Err(PawketError::FormatUnavailable);
     }
     by_route(backend, source.as_str(), |url, args| {
-        fetch_captions(backend, url, args, lang, automatic)
+        let source = args.into_iter().chain(["--".into(), url.into()]);
+        fetch_captions(
+            backend,
+            source.map(OsString::from).collect(),
+            lang,
+            automatic,
+        )
     })
     .await
 }
 
 async fn fetch_captions(
     backend: &Backend,
-    url: Url,
-    route_args: Vec<String>,
+    source: Vec<OsString>,
     lang: &str,
     automatic: bool,
 ) -> Result<String> {
@@ -363,9 +370,7 @@ async fn fetch_captions(
         .args(["--sub-format", "vtt/srt", "-P"])
         .arg(work.path())
         .args(["-o", "captions.%(ext)s"])
-        .args(&route_args)
-        .arg("--")
-        .arg(url.as_str());
+        .args(&source);
     let mut run = Run::spawn(command)?;
     let (stdout, stderr) = (run.stdout()?, run.stderr()?);
     let read = async {
@@ -561,6 +566,8 @@ async fn save(
     // Its own folder too: when it fails, nothing of it is in the way.
     let early_dir = tempfile::tempdir_in(work.path())?;
     let mut is_early = false;
+    let wants_captions = ffmpeg.is_some() && select::is_video(&format.id);
+    let mut captions = Vec::new();
     if !used_worker {
         let mut args: Vec<OsString> = [
             "--newline",
@@ -615,16 +622,31 @@ async fn save(
         if let (Some(id), Some(early)) = (&video, early) {
             let file = worker_dir.path().join("video.json");
             tokio::fs::write(&file, early.as_slice()).await?;
-            let source = ["--load-info-json".into(), file.into()];
-            is_early = fetch(backend, &args, early_dir.path(), &source, progress)
-                .await?
-                .is_ok();
+            let source = ["--load-info-json".into(), file.clone().into()];
+            let (saved, found) = tokio::join!(
+                fetch(backend, &args, early_dir.path(), &source, progress),
+                async {
+                    match wants_captions {
+                        true => captions::read(backend, &file).await,
+                        false => Vec::new(),
+                    }
+                }
+            );
+            is_early = saved?.is_ok();
+            captions = found;
             if !is_early {
                 backend.ahead.forget(id);
                 progress.set_written(0);
             }
         }
         if !is_early {
+            // Which captions there are, for after the save.
+            let listing = std::path::absolute(worker_dir.path())?.join("listing");
+            if wants_captions && captions.is_empty() {
+                let template = tags::template_path(&listing.to_string_lossy());
+                args.extend(["--write-info-json", "--no-write-playlist-metafiles"].map(Into::into));
+                args.extend(["-o".into(), format!("infojson:{template}").into()]);
+            }
             let source = ["--".into(), url.as_str().into()];
             if let Err(errors) = fetch(backend, &args, work.path(), &source, progress).await? {
                 if direct_audio {
@@ -637,6 +659,9 @@ async fn save(
                     }
                 }
                 return Err(backend.error_from(&errors));
+            }
+            if wants_captions && captions.is_empty() {
+                captions = captions::read(backend, &listing.with_extension("info.json")).await;
             }
         }
     }
@@ -696,6 +721,13 @@ async fn save(
             )
         }
         (Some(_), None) => return Err(PawketError::ConverterUnavailable),
+    };
+    let (file, bytes, _captioned) = match ffmpeg {
+        Some(ffmpeg) if !captions.is_empty() => {
+            progress.set_total(None);
+            captions::put_in(ffmpeg, file, bytes, &extension, &captions, work.path()).await
+        }
+        _ => (file, bytes, Vec::new()),
     };
     progress.set_written(bytes);
     progress.set_total(Some(bytes));
@@ -1085,6 +1117,44 @@ esac
         assert!(saved.bytes > 1000);
         assert!(saved.path.starts_with(directory.to_str().unwrap()));
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PAWKET_TEST_YTDLP, PAWKET_TEST_FFMPEG and direct HTTPS access"]
+    async fn a_video_comes_with_its_captions_inside() {
+        const ID: &str = "jNQXAC9IVRw";
+        let backend = check_executable(live_backend().unwrap()).await.unwrap();
+        let ffmpeg = PathBuf::from(std::env::var_os("PAWKET_TEST_FFMPEG").unwrap());
+        let (info, mut format) = tests_support::a_choice(ID);
+        for is_ahead in [false, true] {
+            if is_ahead {
+                backend.read_ahead(ID);
+            }
+            for (id, has_captions) in [("ytdlp-everywhere", true), ("ytdlp-240p-mute", false)] {
+                format.id = id.into();
+                let folder = tempfile::tempdir().unwrap();
+                let saved = download_with_options(
+                    &backend,
+                    Some(&ffmpeg),
+                    &info,
+                    &format,
+                    folder.path(),
+                    &Progress::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+                let read = Command::new(&ffmpeg)
+                    .args(["-v", "error", "-i", &saved.path])
+                    .args(["-map", "0:s?", "-f", "srt", "-"])
+                    .output()
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&read.stdout);
+                assert_eq!(text.contains("elephants"), has_captions, "{id}: {text}");
+            }
+        }
     }
 }
 

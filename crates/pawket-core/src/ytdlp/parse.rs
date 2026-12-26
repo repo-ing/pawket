@@ -85,6 +85,14 @@ pub(crate) struct Entry {
 }
 
 impl Info {
+    pub(super) fn captions(&self) -> Vec<crate::CaptionTrack> {
+        caption_tracks(
+            &self.subtitles,
+            &self.automatic_captions,
+            self.language.as_deref(),
+        )
+    }
+
     /// True when no site-specific extractor matched, only yt-dlp's generic
     /// page scan. Pawket's own providers are preferred for those links.
     pub(crate) fn is_generic(&self) -> bool {
@@ -229,11 +237,7 @@ pub(crate) fn to_media_info(
         formats,
         provider: PROVIDER.into(),
         unsupported,
-        captions: caption_tracks(
-            &info.subtitles,
-            &info.automatic_captions,
-            info.language.as_deref(),
-        ),
+        captions: info.captions(),
         thumbnail_url: info
             .thumbnail
             .as_deref()

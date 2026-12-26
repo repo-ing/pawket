@@ -366,6 +366,20 @@ priv fn ytdlp_strip_item(id: str) -> Option<str> {
     Option.Some("ytdlp-${cut.after}")
 }
 
+/// True when what is saved has a picture and its sound, so captions belong with it.
+pub fn ytdlp_is_video(id: str) -> bool {
+    let id = ytdlp_strip_item(id) ?? return false
+    if !id.starts_with("ytdlp-") { return false }
+    let choice = id[6..].clone()
+    match choice {
+        "best" | "quick-video" | "everywhere" => true,
+        _ => {
+            let raw: [u8] = choice
+            raw.len > 0 && raw[0] >= '0' && raw[0] <= '9' && !choice.ends_with("-mute")
+        },
+    }
+}
+
 /// True when the format belongs to a playlist entry rather than the page.
 pub fn ytdlp_is_item(id: str) -> bool { id.starts_with(YTDLP_ITEM_PREFIX) }
 
@@ -518,4 +532,11 @@ test "unknown IDs, and choices that need ffmpeg without it, are refused" {
         std.test.assert_msg(ytdlp_plan(id, false) is .None, id)
     }
     assert ytdlp_is_item("ytdlp-item-2-best") && !ytdlp_is_item("ytdlp-best")
+}
+
+test "captions belong with a picture and its sound" {
+    for id in ["ytdlp-best", "ytdlp-everywhere", "ytdlp-720p", "ytdlp-2160p-h264", "ytdlp-item-3-1080p"] { assert ytdlp_is_video(id) }
+    for id in ["ytdlp-mp3", "ytdlp-audio-webm", "ytdlp-quick-original", "ytdlp-best-mute", "ytdlp-720p-mute", "ytdlp-item-x-720p", "direct-1"] {
+        assert !ytdlp_is_video(id)
+    }
 }

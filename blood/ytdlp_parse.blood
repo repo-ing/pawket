@@ -329,7 +329,7 @@ pub fn ytdlp_to_media_info(source: std.url.Url, info: YtdlpInfo, abilities: Ytdl
         provider: YTDLP_PROVIDER,
         unsupported,
         thumbnail_url: match ytdlp_valid_link(info.thumbnail) { .Some(url) => Option.Some(url.text.clone()), .None => Option.None },
-        captions: ytdlp_caption_tracks(info.subtitles, info.automatic, info.language),
+        captions: info.captions(),
     }
 }
 
@@ -371,6 +371,8 @@ priv fn ytdlp_playlist_formats(info: YtdlpInfo, abilities: YtdlpAbilities, mut u
     }
     formats
 }
+
+pub fn YtdlpInfo.captions(info: YtdlpInfo) -> Vec<CaptionTrack> { ytdlp_caption_tracks(info.subtitles, info.automatic, info.language) }
 
 /// Caption tracks worth offering: every uploaded track, and the automatic track in the video's own
 /// language rather than its many translations.

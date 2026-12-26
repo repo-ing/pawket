@@ -256,10 +256,18 @@ pub fn ytdlp_caption_text(backend: YtdlpBackend, source: std.url.Url, lang: str,
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
     // yt-dlp reads --sub-langs as a pattern; only plain names reach it.
     if !captions_is_plain_language(lang) { fail PawketError.FormatUnavailable }
-    ytdlp_by_route(backend, source.text) { route => try { Result.Ok(ytdlp_fetch_captions(backend, route, lang, automatic, progress)?) } catch { e => Result.Err(e) } }?
+    ytdlp_by_route(backend, source.text) { route => try { Result.Ok(ytdlp_fetch_captions(backend, ytdlp_link_of(route), lang, automatic, YTDLP_INSPECT_MS, progress)?) } catch { e => Result.Err(e) } }?
 }
 
-priv fn ytdlp_fetch_captions(backend: YtdlpBackend, route: YtdlpRoute, lang: str, automatic: bool, progress: Progress) -> str
+/// What tells yt-dlp which page to read, and how.
+priv fn ytdlp_link_of(route: YtdlpRoute) -> Vec<str> {
+    let args = route.args.clone()
+    args.push("--")
+    args.push(route.url.text.clone())
+    args
+}
+
+priv fn ytdlp_fetch_captions(backend: YtdlpBackend, source: Vec<str>, lang: str, automatic: bool, limit_ms: u64, progress: Progress) -> str
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
     let work = ytdlp_private_folder("/tmp", "pawket-captions")?
     defer std.sys.Fs.remove_tree(work) ?? ()
@@ -269,10 +277,8 @@ priv fn ytdlp_fetch_captions(backend: YtdlpBackend, route: YtdlpRoute, lang: str
     args.push(if automatic { "--write-auto-subs" } else { "--write-subs" })
     let rest: Vec<str> = ["--sub-langs", "^$lang$$", "--sub-format", "vtt/srt", "-P", work.clone(), "-o", "captions.%(ext)s"]
     args.append_move(rest)
-    for a in route.args { args.push(a.clone()) }
-    args.push("--")
-    args.push(route.url.text.clone())
-    let ended = ytdlp_run(backend, args, YTDLP_INSPECT_MS, "yt-dlp took too long to fetch the captions", progress) { _ => () }?
+    args.append_cloned(source)
+    let ended = ytdlp_run(backend, args, limit_ms, "yt-dlp took too long to fetch the captions", progress) { _ => () }?
     if !ended.ok { fail backend.error_from(ended.errors) }
     ytdlp_read_caption_file(work, lang)?
 }
@@ -361,7 +367,8 @@ priv fn ytdlp_save(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, prog
     defer std.sys.Fs.remove_tree(work) ?? ()
     let skipped = ytdlp_skips_look_up(job.format, job.info)
     let from_helper = job.direct_audio && ytdlp_save_with_helper(backend, route, work, progress)?
-    let folder = if from_helper { "$work/helper" } else { ytdlp_save_with_run(backend, job, plan, route, work, progress)? }
+    let captions: Vec<YtdlpKeptCaptions> = []
+    let folder = if from_helper { "$work/helper" } else { ytdlp_save_with_run(backend, job, plan, route, work, mut captions, progress)? }
     let file = try { ytdlp_finished_file(folder)? } catch {
         // A clean exit with nothing saved is yt-dlp skipping a live stream.
         PawketError.SourceUnavailable { why } => fail PawketError.SourceUnavailable { why: if skipped && !from_helper { YTDLP_LIVE } else { why } },
@@ -388,6 +395,12 @@ priv fn ytdlp_save(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, prog
             extension = post.conversion.extension()
         },
     }
+    if job.ffmpeg is .Some(ffmpeg) && captions.len() > 0 {
+        progress.set_total(Option.None)
+        let (captioned, size) = ytdlp_put_captions_in(ffmpeg, made, bytes, extension, captions, work, progress)
+        made = captioned
+        bytes = size
+    }
     if progress.stopped() { fail PawketError.Network { why: "stopped" } }
     progress.set_written(bytes)
     progress.set_total(Option.Some(bytes))
@@ -411,8 +424,8 @@ priv fn ytdlp_save_with_helper(backend: YtdlpBackend, route: YtdlpRoute, work: s
     try { let _ = ytdlp_finished_file(folder)?; true } catch { _ => false }
 }
 
-/// Says which folder the file is in.
-priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPlan, route: YtdlpRoute, work: str, progress: Progress) -> str
+/// Says which folder the file is in, and adds the captions that go with it.
+priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPlan, route: YtdlpRoute, work: str, mut captions: Vec<YtdlpKeptCaptions>, progress: Progress) -> str
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
     let args: Vec<str> = [
         "--newline", "--progress", "--progress-template", YTDLP_PROGRESS_TEMPLATE,
@@ -444,9 +457,23 @@ priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPla
         args.push("youtube:player_client=tv_samsung;skip=hls,dash")
     }
     for a in plan.args { args.push(a.clone()) }
-    if ytdlp_save_early(backend, job, route, args, work, progress)? is .Some(folder) { return folder }
+    if ytdlp_save_early(backend, job, route, args, work, mut captions, progress)? is .Some(folder) { return folder }
+    let listing: Option<str> = Option.None
+    if job.ffmpeg is .Some(_) && ytdlp_is_video(job.format.id) && captions.len() == 0 {
+        // Which captions there are, for after the save.
+        let folder = try {
+            std.sys.Fs.make_dir_all("$work/details")?
+            std.sys.Fs.resolve("$work/details")?
+        } catch { e => fail storage_error(e) }
+        let more: Vec<str> = ["--write-info-json", "--no-write-playlist-metafiles", "-o", "infojson:${tags_template_path("$folder/listing")}"]
+        args.append_move(more)
+        listing = Option.Some("$folder/listing.info.json")
+    }
     let ended = ytdlp_fetch(backend, args, work, ["--", route.url.text.clone()], progress)?
-    if ended.ok { return work.clone() }
+    if ended.ok {
+        if listing is .Some(file) { captions.append_move(ytdlp_captions_of(backend, file, progress)) }
+        return work.clone()
+    }
     if job.direct_audio {
         for reason in ["Requested format is not available", "No video formats found", "HTTP Error 403"] {
             if ended.errors.contains(reason) { fail PawketError.FormatUnavailable }
@@ -457,7 +484,7 @@ priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPla
 
 /// Saves from what was read before the person chose, if there is any. In a folder of its own: when it
 /// fails, nothing of it is in the way.
-priv fn ytdlp_save_early(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, args: Vec<str>, work: str, progress: Progress) -> Option<str>
+priv fn ytdlp_save_early(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, args: Vec<str>, work: str, mut captions: Vec<YtdlpKeptCaptions>, progress: Progress) -> Option<str>
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
     if job.direct_audio || ytdlp_is_item(job.format.id) { return Option.None }
     let id = youtube_video_id(route.url)?
@@ -468,7 +495,15 @@ priv fn ytdlp_save_early(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute
         std.sys.Fs.make_dir_all("$work/details")?
         ytdlp_write_new("$work/details/video.json", json, 0o600)?
     } catch { e => fail storage_error(e) }
-    if ytdlp_fetch(backend, args, folder, ["--load-info-json", "$work/details/video.json"], progress)?.ok { return Option.Some(folder) }
+    let details = "$work/details/video.json"
+    let has_captions = job.ffmpeg is .Some(_) && ytdlp_is_video(job.format.id)
+    let is_saved = scope {
+        let reading = fork { if has_captions { ytdlp_captions_of(backend, details, progress) } else { [] } }
+        let ended: Result<YtdlpEnded, PawketError> = try { Result.Ok(ytdlp_fetch(backend, args, folder, ["--load-info-json", details.clone()], progress)?) } catch { e => Result.Err(e) }
+        captions.append_move(std.tasks.Task.join_ok(move reading))
+        ended?.ok
+    }
+    if is_saved { return Option.Some(folder) }
     backend.ahead.forget(id)
     progress.set_written(0)
     Option.None

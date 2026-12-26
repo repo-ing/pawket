@@ -83,11 +83,20 @@ Every way in ends the same way: the link lands in the box and Pawket looks it up
 
 The address bar, a share sheet or the Mac app can open the page with a link, and Pawket looks it up as if you had pasted it. A link from another website opens the plain page instead: the browser marks such visits, and Pawket drops the link. Every lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
 
+### Captions inside videos
+
+When a site has captions for a video, Pawket puts them inside the file. The picture and sound stay the same, and most players hide captions until you turn them on.
+
+- **Which ones:** the ones somebody wrote for the site, or else the automatic ones. When the written ones are only in another language than the one spoken, you get both.
+- **Needs** yt-dlp and FFmpeg, which come with the Mac and Windows apps. MP4, MOV, WebM and MKV files can hold them.
+- **Never in the way:** when the captions can't be fetched, you get the video without them.
+
 ### On your phone
 
 Your phone can save through your computer. On the Pawket page, open **More**, and under **Use it on your phone** press **Turn on**. Point the phone's camera at the code and tap the link that shows up.
 
 - **Paste a link** on the phone and press **Save video** or **Save song**. The file comes to the phone when it’s ready. The page shows one step at a time and says where the file went. It is always dark. The computer must be on, with Pawket open, and on the same Wi-Fi.
+- **Easy to read.** The page is in Spanish or Portuguese on a phone set to one of them, and in English otherwise. On an iPhone, its text is as big as the text size you chose in Settings, up to twice the usual size. VoiceOver says each step, and how far along a save is.
 - **Keep it handy.** Add the page to your phone's Home Screen. If it stops opening, the computer has a new address on your Wi-Fi: scan the code again.
 - **iPhone.** Files go to the Files app, under Downloads. To put a video in Photos, open it there, tap Share, then Save.
 - **iPhone, from any app.** Open **Add Pawket to your Share button** on the phone’s page and tap **Get the shortcut**. That also copies your code. Open the shortcut in the Files app, under Downloads, and paste the code when it asks. Then tap **Share**, **Pawket**, and **Video** or **Song**. Videos go to Photos and songs to the folder you pick in Files. Keep the shortcut open until it is done. The first time, the iPhone asks whether it may reach your home network and add to Photos: allow both.
