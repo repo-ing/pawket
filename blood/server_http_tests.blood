@@ -26,7 +26,7 @@ priv fn ht_with_server(output: str, part: HtPart) -> Vec<str> needs { Machine, s
     defer ServerState.close(move state)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, listener) }) }
+        for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, state.gate, listener) }) }
         for _ in 0..2 { tasks.push_linear(fork { server_job_worker(state) }) }
         let wrong = ht_part(state, port, part)
         server_stop(state)

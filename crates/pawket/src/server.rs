@@ -1,3 +1,5 @@
+mod phone;
+
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -9,7 +11,7 @@ use std::{
 
 use crate::history::{History, HistoryEntry};
 use crate::jobs::{
-    wait_for_signal, JobRun, JobSpec, JobStore, Selection, StoreError, MAX_ACTIVE_JOBS,
+    wait_for_signal, JobRun, JobSpec, JobStatus, JobStore, Selection, StoreError, MAX_ACTIVE_JOBS,
 };
 use axum::{
     body::Body,
@@ -24,7 +26,7 @@ use axum::{
     Json, Router,
 };
 use pawket_core::{DownloadResult, Engine, MediaFormat, MediaInfo, PawketError, Progress};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
     fs,
@@ -67,6 +69,7 @@ struct AppState {
     lookups: Arc<Semaphore>,
     history: Arc<History>,
     jobs: Arc<JobStore>,
+    phone: Arc<phone::PhoneLink>,
     port: u16,
 }
 
@@ -88,6 +91,7 @@ impl AppState {
             lookups: Arc::new(Semaphore::new(3)),
             history: Arc::new(History::load(output).await),
             jobs: Arc::new(JobStore::load(output)?),
+            phone: Arc::new(phone::PhoneLink::load(output).named(phone::network_name().await)),
             port,
         })
     }
@@ -193,6 +197,7 @@ pub async fn run(
     let address = listener.local_addr()?;
     let state = AppState::new(engine, address.port(), &output).await?;
     let app = build_router(state.clone(), assets.as_deref());
+    let phones = tokio::spawn(phone::keep(state.clone(), assets.clone()));
     eprintln!("Pawket is ready at http://{address}");
     eprintln!("Open Connection in the website to pair the Chrome extension. Stop with Ctrl+C.");
     if open {
@@ -210,6 +215,7 @@ pub async fn run(
             }
         })
         .await?;
+    phones.abort();
     Ok(())
 }
 
@@ -253,7 +259,8 @@ fn open_browser(url: &str) {
     });
 }
 
-fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
+/// The page's own files, which hold nothing private.
+fn page_files(assets: Option<&FilePath>) -> Router<AppState> {
     let assets = match assets {
         Some(assets) => Router::new()
             .nest_service("/pkg", ServeDir::new(assets.join("pkg")))
@@ -286,11 +293,15 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
             ),
     };
     assets
-        .route("/", get(index))
         .route("/style.css", get(style))
         .route(
             "/manifest.webmanifest",
-            get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], MANIFEST) }),
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/manifest+json")],
+                    MANIFEST,
+                )
+            }),
         )
         .route(
             "/icons/pawket-192.png",
@@ -300,6 +311,11 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
             "/icons/pawket-512.png",
             get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_512) }),
         )
+}
+
+fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
+    page_files(assets)
+        .route("/", get(index))
         .route("/health", get(|| async { Json(json!({"status":"ok", "version":env!("CARGO_PKG_VERSION"), "providers":pawket_core::PROVIDERS})) }))
         .route("/v1/capabilities", get(|State(state): State<AppState>| async move {
                 Json(capabilities(&state.engine))
@@ -307,6 +323,8 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
         .route("/v1/folder/{action}", post(folder_action))
         .route("/v1/folders", get(list_folders))
         .route("/v1/folders/{action}", post(named_folder_action))
+        .route("/v1/phone", get(phone::status))
+        .route("/v1/phone/{action}", post(phone::set))
         .route("/v1/inspect", post(inspect))
         .route("/v1/download", post(download))
         .route("/v1/jobs", get(list_jobs).post(start_job))
@@ -570,6 +588,7 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
     let is_private_read = path.starts_with("/v1/history")
         || path.starts_with("/v1/folders")
         || path.starts_with("/v1/jobs")
+        || path.starts_with("/v1/phone")
         || path.starts_with("/v1/routes");
     let requires_token =
         path.starts_with("/v1/") && (request.method() == Method::POST || is_private_read);
@@ -877,12 +896,25 @@ async fn start_job(
         Ok(Json(input)) => input,
         Err(error) => return json_error(error),
     };
-    if let Err(error) = state.jobs.check_admission() {
-        return job_error(error);
+    match enqueue(&state, input).await {
+        Ok(id) => Json(json!({ "id": id, "jobs": state.jobs.list() })).into_response(),
+        Err(refusal) => refusal,
     }
+}
+
+/// Queue the file a request means, and give the new job's id.
+#[allow(clippy::result_large_err)]
+async fn enqueue(state: &AppState, input: DownloadInput) -> Result<String, Response> {
+    state.jobs.check_admission().map_err(job_error)?;
     let source = match pawket_core::validate_public_url(&input.url) {
         Ok(url) => url.to_string(),
-        Err(error) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code(), error),
+        Err(error) => {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.code(),
+                error,
+            ))
+        }
     };
     // Reusing an inspection plan needs no work slot. One-shot shortcuts can
     // inspect a source, so keep those subprocesses under the same global cap.
@@ -894,18 +926,14 @@ async fn start_job(
     let inspection_slot = if needs_inspection {
         match state.slots.clone().try_acquire_owned() {
             Ok(slot) => Some(slot),
-            Err(_) => return api_error(StatusCode::TOO_MANY_REQUESTS, "busy", "Pawket is already inspecting or downloading three sources. Try this one-shot save again shortly."),
+            Err(_) => return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "busy", "Pawket is already inspecting or downloading three sources. Try this one-shot save again shortly.")),
         }
     } else {
         None
     };
-    prune_files(&state).await;
-    let (info, format) = match planned_selection(&state, &input).await {
-        Ok(selected) => selected,
-        Err(response) => return response,
-    };
+    prune_files(state).await;
+    let (info, format) = planned_selection(state, &input).await?;
     drop(inspection_slot);
-    let id = Uuid::new_v4().simple().to_string();
     let named = input
         .folder
         .as_deref()
@@ -914,7 +942,7 @@ async fn start_job(
     let mut folder = None;
     if save_to_folder {
         match state.folder.destination_in(named) {
-            Err(error) => return api_error(StatusCode::BAD_REQUEST, "folder_error", error),
+            Err(error) => return Err(api_error(StatusCode::BAD_REQUEST, "folder_error", error)),
             // The name it really has, which may differ in capitals.
             Ok(path) if named.is_some() => {
                 folder = path
@@ -930,6 +958,18 @@ async fn start_job(
         save_to_folder,
         folder,
     };
+    queue(state, &client_tag(&input), spec, info, format)
+}
+
+#[allow(clippy::result_large_err)]
+fn queue(
+    state: &AppState,
+    client: &str,
+    spec: JobSpec,
+    info: MediaInfo,
+    format: MediaFormat,
+) -> Result<String, Response> {
+    let id = Uuid::new_v4().simple().to_string();
     // A queued playlist would otherwise hold its whole list once per item.
     let info = MediaInfo {
         formats: vec![format.clone()],
@@ -937,18 +977,18 @@ async fn start_job(
         unsupported: Vec::new(),
         ..info
     };
-    let run = match state.jobs.enqueue(
-        &id,
-        &info.title,
-        format.label.as_deref(),
-        &client_tag(&input),
-        spec.clone(),
-    ) {
-        Ok(run) => run,
-        Err(error) => return job_error(error),
-    };
+    let run = state
+        .jobs
+        .enqueue(
+            &id,
+            &info.title,
+            format.label.as_deref(),
+            client,
+            spec.clone(),
+        )
+        .map_err(job_error)?;
     spawn_job(state.clone(), run, spec, Some((info, format)));
-    Json(json!({ "id": id, "jobs": state.jobs.list() })).into_response()
+    Ok(id)
 }
 
 fn spawn_job(

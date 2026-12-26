@@ -1,0 +1,315 @@
+/// What a phone can and can't do through the phone link, asked directly.
+namespace pawket_blood
+
+priv const PT_HOST: str = "192.168.1.5:3988"
+
+/// A link that is on and reachable, without listening on a real network. Answers its key.
+priv fn pt_turn_on(state: ServerState) -> str needs { std.sys.Fs, std.sys.Random } fails { ServerProblem } {
+    try { state.phone.change(true, false)? } catch { ServerRefusal { message, .. } => fail ServerProblem { message } }
+    state.phone.move_to(Option.Some(PhonePlace { ip: "192.168.1.5", port: 3988 }))
+    state.phone.now().key
+}
+
+priv fn pt_state(output: str) -> ServerState needs { Machine, std.sys.Env } fails { ServerProblem } {
+    ServerState.new(Engine.new(), 3987, output, Option.None)?
+}
+
+priv fn pt_ask(state: ServerState, method: str, target: str, extra: Vec<(str, str)>, body: str) -> Said needs { Machine, std.sys.Stdio } {
+    let headers = extra.clone()
+    let has_host = false
+    for (name, _) in extra { if name == "host" { has_host = true } }
+    if !has_host { headers.push(("host", PT_HOST)) }
+    if body.len > 0 { headers.push(("content-type", "application/json")) }
+    let cut = std.text.find(target, "?") ?? target.len
+    let request = ServerRequest {
+        method: method.clone(),
+        path: target[0..cut].clone(),
+        query: if cut < target.len { target[cut + 1..target.len].clone() } else { "" },
+        headers,
+        body: ServerBody.Whole { bytes: server_bytes(body) },
+    }
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let reply = phone_answer(state, request, progress)
+    let text = match reply.content {
+        .Empty => "",
+        .Text { text } => text.clone(),
+        .Web { index, .. } => std.text.from_utf8_lossy(state.page[index].bytes),
+        .File { file } => std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(file.fd, file.start, file.len) ?? []),
+    }
+    let said = Said { status: reply.status, headers: reply.headers.clone(), body: text }
+    ServerReply.close(move reply)
+    said
+}
+
+priv fn pt_with(state: ServerState, key: str, method: str, target: str, body: str) -> Said needs { Machine, std.sys.Stdio } {
+    pt_ask(state, method, target, [("x-pawket-token", key.clone())], body)
+}
+
+priv fn pt_spec() -> JobSpec {
+    let info = pt_media()
+    JobSpec { source_url: info.source_url.clone(), selection: Selection.capture(Option.None, info, info.formats[0]), save_to_folder: false }
+}
+
+priv fn pt_media() -> MediaInfo {
+    MediaInfo {
+        source_url: "https://127.0.0.1/clip.mp4", title: "Clip", provider: "",
+        formats: [MediaFormat { id: "source-1", url: "https://127.0.0.1/clip.mp4", extension: "mp4", mime_type: "video/mp4", kind: MediaKind.Video }],
+    }
+}
+
+/// A finished job whose file waits to be fetched.
+priv fn pt_finished(state: ServerState, id: str, client: str) needs { Machine } fails { StoreError, std.sys.IoError } {
+    let run = state.jobs.enqueue(id, "Clip", Option.None, client, pt_spec())?
+    defer JobRun.release(move run)
+    let _ = state.jobs.start(run)?
+    std.sys.Fs.create_dir("${state.session}/$id")?
+    let path = "${state.session}/$id/clip.mp4"
+    std.sys.Fs.write(path, b"media")?
+    let _ = server_publish_file(state, run, DownloadResult { filename: "clip.mp4", path, bytes: 5, source_url: "https://example.com/watch", note: Option.None })?
+}
+
+test "the phone link is off until turned on, and remembers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let link = PhoneLink.load(dir.path(), "")
+        defer PhoneLink.close(move link)
+        assert std.json.encode(link.view()) == "{\"on\":false}"
+        assert !std.sys.Fs.exists("${dir.path()}/phone.json")?
+        assert !link.allows("")
+        link.change(true, false)?
+        assert link.view().problem is .Some(_)
+        link.move_to(Option.Some(PhonePlace { ip: "192.168.1.5", port: 3988 }))
+        let key = link.now().key
+        assert link.view().link == Option.Some("http://$PT_HOST/#k=$key")
+        assert link.view().lasting is .None
+        assert link.allows(key)
+        // Only this person can read the key.
+        assert std.sys.Fs.stat("${dir.path()}/phone.json")?.mode % 64 == 0
+
+        // The same phone works after a restart.
+        let again = PhoneLink.load(dir.path(), "")
+        defer PhoneLink.close(move again)
+        again.name.with { mut n => { n = "Kitchen-Mac.local" } }
+        again.move_to(Option.Some(PhonePlace { ip: "192.168.1.5", port: 3988 }))
+        assert again.allows(key)
+        assert again.view().lasting == Option.Some("http://Kitchen-Mac.local:3988/#k=$key")
+        // Forgetting phones makes a new code; off means off.
+        again.change(true, true)?
+        assert !again.allows(key)
+        let new = again.now().key
+        again.change(false, false)?
+        assert !again.allows(new)
+        assert std.json.encode(again.view()) == "{\"on\":false}"
+
+        std.sys.Fs.write("${dir.path()}/phone.json", b"{\"on\":true,\"key\":\"short\"}")?
+        let damaged = PhoneLink.load(dir.path(), "")
+        defer PhoneLink.close(move damaged)
+        assert !damaged.now().on
+    }
+}
+
+test "the phone's page has no code in it" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        let page = pt_ask(state, "GET", "/", [], "")
+        assert page.status == 200
+        assert page.body.contains("name=\"pawket-surface\" content=\"phone\"")
+        assert !page.body.contains(state.token) && !page.body.contains(key) && !page.body.contains("__SESSION_TOKEN__")
+        assert page.header("x-frame-options") == "DENY"
+        assert pt_ask(state, "GET", "/style.css", [], "").status == 200
+    }
+}
+
+test "only this computer's own address is answered" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        for host in [PT_HOST, "Kitchen-Mac.local:3988", "kitchen-mac.LOCAL:3988"] {
+            assert pt_ask(state, "GET", "/health", [("host", host.clone())], "").status == 200
+        }
+        for host in ["evil.example:3988", "192.168.1.5", "192.168.1.5:3987", "192.168.1.6:3988", "evil.example.local:3988", ".local:3988", "127.0.0.1:3988"] {
+            let said = pt_ask(state, "GET", "/", [("host", host.clone())], "")
+            assert said.status == 403
+            assert said.code() == "invalid_host"
+        }
+        for (origin, status) in [("http://192.168.1.5:3988", 200u16), ("https://evil.example", 403), ("http://127.0.0.1:3987", 403), ("null", 403)] {
+            let said = pt_ask(state, "GET", "/v1/jobs", [("origin", origin.clone()), ("x-pawket-token", key.clone())], "")
+            assert said.status == status
+            assert said.header("access-control-allow-origin") == ""
+        }
+    }
+}
+
+test "a phone needs its own key, and it opens nothing else" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        for wrong in ["", "x", state.token.clone(), key[1..key.len].clone()] {
+            let said = pt_with(state, wrong, "GET", "/v1/jobs", "")
+            assert said.status == 401
+            assert said.code() == "pairing_required"
+        }
+        assert pt_with(state, key, "GET", "/v1/jobs", "").status == 200
+        for path in ["/v1/history", "/v1/folders", "/v1/routes", "/v1/phone", "/v1/capabilities"] {
+            assert pt_with(state, key, "GET", path, "").status == 404
+        }
+        for path in ["/v1/folder/open", "/v1/folder/choose", "/v1/folders/open", "/v1/phone/off", "/v1/history/clear", "/v1/download", "/v1/jobs/clear"] {
+            assert pt_with(state, key, "POST", path, "{}").status == 404
+        }
+        assert pt_with(state, key, "DELETE", "/v1/jobs", "").code() == "method_not_allowed"
+        // Nor is it any use for the computer's own page.
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let local = ServerRequest { method: "GET", path: "/v1/jobs", query: "", headers: [("host", "127.0.0.1:3987"), ("x-pawket-token", key.clone())], body: ServerBody.Whole { bytes: [] } }
+        let refused = server_answer(state, local, progress)
+        assert refused.status == 401
+        ServerReply.close(move refused)
+        state.phone.change(false, false)?
+        assert pt_with(state, key, "GET", "/v1/jobs", "").status == 401
+    }
+}
+
+test "a phone sees and fetches only what it saved" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        pt_finished(state, "private", "web")?
+        pt_finished(state, "ours", PHONE_PAGE)?
+        let jobs = pt_with(state, key, "GET", "/v1/jobs", "").jobs()
+        assert jobs.len() == 1
+        assert jobs[0].id == "ours"
+        for action in ["cancel", "retry", "delivered", "play", "show"] {
+            assert pt_with(state, key, "POST", "/v1/jobs/private/$action", "{}").code() == "job_not_found"
+        }
+        for action in ["play", "show"] { assert pt_with(state, key, "POST", "/v1/jobs/ours/$action", "{}").code() == "not_found" }
+        // The ticket is enough, as a phone opens the file without the key.
+        let url = jobs[0].url ?? ""
+        let file = pt_ask(state, "GET", url, [], "")
+        assert file.body == "media"
+        assert file.header("content-type") == "video/mp4"
+        assert pt_ask(state, "GET", "/v1/files/ours?ticket=wrong", [], "").code() == "invalid_ticket"
+        for job in state.jobs.list() {
+            if job.id == "private" { assert pt_ask(state, "GET", job.url ?? "", [], "").code() == "file_expired" }
+        }
+        state.phone.change(false, false)?
+        assert pt_ask(state, "GET", url, [], "").code() == "file_expired"
+    }
+}
+
+test "a phone's save never lands in the computer's folder" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        let plan = server_remember(state, "https://example.com/watch", pt_media())?
+        let body = "{\"url\":\"https://example.com/watch\",\"format_id\":\"${plan.formats[0].id}\",\"client\":\"web\",\"save_to_folder\":true,\"folder\":\"gym\"}"
+        let said = pt_with(state, key, "POST", "/v1/jobs", body)
+        assert said.status == 200
+        assert said.jobs().len() == 1
+        assert said.jobs()[0].client == PHONE_PAGE
+        assert said.jobs()[0].folder is .None
+    }
+}
+
+test "a share says how it is doing" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = pt_state(dir.path())?
+        defer ServerState.close(move state)
+        let key = pt_turn_on(state)?
+        let run = state.jobs.enqueue("busy", "Clip", Option.None, PHONE_SHARE, pt_spec())?
+        defer JobRun.release(move run)
+        assert pt_with(state, key, "GET", "/v1/share/busy", "").body.contains("\"state\":\"working\"")
+        let _ = state.jobs.fail_run(run, "x", "It is private.")?
+        let failed = pt_with(state, key, "GET", "/v1/share/busy", "").body
+        assert failed.contains("\"state\":\"failed\"") && failed.contains("\"message\":\"It is private.\"")
+
+        pt_finished(state, "ready", PHONE_SHARE)?
+        let done = std.json.decode<ShareReport>(pt_with(state, key, "GET", "/v1/share/ready", "").body)?
+        assert done.state == "done"
+        assert done.kind == Option.Some("video")
+        assert pt_ask(state, "GET", done.url ?? "", [], "").body == "media"
+
+        // Not the computer's jobs, and not without the key.
+        pt_finished(state, "private", "web")?
+        assert pt_with(state, key, "GET", "/v1/share/private", "").code() == "job_not_found"
+        assert pt_ask(state, "GET", "/v1/share/ready", [], "").code() == "pairing_required"
+        for (body, code) in [
+            ("{\"url\":\"nothing here\"}", "invalid_url"),
+            ("{\"url\":\"https://127.0.0.1/a.mp4\"}", "blocked_address"),
+            ("{\"url\":\"https://example.com/a.mp4\",\"want\":\"cake\"}", "invalid_request"),
+        ] {
+            let said = pt_with(state, key, "POST", "/v1/share", body)
+            assert said.status == 422
+            assert said.code() == code
+        }
+    }
+}
+
+test "a shared sentence still gives its link" {
+    assert phone_link_in("Look at this https://example.com/a?b=c now") == "https://example.com/a?b=c"
+    assert phone_link_in("My video\nhttps://example.com/a\n") == "https://example.com/a"
+    assert phone_link_in(" example ") == "example"
+}
+
+test "a home address is a private one" {
+    for (text, rank) in [("192.168.1.5", 0u8), ("10.0.0.2", 1), ("172.17.0.1", 2)] {
+        assert phone_rank(std.sys.Ipv4Addr.parse(text)?) == Option.Some(rank)
+    }
+    for text in ["8.8.8.8", "127.0.0.1", "172.32.0.1", "169.254.1.1", "100.64.0.1"] { assert phone_rank(std.sys.Ipv4Addr.parse(text)?) is .None }
+}
+
+test "a phone finds it at the same port again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-phone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let link = PhoneLink.load(dir.path(), "")
+        defer PhoneLink.close(move link)
+        link.change(true, false)?
+        link.remember_port(3994)
+        link.change(false, false)?
+        let again = PhoneLink.load(dir.path(), "")
+        defer PhoneLink.close(move again)
+        assert again.now().port == 3994
+        let home = std.sys.Ipv4Addr.LOCALHOST
+        let ServerListener { fd: first, port } = phone_listen(home, 3994) ?? fail ServerProblem { message: "no port" }
+        defer std.sys.Fs.close_quiet(move first)
+        // Unless something else has it.
+        let ServerListener { fd: second, port: other } = phone_listen(home, port) ?? fail ServerProblem { message: "no port" }
+        defer std.sys.Fs.close_quiet(move second)
+        assert other != port
+        // One that isn't a phone link's port is never opened.
+        let ServerListener { fd: third, port: usual } = phone_listen(home, 80) ?? fail ServerProblem { message: "no port" }
+        defer std.sys.Fs.close_quiet(move third)
+        assert usual >= PHONE_FIRST_PORT && usual <= PHONE_LAST_PORT
+    }
+}
+
+test "a chosen address is never a public one" {
+    for good in ["192.168.1.5", " 10.0.0.2 ", "127.0.0.1"] { assert phone_chosen_address(good) is .Some(_) }
+    for bad in ["0.0.0.0", "8.8.8.8", "::1", "localhost", ""] { assert phone_chosen_address(bad) is .None }
+}
+
+test "files have their proper type" {
+    assert phone_kind("a.b.MP4") == ("video", "video/mp4")
+    assert phone_kind("song.mp3").0 == "audio"
+    assert phone_kind("mp4") == ("file", "application/octet-stream")
+}

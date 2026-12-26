@@ -30,7 +30,7 @@ mod youtube;
 mod ytdlp;
 
 pub use captions::{choose_caption, CaptionTrack, Segment, Transcript};
-pub use choice::{AudioFormat, Choice};
+pub use choice::{easy_format, AudioFormat, Choice};
 pub use edit::{is_audio_extension, AudioOutput, ClipOutput};
 pub use facts::FileFacts;
 pub use routing::{Route, RouteReport, RouteStanding, RouteSummary};
