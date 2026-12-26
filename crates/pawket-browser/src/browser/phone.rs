@@ -2,16 +2,15 @@
 //! it on and shows the code to scan, and what is different on the phone.
 
 use super::{
-    document, element, hidden, input, request_json,
-    say::{self, follow_phone},
-    set_button_text, steps, valid_token, window, Connection, Shared, Surface,
+    document, element, hidden, request_json, say::follow_phone, set_button_text, steps,
+    valid_token, window, Connection, Shared, Surface,
 };
 use crate::{guide::Shortcut, qr};
 use serde::Deserialize;
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{HtmlDocument, HtmlElement};
+use web_sys::HtmlElement;
 
 const PANEL: &str = "phone";
 const CODE: &str = "phone-qr";

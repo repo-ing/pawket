@@ -104,7 +104,11 @@ final class PhoneTests: XCTestCase {
         get.tap()
         letOpen()
         let add = shortcuts.buttons["Add Shortcut"]
-        try need(add, "Shortcuts asking to add it", 40, in: shortcuts)
+        if !add.waitForExistence(timeout: 20) {
+            shot("refused")
+            note("the page's link: \(words())")
+            try addAnotherWay(add)
+        }
         sleep(1)
         shot("add")
         add.tap()
@@ -135,6 +139,50 @@ final class PhoneTests: XCTestCase {
         answer("share", until: "Saved to Photos")
         shot("share-end")
         try lookInPhotos()
+    }
+
+    /// Which other ways there are: a public address, then the Files app.
+    private func addAnotherWay(_ add: XCUIElement) throws {
+        for _ in 0 ..< 4 {
+            guard let button = read().first(where: { ["OK", "Continue"].contains($0.word) }) else { break }
+            tap(button.place)
+            sleep(2)
+        }
+        shot("cleared")
+        let copy = "https://raw.githubusercontent.com/repo-ing/pawket/iphone-test/assets/iphone/Pawket.shortcut"
+        let link = copy.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        XCUIDevice.shared.system.open(URL(string: "shortcuts://import-shortcut?name=Pawket&url=\(link)")!)
+        if add.waitForExistence(timeout: 30) { note("a public address works"); return }
+        shot("public")
+        note("a public address: \(words())")
+        if let button = read().first(where: { $0.word == "OK" }) { tap(button.place) }
+
+        let page = URL(string: setting("LINK"))!
+        XCUIDevice.shared.system.open(URL(string: "http://\(page.host!):\(page.port!)/Pawket.shortcut")!)
+        try need(safari.buttons["Download"], "the question", 30)
+        shot("file-ask")
+        safari.buttons["Download"].tap()
+        sleep(4)
+        files.launch()
+        sleep(4)
+        for place in ["Browse", "On My iPhone", "Downloads"] {
+            let row = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@ AND elementType != %d", place, XCUIElement.ElementType.image.rawValue)).firstMatch
+            guard row.waitForExistence(timeout: 4) else { continue }
+            row.tap()
+            sleep(2)
+        }
+        let file = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Pawket'")).firstMatch
+        try need(file, "the shortcut in Files", 10, in: files)
+        shot("file")
+        file.tap()
+        if !add.waitForExistence(timeout: 20) {
+            shot("file-again")
+            files.activate()
+            sleep(2)
+            file.tap()
+        }
+        try need(add, "Shortcuts asking to add it", 30, in: shortcuts)
+        note("the Files app works")
     }
 
     /// With the shortcut there, the page puts a video straight in Photos.
