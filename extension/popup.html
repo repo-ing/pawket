@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="pawket-surface" content="extension" />
     <title>Pawket</title>
     <link rel="stylesheet" href="popup.css" />
@@ -24,7 +24,7 @@
           <label class="field-label" for="url-input">Link to save</label>
           <div class="url-field">
             <svg viewBox="0 0 24 24" class="link-icon" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2" /></svg>
-            <input id="url-input" type="url" placeholder="Paste a link" autocomplete="off" spellcheck="false" required />
+            <input id="url-input" type="text" placeholder="Paste a link" autocomplete="off" autocapitalize="off" spellcheck="false" required />
             <button id="paste-button" type="button" class="ghost-button">Paste</button>
           </div>
           <button id="inspect-button" class="primary-button" type="submit"><span data-button-label>Find</span></button>
@@ -33,14 +33,16 @@
         <p id="status" role="status" aria-live="polite" data-state="idle">Checking Pawket…</p>
 
         <section id="results" class="results" aria-labelledby="media-title" hidden>
-          <h2 id="media-title"></h2>
+          <h2 id="media-title" tabindex="-1"></h2>
           <div id="formats" class="formats" role="radiogroup" aria-label="Available files"></div>
           <p id="save-summary" class="save-summary" aria-live="polite" hidden></p>
           <button id="save-button" type="button" class="primary-button" hidden>Save</button>
           <button id="save-all-button" type="button" class="secondary-button save-all" hidden><span data-button-label>Save all files</span></button>
         </section>
+        <p id="jobs-news" class="visually-hidden" role="status" aria-live="polite"></p>
         <section id="jobs" class="jobs" hidden aria-label="Downloads">
-          <ul id="jobs-list" class="jobs-list" aria-live="polite"></ul>
+          <div class="jobs-head"><span id="jobs-count"></span><button id="cancel-jobs" type="button" class="ghost-button" hidden>Cancel all</button></div>
+          <ul id="jobs-list" class="jobs-list" tabindex="-1" aria-label="Downloads"></ul>
         </section>
       </main>
 

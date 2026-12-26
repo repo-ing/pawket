@@ -30,6 +30,7 @@ priv struct JobWork { run: JobRun, spec: JobSpec, inspected: Option<(MediaInfo, 
 
 pub struct ServerState {
     priv folder: Folder,
+    priv music: Music,
     priv engine: Engine,
     priv token: str,
     /// Only this freshly made folder is ever removed with everything in it.
@@ -69,6 +70,7 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
     match move jobs {
         .Ok(store) => ServerState {
             folder: Folder.new(output),
+            music: Music.new(output),
             engine: move engine,
             token,
             session,
@@ -266,10 +268,10 @@ pub fn server_answer(state: ServerState, request: ServerRequest, progress: Progr
         return server_response_headers(ServerReply { status: 303, headers: [("Location", "/")], content: ServerContent.Empty }, Option.None)
     }
     if request.method == "OPTIONS" { return server_response_headers(server_preflight(request, origin), cors) }
-    // History and jobs list what the person saved, so reading them needs pairing too. Learned
-    // routes name the sites the person visited.
+    // History, folders and jobs list what the person saved, so reading them needs pairing too.
+    // Learned routes name the sites the person visited.
     let path = request.path.clone()
-    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/jobs") || path.starts_with("/v1/routes")
+    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/folders") || path.starts_with("/v1/jobs") || path.starts_with("/v1/routes")
     if path.starts_with("/v1/") && (request.method == "POST" || private_read) && !server_same_secret(request.header("x-pawket-token") ?? "", state.token) {
         // Keep CORS headers on errors so extensions can display pairing help.
         return server_response_headers(ServerReply.error(401, "pairing_required", "Pawket needs pairing. Open Connection and paste your pairing code."), cors)
@@ -353,6 +355,14 @@ priv fn server_route(state: ServerState, request: ServerRequest, progress: Progr
     if server_one_piece(path, "/v1/folder/") is .Some(action) {
         if !posts { return server_wrong_method("POST") }
         return server_folder_action(state, action, progress)?
+    }
+    if server_one_piece(path, "/v1/folders/") is .Some(action) {
+        if !posts { return server_wrong_method("POST") }
+        return server_named_folder_action(state, action, request, progress)?
+    }
+    if path == "/v1/folders" {
+        if !reads { return server_wrong_method("GET, HEAD") }
+        return server_list_folders(state)?
     }
     if path.starts_with("/v1/jobs/") {
         let pieces = std.text.split_once(path["/v1/jobs/".len..path.len], "/") ?? return server_not_found()
@@ -458,6 +468,34 @@ priv fn server_folder_action(state: ServerState, action: str, progress: Progress
     } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
 }
 
+@derive(std.Json)
+priv struct FoldersReport { path: str, folders: Vec<FolderListing>, apple_music: bool }
+
+@derive(std.Json)
+priv struct FolderInput { name: str }
+
+/// The folders inside the Pawket folder, for the page's list of saves.
+priv fn server_list_folders(state: ServerState) -> ServerReply needs { std.sys.Fs } fails { ServerRefusal } {
+    try {
+        ServerReply.json(std.json.encode(FoldersReport { path: state.folder.path()?, folders: state.folder.list()?, apple_music: Music.available() }))
+    } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+}
+
+/// Shows one of those folders, or adds its songs to Apple Music.
+priv fn server_named_folder_action(state: ServerState, action: str, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine } fails { ServerRefusal } {
+    let input = server_input<FolderInput>(request)?
+    try {
+        let folder = state.folder.existing(input.name)?
+        if action == "open" {
+            folder_show(folder, progress)?
+            return ServerReply.json(std.json.encode(PathReport { path: folder }))
+        }
+        if action != "music" { fail FolderProblem { message: "Unknown folder action" } }
+        if !Music.available() { fail FolderProblem { message: "Apple Music isn’t on this computer. Open the folder and copy the songs instead." } }
+        ServerReply.json(std.json.encode(state.music.add(folder, progress)?))
+    } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+}
+
 // ---- inspecting and saving while the browser waits
 
 @derive(std.Json)
@@ -470,6 +508,8 @@ priv struct DownloadInput {
     /// Which surface is asking; background jobs are grouped by it.
     client: Option<str> = Option.None,
     save_to_folder: bool = false,
+    /// Save into this folder inside the Pawket folder, making it if needed.
+    folder: Option<str> = Option.None,
 }
 
 priv fn server_busy() -> ServerRefusal { server_refuse(429, "busy", "Pawket is busy with three things already. Try again in a moment.") }
@@ -593,13 +633,23 @@ priv fn server_start_job(state: ServerState, request: ServerRequest, progress: P
         server_prune_files(state)
         server_selection(state, input, progress)?
     }
-    if input.save_to_folder {
-        let _ = try { state.folder.destination()? } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+    let named: Option<str> = if input.folder is .Some(name) && std.text.trim(name).len > 0 { Option.Some(name.clone()) } else { Option.None }
+    let save_to_folder = input.save_to_folder || named is .Some(_)
+    let folder: Option<str> = Option.None
+    if save_to_folder {
+        let path = try { state.folder.destination_in(named)? } catch { FolderProblem { message } => fail server_refuse(400, "folder_error", message) }
+        // The name it really has, which may differ in capitals.
+        if named is .Some(_) { folder = Option.Some(std.path.file_name(path) ?? path) }
     }
     let id = server_id()?
-    let spec = JobSpec { source_url: source, selection: Selection.capture(input.format_id, info, format), save_to_folder: input.save_to_folder }
+    let spec = JobSpec { source_url: source, selection: Selection.capture(input.format_id, info, format), save_to_folder, folder }
     let run = try { state.jobs.enqueue(id, info.title, format.label, server_client_tag(input), spec)? } catch { e => fail server_job_refusal(e) }
-    server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.Some((info, format)) })
+    // A queued playlist would otherwise hold its whole list once per item.
+    let slim = info.clone()
+    slim.formats = [format.clone()]
+    slim.captions = []
+    slim.unsupported = []
+    server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.Some((slim, format)) })
     ServerReply.json(std.json.encode(JobReport { id, jobs: state.jobs.list() }))
 }
 
@@ -687,7 +737,7 @@ priv fn server_do_job(state: ServerState, run: JobRun, spec: JobSpec, inspected:
 
 priv fn server_publish(state: ServerState, run: JobRun, spec: JobSpec, result: DownloadResult) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !spec.save_to_folder { return server_publish_file(state, run, result)? }
-    let staged = server_stage_copy(state, run, result)?
+    let staged = server_stage_copy(state, run, spec, result)?
     server_publish_copy(state, run, result, staged)?
 }
 
@@ -695,8 +745,8 @@ priv fn server_publish(state: ServerState, run: JobRun, spec: JobSpec, result: D
 priv struct StagedCopy { path: str, folder: str }
 
 /// Copies in pieces and looks between them whether the job was stopped.
-priv fn server_stage_copy(state: ServerState, run: JobRun, result: DownloadResult) -> StagedCopy needs { std.sys.Fs } fails { StoreError } {
-    let folder = try { state.folder.destination()? } catch { FolderProblem { message } => fail StoreError.Storage { why: message } }
+priv fn server_stage_copy(state: ServerState, run: JobRun, spec: JobSpec, result: DownloadResult) -> StagedCopy needs { std.sys.Fs } fails { StoreError } {
+    let folder = try { state.folder.destination_in(spec.folder)? } catch { FolderProblem { message } => fail StoreError.Storage { why: message } }
     let Temporary { path, fd } = try { create_temporary(folder)? } catch { e => fail StoreError.Storage { why: e.message() } }
     let problem = server_copy_into(fd, result.path, run.progress)
     std.sys.Fs.close_quiet(move fd)
@@ -818,7 +868,7 @@ priv fn server_cleanup(state: ServerState, run: JobRun, directory: str, retry_ms
 priv fn server_job_refusal(e: StoreError) -> ServerRefusal {
     match e {
         .Missing => server_refuse(404, "job_not_found", "Pawket no longer has that download. Start it again."),
-        .Busy => server_refuse(429, "busy", "Twelve downloads are already queued or running. Let some finish first."),
+        .Busy => server_refuse(429, "busy", "$MAX_ACTIVE_JOBS downloads are already waiting. Let some finish first."),
         .Inactive => server_refuse(409, "job_not_actionable", "That download changed state. Refresh the downloads list."),
         .Stopping => server_refuse(409, "job_stopping", "Pawket is still stopping this download. Try again in a moment."),
         .Storage { why } => server_refuse(500, "storage_error", "Could not save download state: $why"),

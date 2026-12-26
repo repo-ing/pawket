@@ -41,7 +41,7 @@ priv fn fftest_probe(ffmpeg: str, file: str) -> str needs { std.sys.Process, std
 priv fn fftest_convert(ffmpeg: str, input: str, folder: str, conversion: Conversion, progress: Progress) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     try {
-        let (path, _) = convert_run_with_effort(ffmpeg, input, Option.None, folder, conversion, Option.None, Option.None, progress)?
+        let (path, _) = convert_run_with_effort(ffmpeg, input, Option.None, folder, conversion, Option.None, Option.None, Tags {}, progress)?
         std.sys.Fs.remove(path) ?? ()
         ""
     } catch { e => e.code() }
@@ -67,7 +67,7 @@ test "converts real tracks and refuses playlist inputs" {
         ]
         if encoders.opus { cases.push((Conversion.Opus, Option.None, "-map 0:a:0", "opus")) }
         for case in cases {
-            let (path, bytes) = convert_run_with_effort(ffmpeg, fixture, Option.None, folder.path(), case.0, case.1, Option.None, progress)?
+            let (path, bytes) = convert_run_with_effort(ffmpeg, fixture, Option.None, folder.path(), case.0, case.1, Option.None, Tags {}, progress)?
             assert bytes > 100
             assert bytes == std.sys.Fs.stat(path)?.len
             let args: Vec<str> = ["-v", "error", "-xerror", "-i", path.clone()]
@@ -83,11 +83,11 @@ test "converts real tracks and refuses playlist inputs" {
         let audio = folder.join("audio.m4a")?
         assert fftest_run(found, ["-v", "error", "-i", fixture.clone(), "-map", "0:v:0", "-c", "libx264", video.clone()])?.ok
         assert fftest_run(found, ["-v", "error", "-i", fixture.clone(), "-map", "0:a:0", "-c", "aac", audio.clone()])?.ok
-        let (joined, _) = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Mp4, Option.None, Option.None, progress)?
+        let (joined, _) = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Mp4, Option.None, Option.None, Tags {}, progress)?
         assert fftest_run(found, ["-v", "error", "-xerror", "-i", joined.clone(), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])?.ok
         std.sys.Fs.remove(joined)?
         // Only MP4 can take its sound from elsewhere.
-        let refused = try { let _ = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Wav, Option.None, Option.None, progress)?; "" } catch { e => e.code() }
+        let refused = try { let _ = convert_run_with_effort(ffmpeg, video, Option.Some(audio.clone()), folder.path(), Conversion.Wav, Option.None, Option.None, Tags {}, progress)?; "" } catch { e => e.code() }
         assert refused == "format_unavailable"
         let playlist = folder.join("playlist")?
         std.sys.write_text(playlist, "ffconcat version 1.0\nfile '$fixture'\n")?
@@ -141,11 +141,11 @@ test "a parallel MP3 keeps the sample count and has no seams" {
         let slow = folder.join("slow.wav")?
         assert fftest_ok(ffmpeg, "-v error -f lavfi -i sine=frequency=811:sample_rate=22050:duration=1", [slow.clone()])?
         assert (try parallel_mp3_run(ffmpeg, slow, folder.path(), progress)).is_err()
-        let (quick, _) = convert_run_with_effort(ffmpeg, slow, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), progress)?
+        let (quick, _) = convert_run_with_effort(ffmpeg, slow, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), Tags {}, progress)?
         assert fftest_probe(ffmpeg, quick)?.contains("mp3")
         std.sys.Fs.remove(quick)?
         progress.cancel()
-        assert (try convert_run_with_effort(ffmpeg, source, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), progress)).is_err()
+        assert (try convert_run_with_effort(ffmpeg, source, Option.None, folder.path(), Conversion.Mp3, Option.Some(128), Option.Some(7), Tags {}, progress)).is_err()
         assert std.sys.Fs.list(folder.path())?.len() == 3
     }
 }

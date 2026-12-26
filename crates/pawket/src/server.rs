@@ -8,7 +8,9 @@ use std::{
 };
 
 use crate::history::{History, HistoryEntry};
-use crate::jobs::{wait_for_signal, JobRun, JobSpec, JobStore, Selection, StoreError};
+use crate::jobs::{
+    wait_for_signal, JobRun, JobSpec, JobStore, Selection, StoreError, MAX_ACTIVE_JOBS,
+};
 use axum::{
     body::Body,
     extract::{
@@ -51,6 +53,7 @@ const CLEANUP_RETRY_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct AppState {
     folder: crate::folder::Folder,
+    music: Arc<crate::music::Music>,
     engine: Arc<Engine>,
     token: String,
     // Only this freshly-created session directory is ever recursively removed.
@@ -72,6 +75,7 @@ impl AppState {
             .tempdir_in(output)?;
         Ok(Self {
             folder: crate::folder::Folder::new(output),
+            music: Arc::new(crate::music::Music::new(output)),
             engine: Arc::new(engine),
             token: Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string(),
             session: Arc::new(session),
@@ -297,6 +301,8 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
                 Json(capabilities(&state.engine))
         }))
         .route("/v1/folder/{action}", post(folder_action))
+        .route("/v1/folders", get(list_folders))
+        .route("/v1/folders/{action}", post(named_folder_action))
         .route("/v1/inspect", post(inspect))
         .route("/v1/download", post(download))
         .route("/v1/jobs", get(list_jobs).post(start_job))
@@ -328,6 +334,58 @@ async fn folder_action(State(state): State<AppState>, Path(action): Path<String>
     .await
     {
         Ok(Ok(path)) => Json(json!({"path":path})).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "folder_error", e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "folder_error", e),
+    }
+}
+
+/// The folders inside the Pawket folder, for the page's list of saves.
+async fn list_folders(State(state): State<AppState>) -> Response {
+    let listed = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
+        Ok(json!({
+            "path": state.folder.path()?,
+            "folders": state.folder.list()?,
+            "apple_music": state.music.available(),
+        }))
+    });
+    match listed.await {
+        Ok(Ok(listed)) => Json(listed).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "folder_error", e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "folder_error", e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FolderInput {
+    name: String,
+}
+
+/// Show one of those folders, or add its songs to Apple Music.
+async fn named_folder_action(
+    State(state): State<AppState>,
+    Path(action): Path<String>,
+    payload: Result<Json<FolderInput>, JsonRejection>,
+) -> Response {
+    let input = match payload {
+        Ok(Json(input)) => input,
+        Err(error) => return json_error(error),
+    };
+    let done = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
+        let folder = state.folder.existing(&input.name)?;
+        match action.as_str() {
+            "open" => {
+                crate::folder::show(&folder)?;
+                Ok(json!({ "path": folder }))
+            }
+            "music" if state.music.available() => Ok(json!(state.music.add(&folder)?)),
+            "music" => Err(std::io::Error::other(
+                "Apple Music isn’t on this computer. Open the folder and copy the songs instead.",
+            )),
+            _ => Err(std::io::Error::other("Unknown folder action")),
+        }
+    });
+    match done.await {
+        Ok(Ok(done)) => Json(done).into_response(),
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "folder_error", e),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "folder_error", e),
     }
@@ -502,7 +560,9 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
     // History and jobs list what the user saved, so reading them needs pairing too.
     let path = request.uri().path();
     // Learned routes name the sites the user visited.
+    // Folder names say what someone keeps.
     let is_private_read = path.starts_with("/v1/history")
+        || path.starts_with("/v1/folders")
         || path.starts_with("/v1/jobs")
         || path.starts_with("/v1/routes");
     let requires_token =
@@ -614,6 +674,8 @@ struct DownloadInput {
     client: Option<String>,
     #[serde(default)]
     save_to_folder: bool,
+    /// Save into this folder inside the Pawket folder, making it if needed.
+    folder: Option<String>,
 }
 
 const MAX_CLIENT_CHARS: usize = 24;
@@ -838,15 +900,36 @@ async fn start_job(
     };
     drop(inspection_slot);
     let id = Uuid::new_v4().simple().to_string();
-    if input.save_to_folder {
-        if let Err(error) = state.folder.destination() {
-            return api_error(StatusCode::BAD_REQUEST, "folder_error", error);
+    let named = input
+        .folder
+        .as_deref()
+        .filter(|name| !name.trim().is_empty());
+    let save_to_folder = input.save_to_folder || named.is_some();
+    let mut folder = None;
+    if save_to_folder {
+        match state.folder.destination_in(named) {
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, "folder_error", error),
+            // The name it really has, which may differ in capitals.
+            Ok(path) if named.is_some() => {
+                folder = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+            }
+            Ok(_) => {}
         }
     }
     let spec = JobSpec {
         source_url: source,
         selection: Selection::capture(input.format_id.as_deref(), &info, &format),
-        save_to_folder: input.save_to_folder,
+        save_to_folder,
+        folder,
+    };
+    // A queued playlist would otherwise hold its whole list once per item.
+    let info = MediaInfo {
+        formats: vec![format.clone()],
+        captions: Vec::new(),
+        unsupported: Vec::new(),
+        ..info
     };
     let run = match state.jobs.enqueue(
         &id,
@@ -892,7 +975,9 @@ fn spawn_job(
                 // copying at the next chunk, then the publication gate refuses
                 // the cancelled attempt. The API acknowledges only after this.
                 let staged = if spec.save_to_folder {
-                    stage_local_copy(&state, &run, &result).await.map(Some)
+                    stage_local_copy(&state, &run, &spec, &result)
+                        .await
+                        .map(Some)
                 } else {
                     Ok(None)
                 };
@@ -999,9 +1084,10 @@ async fn prepare_job(
 async fn stage_local_copy(
     state: &AppState,
     run: &JobRun,
+    spec: &JobSpec,
     result: &DownloadResult,
 ) -> std::io::Result<(tempfile::NamedTempFile, PathBuf)> {
-    let folder = state.folder.destination()?;
+    let folder = state.folder.destination_in(spec.folder.as_deref())?;
     let source = PathBuf::from(&result.path);
     let cancelled = run.cancelled.clone();
     tokio::task::spawn_blocking(move || {
@@ -1106,7 +1192,7 @@ fn job_error(error: StoreError) -> Response {
         StoreError::Busy => api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "busy",
-            "Twelve downloads are already queued or running. Let some finish first.",
+            format!("{MAX_ACTIVE_JOBS} downloads are already waiting. Let some finish first."),
         ),
         StoreError::Inactive => api_error(
             StatusCode::CONFLICT,
@@ -1396,6 +1482,7 @@ mod tests {
                     source_url: info.source_url.clone(),
                     selection: Selection::capture(None, &info, &info.formats[0]),
                     save_to_folder: false,
+                    folder: None,
                 },
             )
             .unwrap()
@@ -1804,6 +1891,7 @@ mod tests {
             format_id: Some(first.formats[0].id.clone()),
             client: None,
             save_to_folder: false,
+            folder: None,
         };
         let (_, selected) = planned_selection(&state, &first_input).await.unwrap();
         assert_eq!(selected.url, "https://example.com/first.mp4");
@@ -1812,6 +1900,7 @@ mod tests {
             format_id: first_input.format_id,
             client: None,
             save_to_folder: false,
+            folder: None,
         };
         assert_eq!(
             error_code(planned_selection(&state, &wrong_url).await.unwrap_err()).await,
@@ -1833,6 +1922,7 @@ mod tests {
             format_id: Some(response.formats[0].id.clone()),
             client: None,
             save_to_folder: false,
+            folder: None,
         };
         let error = planned_selection(&state, &input).await.unwrap_err();
         assert_eq!(error.status(), StatusCode::CONFLICT);
@@ -1983,6 +2073,7 @@ mod tests {
             source_url: info.source_url.clone(),
             selection: Selection::capture(None, &info, &info.formats[0]),
             save_to_folder: false,
+            folder: None,
         };
         spawn_job(
             state.clone(),
@@ -2208,6 +2299,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_with_a_folder_is_saved_into_that_folder() {
+        let (directory, state, router) = fixture().await;
+        let library = directory.path().join("library");
+        fs::create_dir(&library).await.unwrap();
+        fs::write(
+            directory.path().join("save-folder.json"),
+            serde_json::to_vec(&library).unwrap(),
+        )
+        .await
+        .unwrap();
+        let run = queued_fixture(&state, "named");
+        let source = directory.path().join("song.mp3");
+        fs::write(&source, b"sound").await.unwrap();
+        let result = DownloadResult {
+            filename: "song.mp3".into(),
+            path: source.to_string_lossy().into(),
+            bytes: 5,
+            source_url: "https://example.com/watch".into(),
+            note: None,
+        };
+        let spec = JobSpec {
+            source_url: "https://example.com/watch".into(),
+            selection: Selection::QuickMp3,
+            save_to_folder: true,
+            folder: Some("iPod Music".into()),
+        };
+        let staged = stage_local_copy(&state, &run, &spec, &result)
+            .await
+            .unwrap();
+        assert!(publish_job(&state, &run, &result, Some(staged))
+            .await
+            .unwrap());
+        assert_eq!(
+            fs::read(library.join("iPod Music/song.mp3")).await.unwrap(),
+            b"sound"
+        );
+
+        let unpaired = router
+            .clone()
+            .oneshot(request(Method::GET, "/v1/folders", None, None, ""))
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
+        let listed = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/v1/folders",
+                None,
+                Some(&state.token),
+                "",
+            ))
+            .await
+            .unwrap();
+        let listed: Value =
+            serde_json::from_slice(&to_bytes(listed.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(
+            listed["folders"],
+            json!([{"name": "iPod Music", "files": 1, "bytes": 5}])
+        );
+        // Only folders inside the Pawket folder can be reached.
+        for name in ["../..", "/etc", "gone"] {
+            let refused = router
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    "/v1/folders/open",
+                    None,
+                    Some(&state.token),
+                    &json!({ "name": name }).to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(error_code(refused).await, "folder_error");
+        }
+    }
+
+    #[tokio::test]
     async fn restarted_api_exposes_interrupted_jobs_without_old_tickets() {
         let (directory, state, router) = fixture().await;
         let run = queued_fixture(&state, "restored");
@@ -2365,6 +2535,7 @@ mod tests {
             source_url: info.source_url.clone(),
             selection: Selection::capture(None, &info, &info.formats[0]),
             save_to_folder: false,
+            folder: None,
         };
         let run = state
             .jobs

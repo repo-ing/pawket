@@ -1,0 +1,95 @@
+/// Title, artist and album for a saved song, so music apps show more than a file name. The words
+/// come from the site, through yt-dlp; everything else a file might carry is still left out.
+namespace pawket_blood
+
+/// What yt-dlp writes down about a video as it saves it. The path that follows it on the command
+/// line is a template too: see `tags_template_path`.
+pub const TAGS_TEMPLATE: str = "after_move:%(.{title,track,artist,creator,uploader,channel,album})j"
+/// Longest tag kept, in characters.
+priv const TAGS_MAX_CHARS: u64 = 300
+/// Largest details file read.
+priv const TAGS_MAX_BYTES: u64 = 256 * 1024
+
+@derive(Eq)
+pub struct Tags {
+    pub title: Option<str> = Option.None,
+    pub artist: Option<str> = Option.None,
+    pub album: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct TagDetails {
+    title: Option<str> = Option.None,
+    track: Option<str> = Option.None,
+    artist: Option<str> = Option.None,
+    creator: Option<str> = Option.None,
+    uploader: Option<str> = Option.None,
+    channel: Option<str> = Option.None,
+    album: Option<str> = Option.None,
+}
+
+priv fn tags_clean(value: Option<str>) -> Option<str> {
+    let raw = value?
+    let plain = ""
+    let taken = 0u64
+    for c: u32 in raw.chars() {
+        if taken == TAGS_MAX_CHARS { break }
+        taken += 1
+        if c < 32 || (c >= 127 && c <= 159) { plain.push(" ") } else { plain.push_scalar(c) }
+    }
+    let text = std.text.join(std.text.split_whitespace(plain), " ")
+    if text.len == 0 || text == "NA" { Option.None } else { Option.Some(text) }
+}
+
+priv fn tags_first(values: Vec<Option<str>>) -> Option<str> {
+    for v in values { if tags_clean(v) is .Some(text) { return Option.Some(text) } }
+    Option.None
+}
+
+/// Tags from yt-dlp's details. Unreadable details mean no tags: a song without them is better than
+/// no song.
+pub fn Tags.from_details(json: str) -> Tags {
+    let end = std.text.find(json, "\n") ?? json.len
+    let d = std.json.decode<TagDetails>(json[0..end]) ?? return Tags {}
+    let artist = tags_first([d.artist.clone(), d.creator.clone(), d.uploader.clone(), d.channel.clone()])
+    // YouTube calls a musician's own uploads "Name - Topic".
+    let topic = " - Topic"
+    if artist is .Some(name) && name.ends_with(topic) { artist = Option.Some(name[0..name.len - topic.len].clone()) }
+    Tags { title: tags_first([d.track.clone(), d.title.clone()]), artist, album: tags_clean(d.album) }
+}
+
+/// FFmpeg's arguments for these tags.
+pub fn Tags.arguments(t: Tags) -> Vec<str> {
+    let args: Vec<str> = []
+    for (key, value) in [("title", t.title.clone()), ("artist", t.artist.clone()), ("album", t.album.clone())] {
+        if value is .Some(text) {
+            args.push("-metadata")
+            args.push("$key=$text")
+        }
+    }
+    args
+}
+
+/// The song's names that yt-dlp wrote down at `path`, if it did.
+pub fn tags_read(path: str) -> Tags needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, TAGS_MAX_BYTES) ?? return Tags {}
+    Tags.from_details(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// `path` as yt-dlp's `--print-to-file` takes it, where `%` starts a field.
+pub fn tags_template_path(path: str) -> str { std.text.replace(path, "%", "%%") }
+
+test "a song's own names win over the video's" {
+    let tags = Tags.from_details("{\"title\":\"Artist - Song (Official Video)\",\"track\":\"Song\",\"artist\":\"Artist\",\"uploader\":\"ArtistVEVO\",\"album\":\"Record\"}\n")
+    assert tags.arguments() == ["-metadata", "title=Song", "-metadata", "artist=Artist", "-metadata", "album=Record"]
+}
+
+test "the uploader stands in for a missing artist" {
+    let tags = Tags.from_details("{\"title\":\"Snowy\\nNights\\u0000\",\"track\":null,\"artist\":\"\",\"uploader\":\"Medusa KB - Topic\"}")
+    assert tags.title == Option.Some("Snowy Nights") && tags.artist == Option.Some("Medusa KB") && tags.album == Option.None
+}
+
+test "unreadable details mean no tags, and a percent in the path is not a field" {
+    for text in ["", "NA", "{", "{\"title\":7}"] { assert Tags.from_details(text).arguments().len() == 0 }
+    assert tags_template_path("/a/100%/b") == "/a/100%%/b"
+}

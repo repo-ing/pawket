@@ -5,6 +5,7 @@ mod history;
 mod ingest;
 mod jobs;
 mod mcp;
+mod music;
 mod policy;
 mod server;
 mod tools;
@@ -99,6 +100,10 @@ enum Command {
         url: String,
         #[arg(short, long, default_value = "downloads")]
         output: PathBuf,
+        /// Save into this folder inside Downloads/Pawket instead, such as
+        /// "ipod music". Made when it's missing.
+        #[arg(long, value_name = "NAME", conflicts_with = "output")]
+        folder: Option<String>,
         /// A format ID from `inspect` (such as ytdlp-1080p), or `mp3` for a
         /// quick 128 kbps MP3. Without it, the first format inspect lists.
         #[arg(long)]
@@ -271,8 +276,13 @@ async fn run(
         Command::Get {
             url,
             output,
+            folder,
             format,
         } => {
+            let output = match folder {
+                Some(name) => folder::named_in(&folder::usual()?, &name)?,
+                None => output,
+            };
             let result = ytdlp_update::with_newer_if_needed(&engine, updater.as_ref(), || {
                 engine.download(&url, &output, format.as_deref())
             })

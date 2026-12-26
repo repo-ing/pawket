@@ -3,6 +3,7 @@
 //! JavaScript entry points only load this module and bridge Chrome's active tab.
 //! Resolving, validation, state transitions, DOM updates and downloads live here.
 
+pub mod ask;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub mod intake;

@@ -275,6 +275,7 @@ pub fn convert_run_with_effort(
     conversion: Conversion,
     kbps: Option<u32>,
     mp3_effort: Option<u8>,
+    tags: Tags,
     progress: Progress,
 ) -> (str, u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
@@ -300,6 +301,8 @@ pub fn convert_run_with_effort(
         for a in ["-protocol_whitelist", "fd", "-format_whitelist", "mov", "-fd", "2", "-i", "fd:"] { args.push(a.clone()) }
     }
     for a in ["-map_metadata", "-1", "-map_chapters", "-1"] { args.push(a.clone()) }
+    // Song tags go in as plain words, never as options or file names.
+    args.append_move(tags.arguments())
     if separate_audio is .Some(_) {
         for a in ["-map", "0:V:0", "-map", "1:a:0", "-c", "copy"] { args.push(a.clone()) }
     } else {

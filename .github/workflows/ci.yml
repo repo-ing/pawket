@@ -177,3 +177,4 @@ jobs:
         run: |
           node scripts/tests/browser-jobs.cjs
           node scripts/tests/browser-arrivals.cjs
+          node scripts/tests/browser-folders.cjs

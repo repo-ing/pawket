@@ -87,9 +87,11 @@ Starts a download that keeps running after the request returns. Same body as `/v
 {"url":"https://example.org/media/video.mp4","format_id":"opaque-inspection-format-id","client":"web"}
 ```
 
-A bad link or unknown format is rejected here, before anything is queued. Otherwise the response is `{"id":"…","jobs":[…]}`. At most three transfers run at once; further jobs are `queued`. Twelve queued or running jobs fill the queue, and further submissions return `busy`. Admission and saving the job intention happen atomically. One-shot requests that need an inspection also use a work slot and may return `busy` while all three slots are occupied; an existing inspection plan can still be queued.
+A bad link or unknown format is rejected here, before anything is queued. Otherwise the response is `{"id":"…","jobs":[…]}`. At most three transfers run at once; further jobs are `queued`. 250 queued or running jobs fill the queue, and further submissions return `busy`. Admission and saving the job intention happen atomically. One-shot requests that need an inspection also use a work slot and may return `busy` while all three slots are occupied; an existing inspection plan can still be queued.
 
 Set `"save_to_folder":true` to save to the locally configured Pawket folder without requiring a browser download. This does not accept a filesystem path. The final copy never overwrites an existing file.
+
+Add `"folder":"ipod music"` to save into a folder of that name inside the Pawket folder; it is made when needed and implies `save_to_folder`. It is a name, never a path: slashes and other characters a folder can't have are dropped, and a name without letters or numbers is refused. The job then carries `folder`, and a retry saves into the same one.
 
 ## GET /v1/jobs
 
@@ -101,7 +103,7 @@ Requires `X-Pawket-Token`. Returns jobs newest first:
 
 `status` is `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`. `bytes_total` is `null` when the source states no size or the attempt is no longer active. A `done` job adds `filename`; a prepared browser download also has a ticketed `url`, while a completed local-folder save has `delivered:true` and needs no URL. Errors contain `code` and `message`. Use the returned `cancellable` and `retryable` booleans to enable actions instead of guessing from status alone. Poll about twice a second while anything is active. A failed, cancelled or interrupted row can temporarily have `retryable:false` while its previous attempt finishes cleanup; keep polling that row until its actions settle. An older engine that omits the flag does not announce that cleanup state.
 
-Job metadata survives restarts in `jobs.json` in the engine's state directory. The list retains at most 30 jobs and evicts the oldest finished entries first; it never drops active work to make room. The journal is replaced atomically, synced, bounded to 1 MiB, and protected by an exclusive operating-system lock. A second engine using the same state directory refuses to start rather than overwriting another engine's queue. A malformed journal is left unchanged and reported as a startup error.
+Job metadata survives restarts in `jobs.json` in the engine's state directory. The list retains at most 300 jobs and evicts the oldest finished entries first; it never drops active work to make room. The journal is replaced atomically, synced, bounded to 1 MiB, and protected by an exclusive operating-system lock. A second engine using the same state directory refuses to start rather than overwriting another engine's queue. A malformed journal is left unchanged and reported as a startup error.
 
 On startup, queued/running work becomes `interrupted`; nothing automatically downloads. Completed local files remain `done` if their recorded path still exists. Temporary prepared files and their tickets are never restored: these jobs become `interrupted` with `prepared_file_expired`. A job interrupted during final publication is marked `save_unconfirmed`; ask the user to check their folder before retrying because a file may already have been written. Session files still expire after 30 minutes or earlier retention eviction, independently of retained job metadata.
 
@@ -142,6 +144,18 @@ Requires `X-Pawket-Token`. Returns the newest 50 downloads the engine prepared, 
 ```
 
 `saved_at` is seconds since the Unix epoch. The list is stored in `history.json` in the engine's transfer folder. It records titles and source links, not file contents or where the browser saved them.
+
+## GET /v1/folders
+
+Requires `X-Pawket-Token`. Lists the folders inside the Pawket folder and whether this computer has Apple Music:
+
+```json
+{"path":"/Users/me/Downloads/Pawket","folders":[{"name":"ipod music","files":48,"bytes":251658240}],"apple_music":true}
+```
+
+## POST /v1/folders/{open|music}
+
+Requires `X-Pawket-Token` and `{"name":"ipod music"}`, a name from the list. `open` shows the folder on this computer. `music` adds its songs to Apple Music: on a Mac to a playlist with the folder's name, on Windows through the folder Apple Music or iTunes takes new songs from. Songs added before are left out, so it can be called again after new saves. Anything that isn't a folder inside the Pawket folder returns `folder_error`.
 
 ## POST /v1/history/clear
 

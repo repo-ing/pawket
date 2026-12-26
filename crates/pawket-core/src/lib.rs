@@ -21,6 +21,7 @@ mod sniff;
 mod speech;
 mod storage;
 mod subtitle;
+mod tags;
 #[cfg(test)]
 mod testserver;
 mod transfer;
@@ -818,6 +819,7 @@ impl Engine {
                     output,
                     kbps,
                     (format.id == "quick-mp3").then_some(7),
+                    &tags::Tags::default(),
                 )
                 .await?;
                 (converted, output.extension(), bytes)

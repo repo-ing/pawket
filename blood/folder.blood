@@ -49,6 +49,43 @@ pub fn Folder.destination(f: Folder) -> str needs { std.sys.Fs } fails { FolderP
     path
 }
 
+/// The folder to save into: the Pawket folder, or the one called `name` inside it, made when it is
+/// missing.
+pub fn Folder.destination_in(f: Folder, name: Option<str>) -> str needs { std.sys.Fs } fails { FolderProblem } {
+    let folder = f.destination()?
+    match name {
+        .Some(wanted) => folder_named_in(folder, wanted)?,
+        .None => folder,
+    }
+}
+
+/// The folders inside the Pawket folder that hold files, by name.
+pub fn Folder.list(f: Folder) -> Vec<FolderListing> needs { std.sys.Fs } fails { FolderProblem } {
+    let folder = f.path()?
+    let found: Vec<FolderListing> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => {
+        if e.kind is .NotFound { return found }
+        fail folder_problem(e)
+    } }
+    for entry in entries {
+        if found.len() == FOLDER_MAX_LISTED { break }
+        if entry.name.starts_with(".") || !(entry.kind is .Dir) { continue }
+        let files = folder_files("$folder/${entry.name}") ?? continue
+        if files.len() == 0 { continue }
+        let bytes = 0u64
+        for file in files { bytes += file.bytes }
+        found.push(FolderListing { name: entry.name.clone(), files: files.len(), bytes })
+    }
+    found.sort_by_key({ listing => std.text.lower(listing.name) })
+    found
+}
+
+/// An existing folder inside the Pawket folder.
+pub fn Folder.existing(f: Folder, name: str) -> str needs { std.sys.Fs } fails { FolderProblem } {
+    let clean = folder_clean_name(name) ?? fail FolderProblem { message: FOLDER_NEEDS_NAME }
+    folder_existing_in(f.path()?, clean) ?? fail FolderProblem { message: "That folder isn’t in your Pawket folder any more." }
+}
+
 /// Asks with the system's folder window. Closing the window changes nothing.
 pub fn Folder.choose(f: Folder, progress: Progress) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FolderProblem } {
     let run = if std.os.target() is .MacOs {
@@ -78,12 +115,144 @@ priv fn Folder.remember(f: Folder, path: str) needs { std.sys.Fs } fails { Folde
 
 /// Shows the folder in the system's file manager.
 pub fn Folder.open(f: Folder, progress: Progress) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FolderProblem } {
-    let path = f.destination()?
+    folder_show(f.destination()?, progress)?
+}
+
+/// Shows `path` in the system's file manager.
+pub fn folder_show(path: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
     let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
     // Whatever it answers, the window is its own business: only a missing program is our problem.
-    let _ = try { run_tool(ToolRun { program, args: [path], timeout_ms: 30_000 }, progress)?.ok } catch {
+    let _ = try { run_tool(ToolRun { program, args: [path.clone()], timeout_ms: 30_000 }, progress)?.ok } catch {
         ToolError.DidNotStart => fail FolderProblem { message: "Could not open the folder." },
         _ => false,
+    }
+}
+
+/// One folder inside the Pawket folder.
+@derive(std.Json, Eq)
+pub struct FolderListing { pub name: str, pub files: u64, pub bytes: u64 }
+
+pub struct FolderFile { pub path: str, pub name: str, pub bytes: u64 }
+
+/// Most folders listed, and most files counted in one.
+priv const FOLDER_MAX_LISTED: u64 = 200
+priv const FOLDER_MAX_COUNTED: u64 = 5000
+/// Longest folder name, in characters and in the bytes file systems count.
+priv const FOLDER_MAX_CHARS: u64 = 80
+priv const FOLDER_MAX_BYTES: u64 = 200
+priv const FOLDER_NEEDS_NAME: str = "Give the folder a name with letters or numbers."
+
+/// Where files go until a folder is chosen.
+pub fn folder_usual() -> str needs { std.sys.Env } fails { FolderProblem } {
+    let folder = Folder.new("")
+    if folder.usual.len == 0 { fail FolderProblem { message: "Choose a folder to save your files." } }
+    folder.usual.clone()
+}
+
+/// A folder name safe on every system and always a single step down: no separators, no leading
+/// dots, no names Windows keeps for itself. None when nothing is left.
+pub fn folder_clean_name(raw: str) -> Option<str> {
+    let spaced = ""
+    for c: u32 in raw.chars() {
+        let odd = c < 32 || (c >= 127 && c <= 159) || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if odd { spaced.push(" ") } else { spaced.push_scalar(c) }
+    }
+    let words = std.text.join(std.text.split_whitespace(spaced), " ")
+    let name = ""
+    let taken = 0u64
+    let letters = false
+    for c in words.chars() {
+        let n: u32 = c
+        if taken == 0 && (n == '.' || n == ' ') { continue }
+        let one = ""
+        one.push_char(c)
+        if taken == FOLDER_MAX_CHARS || name.len + one.len > FOLDER_MAX_BYTES { break }
+        name.push(one)
+        taken += 1
+        if std.text.is_alphanumeric(c) { letters = true }
+    }
+    if !letters { return Option.None }
+    let end = name.len
+    while end > 0 && (name.byte(end - 1) == '.' || name.byte(end - 1) == ' ') { end -= 1 }
+    name = name[0..end].clone()
+    let dot = std.text.find(name, ".") ?? name.len
+    let stem = std.text.upper(std.text.trim(name[0..dot]))
+    let numbered = stem.len == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && std.text.is_ascii_digit(stem.byte(3))
+    if numbered || stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" { name = "$name files" }
+    Option.Some(name)
+}
+
+/// The folder called `name` inside `folder`, whatever its capitals. An exact match comes first,
+/// where capitals make a difference.
+priv fn folder_existing_in(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let wanted = std.text.lower(name)
+    let entries = std.sys.Fs.list(folder) ?? return Option.None
+    let similar: Option<str> = Option.None
+    for entry in entries {
+        if std.text.lower(entry.name) != wanted || !folder_exists("$folder/${entry.name}") { continue }
+        if entry.name == name { return Option.Some("$folder/${entry.name}") }
+        if similar is .None { similar = Option.Some("$folder/${entry.name}") }
+    }
+    similar
+}
+
+/// The folder called `name` inside `folder`, made when it is missing.
+pub fn folder_named_in(folder: str, name: str) -> str needs { std.sys.Fs } fails { FolderProblem } {
+    let clean = folder_clean_name(name) ?? fail FolderProblem { message: FOLDER_NEEDS_NAME }
+    if folder_existing_in(folder, clean) is .Some(path) { return path }
+    let path = "$folder/$clean"
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail folder_problem(e) }
+    path
+}
+
+/// The finished files directly in `folder`, by name.
+pub fn folder_files(folder: str) -> Vec<FolderFile> needs { std.sys.Fs } fails { FolderProblem } {
+    let files: Vec<FolderFile> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail folder_problem(e) }
+    for entry in entries {
+        if files.len() == FOLDER_MAX_COUNTED { break }
+        if entry.name.starts_with(".") { continue }
+        let path = "$folder/${entry.name}"
+        let about = std.sys.Fs.lstat(path) ?? continue
+        if about.kind is .File { files.push(FolderFile { path, name: entry.name.clone(), bytes: about.len }) }
+    }
+    files.sort_by_key({ file => file.name.clone() })
+    files
+}
+
+test "a folder's name is always one safe step down" {
+    for (raw, clean) in [
+        ("ipod music", "ipod music"), ("  iPod   Music ", "iPod Music"), ("AC/DC", "AC DC"), ("../../etc", "etc"),
+        ("..\\..\\Windows", "Windows"), (".hidden", "hidden"), ("Mr. Blue.", "Mr. Blue"), ("música 日本", "música 日本"),
+        ("nul", "nul files"), ("COM1.old", "COM1.old files"), ("Command", "Command"), ("", "-"), (" .. ", "-"), ("///", "-"), ("\n", "-"),
+    ] { assert (folder_clean_name(raw) ?? "-") == clean }
+    assert (folder_clean_name("a".repeat(500)) ?? "").len == FOLDER_MAX_CHARS
+    assert (folder_clean_name("日".repeat(500)) ?? "").len <= FOLDER_MAX_BYTES
+}
+
+test "named folders are made, reused and listed" {
+    provide { std.sys.Host } {
+        let config = std.r#test.TempDir.with_prefix("pawket-config")?
+        defer std.r#test.TempDir.close_quiet(move config)
+        let library = std.r#test.TempDir.with_prefix("pawket-library")?
+        defer std.r#test.TempDir.close_quiet(move library)
+        let folder = Folder.new(config.path())
+        folder.remember(library.path()) ?? {}
+        let first = folder.destination_in(Option.Some("iPod Music")) ?? "none"
+        assert first == "${library.path()}/iPod Music"
+        // Capitals don't make a second folder.
+        assert (folder.destination_in(Option.Some("ipod music")) ?? "none") == first
+        assert (folder.destination_in(Option.None) ?? "none") == library.path()
+        // Empty folders and loose files aren't folders of saves.
+        std.sys.Fs.make_dir_all(library.join("empty")?)?
+        std.sys.Fs.write(library.join("loose.mp3")?, b"12")?
+        assert (folder.list() ?? []).len() == 0
+        std.sys.Fs.write("$first/b.mp3", b"12345")?
+        std.sys.Fs.write("$first/a.mp3", b"123")?
+        std.sys.Fs.write("$first/.partial", b"1")?
+        assert (folder.list() ?? []) == [FolderListing { name: "iPod Music", files: 2, bytes: 8 }]
+        assert (folder.existing("IPOD MUSIC") ?? "none") == first
+        assert (folder.existing("../..") ?? "none") == "none" && (folder.existing("nothing here") ?? "none") == "none"
     }
 }
 

@@ -105,6 +105,39 @@ priv fn st_choose(state: ServerState, input: DownloadInput) -> str needs { Machi
     } catch { ServerRefusal { status, code, .. } => "$status $code" }
 }
 
+test "a job with a folder is saved into that folder" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let library = dir.join("library")?
+        std.sys.Fs.make_dir_all(library)?
+        std.sys.Fs.write(dir.join("save-folder.json")?, server_bytes(std.json.encode(library)))?
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let source = dir.join("clip.mp4")?
+        std.sys.Fs.write(source, b"sound")?
+        let run = st_queue(state, "named")?
+        defer JobRun.release(move run)
+        assert state.jobs.start(run)?
+        let spec = st_spec()
+        spec.save_to_folder = true
+        spec.folder = Option.Some("iPod Music")
+        assert server_publish(state, run, spec, st_result(source, 5))?
+        assert std.sys.Fs.read_text("$library/iPod Music/clip.mp4")? == "sound"
+
+        assert st_ask(state, st_request("GET", "/v1/folders", Option.None, Option.None, "")).status == 401
+        let listed = st_get(state, "/v1/folders")
+        assert listed.status == 200
+        assert listed.body.contains("\"folders\":[{\"name\":\"iPod Music\",\"files\":1,\"bytes\":5}]")
+        // Only folders inside the Pawket folder can be reached.
+        for name in ["../..", "/etc", "gone"] {
+            let refused = st_post(state, "/v1/folders/open", "{\"name\":\"$name\"}")
+            std.test.assert_msg(refused.status == 400 && refused.code() == "folder_error", name)
+        }
+        assert st_get(state, "/v1/folders/open").status == 405
+    }
+}
+
 test "origins are exact and Chrome ids are checked" {
     assert server_allowed_origin("http://127.0.0.1:3987", ST_PORT)
     assert server_allowed_origin("http://localhost:3987", ST_PORT)
@@ -717,7 +750,8 @@ test "cancelling reports a cleanup that keeps failing" {
         std.sys.Fs.write(path, b"cannot remove a regular file with everything in it")?
         let said = scope {
             let worker = fork { st_failing_cleanup(state, path) }
-            while state.jobs.list().len() == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            // Only work that has begun leaves something to clean up.
+            while !st_is_running(state) { std.sys.Clock.sleep(std.time.millis(5)) }
             let said = st_post(state, "/v1/jobs/cleanup/cancel", "")
             std.tasks.Task.join_ok(move worker)
             said
@@ -730,9 +764,15 @@ test "cancelling reports a cleanup that keeps failing" {
         assert std.sys.Fs.exists(path)?
     }
 }
-/// Has a job, waits until it is stopped, then fails to clean up after it.
+priv fn st_is_running(state: ServerState) -> bool {
+    let jobs = state.jobs.list()
+    jobs.len() > 0 && jobs[0].status is .Running
+}
+
+/// Has a job at work, waits until it is stopped, then fails to clean up after it.
 priv fn st_failing_cleanup(state: ServerState, path: str) needs { Machine, std.sys.Stdio } {
     let run = st_queue(state, "cleanup") ?? return
+    let _ = state.jobs.start(run) ?? false
     while !run.progress.stopped() { std.sys.Clock.sleep(std.time.millis(5)) }
     server_cleanup(state, run, path, 0)
     JobRun.release(move run)

@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08090a">
+  <meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
   <meta name="description" content="Paste a link and Pawket saves the video, photo or audio in it. It runs on your own computer.">
   <meta name="pawket-token" content="__SESSION_TOKEN__"><meta name="pawket-surface" content="web">
   <title>Pawket</title>
@@ -12,6 +14,7 @@
   <script type="module" src="/bootstrap.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#url-input">Skip to the link box</a>
   <svg class="sprite" aria-hidden="true" focusable="false"><symbol id="repocat" viewBox="0 0 96 96"><circle cx="48" cy="48" r="47" fill="#4bf8be" stroke="none"/><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></symbol></svg>
   <header class="site-header">
     <div class="header-inner">
@@ -36,24 +39,26 @@
           <label class="visually-hidden" for="url-input">Link to save</label>
           <div class="input-shell">
             <svg class="link-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2"/></svg>
-            <input id="url-input" type="url" placeholder="Paste a link" autocomplete="off" spellcheck="false" required aria-describedby="supported-note">
+            <input id="url-input" type="text" placeholder="Paste a link" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" required aria-describedby="supported-note">
             <button id="paste-button" type="button" class="ghost-button" title="Paste link from clipboard">Paste</button>
             <button id="quick-mp3" type="button" class="ghost-button" title="Save the sound straight away, at 128 kbps">Save MP3</button>
             <button id="inspect-button" class="primary-button" type="submit"><span data-button-label>Find</span></button>
           </div>
         </form>
         <div id="status" class="status-message" role="status" aria-live="polite"></div>
+        <p id="jobs-news" class="visually-hidden" role="status" aria-live="polite"></p>
         <section id="jobs" class="jobs" hidden aria-labelledby="jobs-title">
-          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><div class="jobs-actions"><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button" title="Clear finished downloads">Clear</button></div></div>
-          <ul id="jobs-list" class="jobs-list" aria-live="polite"></ul>
+          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><span id="jobs-count" class="jobs-count"></span><div class="jobs-actions"><button id="cancel-jobs" type="button" class="ghost-button" hidden>Cancel all</button><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button" title="Clear finished downloads">Clear</button></div></div>
+          <ul id="jobs-list" class="jobs-list" tabindex="-1" aria-labelledby="jobs-title"></ul>
         </section>
         <div id="results" class="results" hidden>
-          <h2 id="media-title"></h2>
+          <h2 id="media-title" tabindex="-1"></h2>
           <div id="formats" class="formats" role="radiogroup" aria-label="Available files"></div>
         </div>
         <div class="console-foot">
           <div class="save-folder">
             <button class="ghost-button" type="button" id="choose-folder" title="Change folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="visually-hidden">Change folder: </span><span id="folder-name">Pawket</span></button>
+            <label class="into-folder"><span class="visually-hidden">Save into this folder inside it</span><span aria-hidden="true">/</span><input id="into-folder" type="text" list="folder-names" placeholder="Folder (optional)" autocomplete="off" spellcheck="false" maxlength="80"></label><datalist id="folder-names"></datalist>
             <button class="ghost-button" type="button" id="open-folder" aria-label="Open folder">Open</button>
             <span id="folder-status" role="status"></span>
           </div>
@@ -62,7 +67,13 @@
           <button id="save-button" class="primary-button" type="button" hidden><span data-button-label>Save</span></button>
         </div>
       </div>
-      <p id="supported-note" class="supported-note">Works with YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages. <a href="#support">See what works</a></p>
+      <p id="supported-note" class="supported-note">Works with YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages. <a href="#support">See what works</a><br>You can also write it out: “save this playlist example.com/mix to my gym folder”.</p>
+    </section>
+
+    <section id="folders" class="history" hidden aria-labelledby="folders-title">
+      <div class="history-head"><h2 id="folders-title">Folders</h2></div>
+      <ul id="folders-list" class="history-list"></ul>
+      <p id="folders-status" class="folders-status" role="status"></p>
     </section>
 
     <section id="history" class="history" hidden aria-labelledby="history-title">

@@ -40,8 +40,10 @@ pub(super) fn bind() -> Result<(), JsValue> {
 }
 
 /// After each look at the queue: notify about saves that finished since the
-/// last look, then remember what is still running.
-pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) {
+/// last look, then remember what is still running. Screen readers hear the
+/// news in one quiet line, not from the list, which changes all the time.
+/// Returns true when something finished.
+pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) -> bool {
     let states: Vec<JobState<'_>> = jobs
         .iter()
         .map(|job| JobState {
@@ -54,9 +56,32 @@ pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) {
         .collect();
     let previous = std::mem::take(&mut state.borrow_mut().watched_jobs);
     let notices = notice::finished_since(&previous, &states);
-    state.borrow_mut().watched_jobs = notice::active_ids(&states);
-    if notices.is_empty() || !should_show() {
-        return;
+    let progress = {
+        let mut state = state.borrow_mut();
+        state.watched_jobs = notice::active_ids(&states);
+        let progress = notice::follow(&mut state.batch, &states);
+        if progress.active == 0 {
+            state.batch.clear();
+        }
+        progress
+    };
+    if let Some(news) = notice::news(&notices, &progress) {
+        if let Ok(line) = element("jobs-news") {
+            line.set_text_content(Some(&news));
+        }
+    }
+    if let Ok(count) = element("jobs-count") {
+        let label = progress.label().unwrap_or_default();
+        if count.text_content().as_deref() != Some(label.as_str()) {
+            count.set_text_content(Some(&label));
+        }
+    }
+    super::hidden("cancel-jobs", state.borrow().watched_jobs.len() < 2);
+    if notices.is_empty() {
+        return false;
+    }
+    if !should_show() {
+        return true;
     }
     for item in notices {
         let options = NotificationOptions::new();
@@ -64,6 +89,7 @@ pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) {
         options.set_tag(&format!("pawket-{}", item.id));
         let _ = Notification::new_with_options(&item.heading, &options);
     }
+    true
 }
 
 fn can_notify() -> bool {

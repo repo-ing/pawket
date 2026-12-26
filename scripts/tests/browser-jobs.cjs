@@ -68,6 +68,7 @@ async function main() {
         if (pathname === '/health') return reply({ status: 'ok' });
         assert.equal(request.headers()['x-pawket-token'], token, `${surface}: authenticated API request`);
         if (pathname === '/v1/history') return reply({ entries: [] });
+        if (pathname === '/v1/folders') return reply({ path: '/Downloads/Pawket', folders: [], apple_music: false });
         if (pathname === '/v1/folder/status') return reply({ path: '/Downloads/Pawket' });
         if (pathname === '/v1/jobs') {
           polls += 1;

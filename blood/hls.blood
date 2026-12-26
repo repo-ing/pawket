@@ -352,7 +352,7 @@ priv fn hls_finish(job: HlsJob, joined: (str, u64, HlsOutput), post: Option<(Con
     if post is .Some(p) {
         progress.set_total(.None)
         let effort: Option<u8> = if quick { .Some(7u8) } else { .None }
-        let made = try convert_run_with_effort(job.ffmpeg, file, .None, job.directory, p.0, p.1, effort, progress)
+        let made = try convert_run_with_effort(job.ffmpeg, file, .None, job.directory, p.0, p.1, effort, Tags {}, progress)
         std.sys.Fs.remove(file) ?? ()
         let (converted, size) = made?
         file = converted

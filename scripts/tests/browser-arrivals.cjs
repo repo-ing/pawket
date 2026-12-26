@@ -74,6 +74,7 @@ async function main() {
       if (pathname === '/health') return reply({ status: 'ok' });
       if (request.headers()['x-pawket-token'] !== token) wrongTokens.push(pathname);
       if (pathname === '/v1/history') return reply({ entries: [] });
+      if (pathname === '/v1/folders') return reply({ path: '/Downloads/Pawket', folders: [], apple_music: false });
       if (pathname === '/v1/folder/status') return reply({ path: '/Downloads/Pawket' });
       if (pathname === '/v1/jobs') return reply({ jobs });
       if (pathname === '/v1/inspect') {

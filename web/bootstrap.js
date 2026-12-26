@@ -22,6 +22,7 @@ async function folderAction(action) {
     folderName.textContent = data.path.split(/[/\\]/).filter(Boolean).slice(-2).join("/");
     document.querySelector("#choose-folder").title = `Change folder (${data.path})`;
     folderStatus.textContent = "";
+    if (action === "choose") document.dispatchEvent(new Event("pawket-folder"));
   } catch (error) { folderStatus.textContent = error.message; }
   finally { folderButtons.forEach(button => button.disabled = false); }
 }
