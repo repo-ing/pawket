@@ -11,6 +11,7 @@ priv const SERVER_MAX_PLANS: u64 = 64
 priv const SERVER_SLOTS: u64 = 3
 /// More than the jobs that can be active, so a stopped one that is still cleaning up holds none up.
 priv const SERVER_JOB_WORKERS: u64 = 16
+priv const SERVER_AHEAD_WORKERS: u64 = 2
 priv const SERVER_CLEANUP_MS: u64 = 2000
 priv const SERVER_MAX_CLIENT_CHARS: u64 = 24
 priv const SERVER_ROUTES_FILE: str = "routes.json"
@@ -44,6 +45,8 @@ pub struct ServerState {
     priv history: History,
     priv jobs: JobStore,
     priv work: std.sync.Channel<JobWork>,
+    /// YouTube videos to start on before anyone chose what to save.
+    priv ahead: std.sync.Channel<str>,
     priv port: u16,
     /// A folder to serve `/pkg` and `/bootstrap.js` from instead of the built-in ones.
     priv assets: Option<str>,
@@ -85,6 +88,7 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
             history: History.load(output),
             jobs: move store,
             work: std.sync.Channel.unbounded(),
+            ahead: std.sync.Channel.unbounded(),
             port,
             assets: assets.clone(),
             page: web_page(),
@@ -101,7 +105,8 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
 
 /// Removes the session's folder and lets go of the rest. The person's own files stay.
 pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
-    let ServerState { session, history, jobs, work, gate, files, plans, engine, phone, .. } = move s
+    let ServerState { session, history, jobs, work, ahead, gate, files, plans, engine, phone, .. } = move s
+    std.sync.Channel.close_drain(move ahead) { move _ => {} }
     std.sync.Channel.close_drain(move work) { move left =>
         let JobWork { run, .. } = move left
         JobRun.release(move run)
@@ -425,9 +430,11 @@ priv fn server_read(state: ServerState, path: str, request: ServerRequest) -> Se
         return server_asset(state.assets ?? "", path[1..path.len], server_wanted_range(request))
     }
     let .Some(index) = web_find(state.page, path) else { return server_not_found() }
+    let headers: Vec<(str, str)> = [("Content-Type", state.page[index].content_type.clone())]
+    if path == WEB_SHORTCUT_ADDRESS { headers.push(("Content-Disposition", "attachment; filename=\"Pawket.shortcut\"")) }
     ServerReply {
         status: 200,
-        headers: [("Content-Type", state.page[index].content_type.clone())],
+        headers,
         content: ServerContent.Web { index, len: state.page[index].bytes.len() },
     }
 }
@@ -540,6 +547,7 @@ priv fn server_inspect(state: ServerState, request: ServerRequest, progress: Pro
     }
     defer state.lookups.release(1)
     server_prune_files(state)
+    server_start_ahead(state, input.url)
     let info = try { state.engine.inspect(input.url, progress)? } catch { e => fail server_engine_refusal(e) }
     ServerReply.json(std.json.encode(server_remember(state, input.url, info)?))
 }
@@ -714,6 +722,19 @@ priv fn server_job_worker(state: ServerState) needs { Machine, std.sys.Stdio } {
             .Some(work) => server_run_job(state, move work),
             .None => return,
         }
+    }
+}
+
+/// The look-up goes on meanwhile.
+priv fn server_start_ahead(state: ServerState, link: str) needs { Machine } {
+    if state.engine.expect_save(link) is .Some(id) { let _ = state.ahead.send(id) }
+}
+
+/// Starts on videos one after the other until the server stops.
+priv fn server_ahead_worker(state: ServerState, progress: Progress) needs { Machine } {
+    loop {
+        let id = state.ahead.recv() ?? return
+        state.engine.read_ahead(id, progress)
     }
 }
 
@@ -1083,6 +1104,7 @@ pub fn server_run(move engine: Engine, move updater: Option<Updater>, host: std.
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..SERVER_WORKERS { tasks.push_linear(fork { server_worker(state, state.gate, listener) }) }
         for _ in 0..SERVER_JOB_WORKERS { tasks.push_linear(fork { server_job_worker(state) }) }
+        for _ in 0..SERVER_AHEAD_WORKERS { tasks.push_linear(fork { server_ahead_worker(state, background) }) }
         tasks.push_linear(fork { state.engine.warm_audio() })
         tasks.push_linear(fork { phone_keep(state) })
         if open { tasks.push_linear(fork { server_open_browser("$address/", background) }) }
@@ -1108,6 +1130,7 @@ priv fn server_stop(state: ServerState) needs { std.sys.Fs, std.sys.Clock, std.s
     if problem is .Some(why) { std.sys.Stdio.eprintln("Pawket stopped its jobs but could not save the shutdown state: $why") }
     // Jobs still waiting in the channel are handed out before it reads as closed.
     state.work.close()
+    state.ahead.close()
     for signal in move signals {
         while !signal.wait(1000) {}
         JobSignal.release(move signal)

@@ -58,6 +58,9 @@ pub fn ServerReply.close(move r: ServerReply) needs { std.sys.Fs } {
     }
 }
 
+/// For iPhones. The page hands it out as a file to keep.
+pub const WEB_SHORTCUT_ADDRESS: str = "/Pawket.shortcut"
+
 /// One of the page's files, ready to send.
 pub struct WebFile { pub address: str, pub content_type: str, pub bytes: Vec<u8> }
 
@@ -73,6 +76,7 @@ pub fn web_page() -> Vec<WebFile> {
         WebFile { address: "/bootstrap.js", content_type: script.clone(), bytes: server_bytes(WEB_BOOTSTRAP) },
         WebFile { address: "/pkg/pawket_browser.js", content_type: script, bytes: server_bytes(WEB_BROWSER_JS) },
         WebFile { address: "/pkg/pawket_browser_bg.wasm", content_type: "application/wasm", bytes: web_unpack(WEB_BROWSER_WASM) },
+        WebFile { address: WEB_SHORTCUT_ADDRESS, content_type: "application/octet-stream", bytes: web_unpack(WEB_SHORTCUT) },
     ]
 }
 
@@ -275,11 +279,14 @@ test "only real files inside the folder are opened, never links" {
     }
 }
 
-test "the page's files inside the program are the ones in web/" {
+test "the page's files inside the program are the ones in the repository" {
     provide { std.sys.Host } {
         let page = web_page()
-        assert page.len() == 7
-        for file in page { std.test.assert_msg(std.sys.Fs.read("../web${file.address}")? == file.bytes, file.address) }
+        assert page.len() == 8
+        for file in page {
+            let folder = if file.address == WEB_SHORTCUT_ADDRESS { "../site/iphone" } else { "../web" }
+            std.test.assert_msg(std.sys.Fs.read("$folder${file.address}")? == file.bytes, file.address)
+        }
         assert std.sys.Fs.read_text("../web/index.html")? == WEB_INDEX
         assert web_find(page, "/pkg/pawket_browser_bg.wasm") == Option.Some(6u64)
         assert web_find(page, "/other") is .None

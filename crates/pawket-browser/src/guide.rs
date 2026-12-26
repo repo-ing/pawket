@@ -5,6 +5,10 @@
 pub const NOT_A_LINK: &str =
     "That’s not a link. Go back to the other app, tap Share, then Copy link.";
 pub const ELSE: &str = "Use a different link";
+/// Said when the button for pasting came to nothing.
+pub const NOT_PASTED: &str =
+    "Nothing was pasted. Tap Paste, then tap the small Paste that pops up.";
+const ASKS: &str = "When your iPhone asks, tap Download.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -51,6 +55,7 @@ impl Step {
 /// What the main button does when it is not the file itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Go {
+    Paste,
     TryAgain,
     Another,
 }
@@ -140,6 +145,8 @@ pub struct Situation {
     pub found: Option<Found>,
     pub saves: Vec<Save>,
     pub is_iphone: bool,
+    /// The browser lets a button paste.
+    pub can_paste: bool,
 }
 
 /// One screen. An empty text is not shown.
@@ -221,6 +228,10 @@ pub fn screen(now: &Situation) -> Screen {
             let mut screen = Screen::new(Step::Paste, "Paste your link");
             screen.help =
                 "In YouTube, TikTok or any other app, tap Share, then Copy link.".to_owned();
+            if now.can_paste {
+                screen.go = Some(Go::Paste);
+                screen.note = "When your phone asks, tap Paste again.";
+            }
             screen
         }
         [save] => one(save, now.is_iphone),
@@ -236,7 +247,7 @@ fn one(save: &Save, is_iphone: bool) -> Screen {
         screen.level = 100;
         screen.take = "Save to this phone";
         if is_iphone {
-            screen.note = "When your iPhone asks, tap Download.";
+            screen.note = ASKS;
         }
         screen.back = "Skip this one";
         screen
@@ -245,6 +256,9 @@ fn one(save: &Save, is_iphone: bool) -> Screen {
         screen.help = "Keep this page open.".to_owned();
         screen.progress = save.progress();
         screen.level = save.percent().unwrap_or(0);
+        if is_iphone {
+            screen.note = ASKS;
+        }
         screen.back = "Cancel";
         screen
     } else {
@@ -366,6 +380,14 @@ mod tests {
         let done = screen(&with(vec![ready("a.mp4")]));
         assert_eq!((done.step, done.take), (Step::Ready, "Save to this phone"));
         assert!(done.go.is_none(), "one main button");
+    }
+
+    #[test]
+    fn a_button_pastes_where_the_phone_lets_it() {
+        let mut now = with(Vec::new());
+        assert!(screen(&now).go.is_none(), "the box itself is what to press");
+        now.can_paste = true;
+        assert_eq!(screen(&now).go, Some(Go::Paste));
     }
 
     #[test]

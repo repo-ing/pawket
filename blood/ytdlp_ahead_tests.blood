@@ -1,0 +1,77 @@
+/// Tests of the early start, with a small shell script in place of yt-dlp.
+namespace pawket_blood
+
+/// A stand-in that writes down what each run was for: `read` a video's details, or save from those
+/// (`early`) or from the `link`. The kind of run named in the file `broken` fails after leaving a
+/// part behind.
+const YTDLP_TEST_AHEAD: str = r#"kind=link
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -J) kind=read ;;
+  --load-info-json) kind=early; grep -q Clip "$2" || exit 9 ;;
+  -P) work=$2 ;;
+  esac
+  shift
+done
+echo $kind >> "$dir/asked"
+[ $kind = read ] || printf '....ftypisom' > "$work/Clip.m4a"
+[ $kind = "$(cat "$dir/broken")" ] && echo 'ERROR: HTTP Error 403: Forbidden' >&2 && exit 1
+[ $kind = read ] && echo '{"title":"Clip"}'
+exit 0"#
+
+/// Starts on a video, saves its sound, and says what ran.
+priv fn ytdlp_ahead_runs(dir: str, broken: str) -> str
+    needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.test.Asserts }
+    fails { PawketError, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(dir)?
+    ytdlp_write_new("$dir/broken", broken, 0o600)?
+    let backend = ytdlp_check_executable(ytdlp_fake(dir, "1", YTDLP_TEST_AHEAD)?)?
+    defer YtdlpBackend.release(move backend)
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    let id = "jNQXAC9IVRw"
+    assert backend.expect_save(id)
+    assert !backend.expect_save(id)
+    backend.read_ahead(id, progress)
+    // Once is enough.
+    backend.read_ahead(id, progress)
+    let format = ytdlp_format_named("ytdlp-audio-m4a", "https://www.youtube.com/watch?v=$id")
+    let saved = ytdlp_download_with_options(backend, Option.None, ytdlp_info_titled("Listed"), format, "$dir/out", false, progress)?
+    assert saved.filename == "Listed.m4a"
+    assert ytdlp_names_in("$dir/out")? == "Listed.m4a"
+    let left = if backend.ahead.details(id, progress) is .Some(_) { "kept" } else { "gone" }
+    // What failed may be tried again.
+    assert backend.expect_save(id) == (left == "gone")
+    "${ytdlp_joined_words(std.sys.Fs.read_text("$dir/asked")?.trim().clone().split("\n"))}, $left"
+}
+
+test "a save uses what was read ahead, and the link when it can't" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let good = ytdlp_ahead_runs("${t.path()}/good", "")?
+        std.test.assert_msg(good == "read early, kept", good)
+        let refused = ytdlp_ahead_runs("${t.path()}/refused", "early")?
+        std.test.assert_msg(refused == "read early link, gone", refused)
+        let unread = ytdlp_ahead_runs("${t.path()}/unread", "read")?
+        std.test.assert_msg(unread == "read link, gone", unread)
+    }
+}
+
+test "only the latest videos are kept, and a save doesn't wait for one in line" {
+    provide { std.sys.Host } {
+        let ahead = YtdlpAhead.new()
+        defer YtdlpAhead.release(move ahead)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        for n in 0..YTDLP_AHEAD_KEPT + 1 { assert ahead.expect("video$n") }
+        assert !ahead.move_on("video0", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.details("video1", progress) is .None
+        assert !ahead.move_on("video1", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.move_on("video2", YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "")
+        assert ahead.move_on("video2", YtdlpAheadStage.Reading, YtdlpAheadStage.Ready, "words")
+        assert ahead.details("video2", progress) == Option.Some("words")
+        ahead.forget("video2")
+        assert ahead.details("video2", progress) is .None
+    }
+}

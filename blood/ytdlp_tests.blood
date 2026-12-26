@@ -417,11 +417,11 @@ test "every kind of run gets exactly its arguments" {
 
         let into = "$dir/out"
         let save = "${YTDLP_SAVES}printf '....ftypisom' > \"$$work/a.m4a\""
-        let start = "$YTDLP_TEST_START --newline --progress --progress-template $YTDLP_PROGRESS_TEMPLATE --no-mtime --concurrent-fragments 4 --playlist-items 1 -P X -o $YTDLP_OUTPUT_TEMPLATE --ffmpeg-location /opt/ffmpeg"
+        let start = "$YTDLP_TEST_START --newline --progress --progress-template $YTDLP_PROGRESS_TEMPLATE --no-mtime --concurrent-fragments 4 --playlist-items 1 -o $YTDLP_OUTPUT_TEMPLATE --ffmpeg-location /opt/ffmpeg"
         let _ = ytdlp_try_save(dir, save, "ytdlp-audio-m4a", "T", into, false)?
-        assert ytdlp_seen_args(dir)? == "$start -f ba[ext=m4a]/ba/b[ext=m4a] -- ${source.text}"
+        assert ytdlp_seen_args(dir)? == "$start -f ba[ext=m4a]/ba/b[ext=m4a] -P X -- ${source.text}"
         let _ = ytdlp_try_save(dir, save, "ytdlp-quick-original", "T", into, false)?
-        assert ytdlp_seen_args(dir)? == "$start --match-filter $YTDLP_NOT_LIVE -f ba -- ${source.text}"
+        assert ytdlp_seen_args(dir)? == "$start --match-filter $YTDLP_NOT_LIVE -f ba -P X -- ${source.text}"
     }
 }
 

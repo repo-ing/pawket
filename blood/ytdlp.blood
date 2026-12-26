@@ -50,6 +50,7 @@ pub struct YtdlpBackend {
     pub version: str,
     pub cookies: Option<CookieSource>,
     priv worker: YtdlpWorker,
+    priv ahead: YtdlpAhead,
     priv failures: YtdlpFailures,
 }
 
@@ -59,14 +60,16 @@ pub fn YtdlpBackend.share(b: YtdlpBackend) -> YtdlpBackend {
         version: b.version.clone(),
         cookies: b.cookies.clone(),
         worker: b.worker.share(),
+        ahead: b.ahead.share(),
         failures: b.failures.share(),
     }
 }
 
 /// The last copy to go also ends the warm helper.
 pub fn YtdlpBackend.release(move b: YtdlpBackend) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
-    let YtdlpBackend { executable: _, version: _, cookies: _, worker, failures } = move b
+    let YtdlpBackend { executable: _, version: _, cookies: _, worker, ahead, failures } = move b
     YtdlpWorker.release(move worker)
+    YtdlpAhead.release(move ahead)
     YtdlpFailures.release(move failures)
 }
 
@@ -89,7 +92,7 @@ fn YtdlpBackend.error_from(b: YtdlpBackend, stderr: str) -> PawketError {
 
 priv fn ytdlp_unchecked(executable: str, version: str) -> YtdlpBackend needs { std.sys.Fs } fails { PawketError } {
     let real = ytdlp_real_path(executable) ?? fail PawketError.BackendUnavailable
-    YtdlpBackend { executable: real, version: version.clone(), cookies: Option.None, worker: YtdlpWorker.new(), failures: YtdlpFailures.new() }
+    YtdlpBackend { executable: real, version: version.clone(), cookies: Option.None, worker: YtdlpWorker.new(), ahead: YtdlpAhead.new(), failures: YtdlpFailures.new() }
 }
 
 /// A backend for `executable` whose version is known from an earlier check, without running it.
@@ -185,9 +188,9 @@ pub fn YtdlpSlot.wait_failure(s: YtdlpSlot, timeout_ms: u64, progress: Progress)
 }
 
 priv fn YtdlpSlot.adopt(s: YtdlpSlot, move b: YtdlpBackend) -> YtdlpBackend {
-    let YtdlpBackend { executable, version, cookies, worker, failures } = move b
+    let YtdlpBackend { executable, version, cookies, worker, ahead, failures } = move b
     YtdlpFailures.release(move failures)
-    YtdlpBackend { executable, version, cookies, worker: move worker, failures: s.failures.share() }
+    YtdlpBackend { executable, version, cookies, worker: move worker, ahead: move ahead, failures: s.failures.share() }
 }
 
 // ---- Links and routes ----
@@ -358,8 +361,8 @@ priv fn ytdlp_save(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, prog
     defer std.sys.Fs.remove_tree(work) ?? ()
     let skipped = ytdlp_skips_look_up(job.format, job.info)
     let from_helper = job.direct_audio && ytdlp_save_with_helper(backend, route, work, progress)?
-    if !from_helper { ytdlp_save_with_run(backend, job, plan, route, work, progress)? }
-    let file = try { ytdlp_finished_file(if from_helper { "$work/helper" } else { work.clone() })? } catch {
+    let folder = if from_helper { "$work/helper" } else { ytdlp_save_with_run(backend, job, plan, route, work, progress)? }
+    let file = try { ytdlp_finished_file(folder)? } catch {
         // A clean exit with nothing saved is yt-dlp skipping a live stream.
         PawketError.SourceUnavailable { why } => fail PawketError.SourceUnavailable { why: if skipped && !from_helper { YTDLP_LIVE } else { why } },
         e => fail e,
@@ -408,13 +411,12 @@ priv fn ytdlp_save_with_helper(backend: YtdlpBackend, route: YtdlpRoute, work: s
     try { let _ = ytdlp_finished_file(folder)?; true } catch { _ => false }
 }
 
-priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPlan, route: YtdlpRoute, work: str, progress: Progress)
+/// Says which folder the file is in.
+priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPlan, route: YtdlpRoute, work: str, progress: Progress) -> str
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
     let args: Vec<str> = [
         "--newline", "--progress", "--progress-template", YTDLP_PROGRESS_TEMPLATE,
-        "--no-mtime", "--concurrent-fragments", "4", "--playlist-items", "1",
-        // -P takes a plain path; only the -o template is expanded.
-        "-P", work.clone(), "-o", YTDLP_OUTPUT_TEMPLATE,
+        "--no-mtime", "--concurrent-fragments", "4", "--playlist-items", "1", "-o", YTDLP_OUTPUT_TEMPLATE,
     ]
     for a in route.args { args.push(a.clone()) }
     if job.ffmpeg is .Some(ffmpeg) {
@@ -442,22 +444,51 @@ priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPla
         args.push("youtube:player_client=tv_samsung;skip=hls,dash")
     }
     for a in plan.args { args.push(a.clone()) }
-    args.push("--")
-    args.push(route.url.text.clone())
-    let lines = YtdlpLines { waiting: std.bytes.Bytes.new() }
-    let tally = YtdlpTally {}
-    let ended = ytdlp_run(backend, args, YTDLP_DOWNLOAD_MS, "The download took too long", progress) { chunk =>
-        lines.waiting.push_bytes(chunk)
-        while ytdlp_next_line(mut lines) is .Some(line) { ytdlp_follow_line(line, mut tally, progress) }
-        if lines.waiting.len() > YTDLP_MAX_LINE_BYTES { lines.waiting.clear() }
-    }?
-    if ended.ok { return }
+    if ytdlp_save_early(backend, job, route, args, work, progress)? is .Some(folder) { return folder }
+    let ended = ytdlp_fetch(backend, args, work, ["--", route.url.text.clone()], progress)?
+    if ended.ok { return work.clone() }
     if job.direct_audio {
         for reason in ["Requested format is not available", "No video formats found", "HTTP Error 403"] {
             if ended.errors.contains(reason) { fail PawketError.FormatUnavailable }
         }
     }
     fail backend.error_from(ended.errors)
+}
+
+/// Saves from what was read before the person chose, if there is any. In a folder of its own: when it
+/// fails, nothing of it is in the way.
+priv fn ytdlp_save_early(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, args: Vec<str>, work: str, progress: Progress) -> Option<str>
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
+    if job.direct_audio || ytdlp_is_item(job.format.id) { return Option.None }
+    let id = youtube_video_id(route.url)?
+    let json = backend.ahead.details(id, progress)?
+    let folder = "$work/early"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all("$work/details")?
+        ytdlp_write_new("$work/details/video.json", json, 0o600)?
+    } catch { e => fail storage_error(e) }
+    if ytdlp_fetch(backend, args, folder, ["--load-info-json", "$work/details/video.json"], progress)?.ok { return Option.Some(folder) }
+    backend.ahead.forget(id)
+    progress.set_written(0)
+    Option.None
+}
+
+/// One yt-dlp run that saves `source` into `folder`.
+priv fn ytdlp_fetch(backend: YtdlpBackend, args: Vec<str>, folder: str, source: [str], progress: Progress) -> YtdlpEnded
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { PawketError } {
+    let all = args.clone()
+    // -P takes a plain path; only the -o template is expanded.
+    all.push("-P")
+    all.push(folder.clone())
+    for word in source { all.push(word.clone()) }
+    let lines = YtdlpLines { waiting: std.bytes.Bytes.new() }
+    let tally = YtdlpTally {}
+    ytdlp_run(backend, all, YTDLP_DOWNLOAD_MS, "The download took too long", progress) { chunk =>
+        lines.waiting.push_bytes(chunk)
+        while ytdlp_next_line(mut lines) is .Some(line) { ytdlp_follow_line(line, mut tally, progress) }
+        if lines.waiting.len() > YTDLP_MAX_LINE_BYTES { lines.waiting.clear() }
+    }?
 }
 
 /// Follows one of yt-dlp's progress lines.

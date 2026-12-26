@@ -184,24 +184,10 @@ fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
     if !is_iphone() || state.borrow().connection.token.is_empty() {
         return Ok(());
     }
-    super::bind("copy-phone-key", "click", |_| {
-        let is_copied = input("phone-key").is_ok_and(|field| {
-            let _ = field.focus();
-            field.select();
-            // The newer clipboard needs https, which a home network has not.
-            document()
-                .ok()
-                .and_then(|page| page.dyn_into::<HtmlDocument>().ok())
-                .is_some_and(|page| page.exec_command("copy").unwrap_or(false))
-        });
-        if let Ok(line) = element("one-tap-status") {
-            line.set_text_content(Some(if is_copied {
-                "Copied."
-            } else {
-                "Press and hold the code to copy it."
-            }));
-        }
-    })?;
+    // The tap that gets the shortcut also copies the code it asks for.
+    for id in ["get-shortcut", "copy-phone-key"] {
+        super::bind(id, "click", |_| copy_key())?;
+    }
     let connection = state.borrow().connection.clone();
     spawn_local(async move {
         let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await else {
@@ -214,6 +200,34 @@ fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
         }
     });
     Ok(())
+}
+
+/// The code itself only shows when the phone won't copy it.
+fn copy_key() {
+    hidden("phone-key-box", false);
+    let is_copied = input("phone-key").is_ok_and(|field| {
+        let _ = field.focus();
+        field.select();
+        // Some iPhones select nothing in a box that can't be changed.
+        let _ = field.set_selection_range(0, field.value().encode_utf16().count() as u32);
+        // The newer clipboard needs https, which a home network has not.
+        let is_copied = document()
+            .ok()
+            .and_then(|page| page.dyn_into::<HtmlDocument>().ok())
+            .is_some_and(|page| page.exec_command("copy").unwrap_or(false));
+        if is_copied {
+            let _ = field.blur();
+        }
+        is_copied
+    });
+    hidden("phone-key-box", is_copied);
+    if let Ok(line) = element("one-tap-status") {
+        line.set_text_content(Some(if is_copied {
+            "Your code is copied."
+        } else {
+            "Press and hold the code to copy it."
+        }));
+    }
 }
 
 pub(super) fn is_iphone() -> bool {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes web_files.blood from ../web/, since Blood has no way to embed a file.
+"""Writes web_files.blood from ../web/ and the iPhone shortcut, since Blood has no way to embed a file.
 
-Run it again after a file in web/ changes:  python3 make_web_files.py
+Run it again after one of those files changes:  python3 make_web_files.py
 """
 import base64
 from pathlib import Path
@@ -17,6 +17,7 @@ FILES = [
     ("WEB_BOOTSTRAP", "bootstrap.js"),
     ("WEB_BROWSER_JS", "pkg/pawket_browser.js"),
     ("WEB_BROWSER_WASM", "pkg/pawket_browser_bg.wasm"),
+    ("WEB_SHORTCUT", "../site/iphone/Pawket.shortcut"),
 ]
 TEXT = {".html", ".css", ".js", ".webmanifest"}
 
@@ -47,10 +48,11 @@ lines = [
 ]
 for name, file in FILES:
     path = HERE.parent / "web" / file
+    file = path.resolve().relative_to(HERE.parent).as_posix()
     if path.suffix in TEXT:
-        lines.append(f"/// web/{file}")
+        lines.append(f"/// {file}")
         lines.append(f"pub const {name}: str = {literal(path.read_text())}")
     else:
-        lines.append(f"/// web/{file}, in base64")
+        lines.append(f"/// {file}, in base64")
         lines.append(f"pub const {name}: str = {literal(base64.b64encode(path.read_bytes()).decode())}")
 (HERE / "web_files.blood").write_text("\n".join(lines) + "\n")

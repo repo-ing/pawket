@@ -411,6 +411,7 @@ priv fn phone_share(state: ServerState, request: ServerRequest, progress: Progre
             fail server_refuse(429, "busy", "Pawket is looking up three links already. Try again in a moment.")
         }
         defer state.lookups.release(1)
+        server_start_ahead(state, link)
         try { state.engine.inspect(link, progress)? } catch { e => fail server_engine_refusal(e) }
     }
     let index = easy_format(info.formats, wanted) ?? fail server_refuse(422, "format_unavailable", "No files found at that link.")

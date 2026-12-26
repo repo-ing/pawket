@@ -1,0 +1,110 @@
+/// Starts on a YouTube video while the person is still choosing what to save.
+///
+/// Reading a video's details takes yt-dlp a few seconds, and YouTube can have it wait some more
+/// before a file may be fetched. Both begin with the look-up here, so by the save most of that time
+/// has passed. A save that finds nothing here, or can't use it, reads the video itself as before.
+namespace pawket_blood
+
+/// The addresses in the details work for hours; a choice takes less.
+const YTDLP_AHEAD_FRESH_NS: u64 = 600_000_000_000
+/// Videos remembered at once: a few pages and phones can be choosing.
+const YTDLP_AHEAD_KEPT: u64 = 4
+const YTDLP_AHEAD_MAX_BYTES: u64 = 8_388_608
+const YTDLP_AHEAD_LOOK_MS: i64 = 20
+
+@derive(Eq)
+enum YtdlpAheadStage {
+    /// Nobody has started on it yet.
+    Waiting,
+    Reading,
+    Ready,
+    Failed,
+}
+
+struct YtdlpReading {
+    id: str,
+    started: u64,
+    stage: YtdlpAheadStage,
+    /// What `yt-dlp -J` said about the video.
+    json: str,
+}
+
+/// The videos started on, shared by the copies of a backend.
+struct YtdlpAhead { readings: Shared<Mutex<Vec<YtdlpReading>>> }
+
+fn YtdlpAhead.new() -> YtdlpAhead {
+    let none: Vec<YtdlpReading> = []
+    YtdlpAhead { readings: Shared.new_mutex(none) }
+}
+fn YtdlpAhead.share(a: YtdlpAhead) -> YtdlpAhead { YtdlpAhead { readings: a.readings.share() } }
+fn YtdlpAhead.release(move a: YtdlpAhead) {
+    let YtdlpAhead { readings } = move a
+    Shared.release_mutex(move readings)
+}
+
+/// Notes a video to read. False when that is under way or done.
+fn YtdlpAhead.expect(a: YtdlpAhead, id: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(a.readings) { mut readings =>
+        readings.retain({ r => std.u64.saturating_sub(now, r.started) < YTDLP_AHEAD_FRESH_NS && !(r.id == id && r.stage == YtdlpAheadStage.Failed) })
+        for r in readings { if r.id == id { return false } }
+        // They are in the order they were asked for.
+        while readings.len() >= YTDLP_AHEAD_KEPT { let _ = readings.try_remove(0) }
+        readings.push(YtdlpReading { id: id.clone(), started: now, stage: YtdlpAheadStage.Waiting, json: "" })
+        true
+    }
+}
+
+/// Moves a video from one stage to the next. False when it isn't at `from` any more.
+fn YtdlpAhead.move_on(a: YtdlpAhead, id: str, from: YtdlpAheadStage, to: YtdlpAheadStage, json: str) -> bool {
+    Shared.with_mutex(a.readings) { mut readings =>
+        for i in 0..readings.len() {
+            if readings[i].id == id && readings[i].stage == from {
+                readings[i].stage = to.clone()
+                readings[i].json = json.clone()
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Details that didn't lead to a file are no use to the next save.
+fn YtdlpAhead.forget(a: YtdlpAhead, id: str) {
+    Shared.with_mutex(a.readings) { mut readings => readings.retain({ r => r.id != id }) }
+}
+
+/// The details of a video that was started on, once they are there.
+fn YtdlpAhead.details(a: YtdlpAhead, id: str, progress: Progress) -> Option<str> needs { std.sys.Clock } {
+    // One that still waits its turn would only hold the save up.
+    let _ = a.move_on(id, YtdlpAheadStage.Waiting, YtdlpAheadStage.Failed, "")
+    while !progress.stopped() {
+        let now = std.sys.Clock.now()
+        let (is_reading, json) = Shared.with_mutex(a.readings) { mut readings =>
+            let seen: (bool, Option<str>) = (false, Option.None)
+            for r in readings {
+                if r.id == id && std.u64.saturating_sub(now, r.started) < YTDLP_AHEAD_FRESH_NS {
+                    seen = (r.stage == YtdlpAheadStage.Reading, if r.stage == YtdlpAheadStage.Ready { Option.Some(r.json.clone()) } else { Option.None })
+                }
+            }
+            seen
+        }
+        if !is_reading { return json }
+        std.sys.Clock.sleep(std.time.millis(YTDLP_AHEAD_LOOK_MS))
+    }
+    Option.None
+}
+
+/// Notes the video to read, for a worker to call `read_ahead` with.
+pub fn YtdlpBackend.expect_save(b: YtdlpBackend, id: str) -> bool needs { std.sys.Clock } { b.ahead.expect(id) }
+
+/// Reads a video that was noted, unless a save got there first.
+pub fn YtdlpBackend.read_ahead(b: YtdlpBackend, id: str, progress: Progress)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if !b.ahead.move_on(id, YtdlpAheadStage.Waiting, YtdlpAheadStage.Reading, "") { return }
+    let json = YtdlpKept { bytes: std.bytes.Bytes.new(), limit: YTDLP_AHEAD_MAX_BYTES }
+    let args: Vec<str> = ["-J", "--", "https://www.youtube.com/watch?v=$id"]
+    let is_read = try { ytdlp_run(b, args, YTDLP_INSPECT_MS, "", progress) { chunk => ytdlp_keep(mut json, chunk) }?.ok && !json.cut } catch { _ => false }
+    let _ = if is_read { b.ahead.move_on(id, YtdlpAheadStage.Reading, YtdlpAheadStage.Ready, std.text.from_utf8_lossy(json.bytes.view_of())) }
+        else { b.ahead.move_on(id, YtdlpAheadStage.Reading, YtdlpAheadStage.Failed, "") }
+}

@@ -25,6 +25,8 @@ const DEFAULT_ENGINE: &str = "http://127.0.0.1:3987";
 const MIN_ITEMS_FOR_SAVE_ALL: usize = 2;
 const MAX_HISTORY_SHOWN: usize = 8;
 const JOB_POLL_MS: i32 = 600;
+/// A phone shows one save, big, and waits for it.
+const PHONE_POLL_MS: i32 = 300;
 
 type Shared = Rc<RefCell<State>>;
 
@@ -1285,13 +1287,17 @@ fn watch_jobs(state: Shared) {
         return;
     }
     state.borrow_mut().is_polling = true;
+    let pause = match state.borrow().surface {
+        Surface::Phone => PHONE_POLL_MS,
+        _ => JOB_POLL_MS,
+    };
     spawn_local(async move {
         loop {
             let has_active = refresh_jobs(&state).await;
             if !has_active && state.borrow().job_actions.is_empty() {
                 break;
             }
-            sleep_ms(JOB_POLL_MS).await;
+            sleep_ms(pause).await;
         }
         state.borrow_mut().is_polling = false;
     });

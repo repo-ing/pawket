@@ -400,13 +400,9 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .phone-status:empty { display: none; }
 .phone-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
 .phone .fine-print { color: var(--muted); font-size: 0.8125rem; }
-.one-tap ol { margin: 14px 0 0; padding-left: 1.4em; }
-.one-tap li + li { margin-top: 12px; }
 .one-tap strong { color: var(--text); font-weight: 550; }
-.one-tap a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
-.one-tap-code { display: flex; gap: 8px; margin-top: 6px; }
-.one-tap-code input { flex: 1; min-width: 0; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }
-.one-tap-code button { height: 2.75rem; }
+.one-tap-code { margin-top: 16px; }
+.one-tap-code input { display: block; width: 100%; margin-top: 6px; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }
 
 /* The phone's page: one step at a time, its button at the bottom by the thumb.
    crates/pawket-browser/src/guide.rs decides the step and its words. */
@@ -458,6 +454,13 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 [data-surface="phone"] #url-input:placeholder-shown { text-align: center; }
 [data-surface="phone"] #url-input::placeholder { color: var(--accent); opacity: 1; }
 [data-surface="phone"] #inspect-button { height: 3.5rem; margin: 0; border-radius: 13px; font-size: 1.0625rem; }
+/* With a Paste button to press, the box is only where the link lands. */
+[data-surface="phone"][data-can-paste] .input-shell { border-width: 1px; border-color: var(--line-strong); }
+[data-surface="phone"][data-can-paste] #url-input::placeholder { color: var(--text-2); }
+[data-surface="phone"][data-can-paste] #url-input { height: 3rem; }
+[data-step="paste"][data-can-paste] .console > .mascot { width: min(8rem, 22vh); height: min(8rem, 22vh); }
+[data-step="paste"][data-can-paste] .step-actions { padding-top: 16px; }
+[data-step="paste"][data-can-paste] .step-folds { margin-top: 14px; }
 [data-surface="phone"] .status-message { margin: 14px auto 0; padding: 0; border: 0; max-width: 34ch; text-align: center; font-size: 1rem; line-height: 1.5; }
 [data-surface="phone"] .status-message:is([data-state="busy"], [data-state="success"]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
@@ -494,4 +497,8 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .step-folds summary { display: flex; align-items: center; justify-content: space-between; min-height: 3.25rem; color: var(--text-2); font-size: 1rem; cursor: pointer; list-style: none; }
 .step-folds summary::-webkit-details-marker { display: none; }
 .step-folds .step-files { margin: 0; }
-.one-tap { padding-bottom: 4px; color: var(--text-2); font-size: 1rem; line-height: 1.55; }
+.one-tap { color: var(--text-2); font-size: 1rem; line-height: 1.55; }
+.one-tap .easy-button { margin-top: 16px; }
+.one-tap .step-places { margin-top: 20px; font-size: 1rem; line-height: 1.55; }
+.one-tap .step-back { width: 100%; margin-top: 8px; }
+.one-tap .phone-status { margin: 0 0 16px; text-align: center; }

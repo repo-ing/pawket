@@ -422,6 +422,17 @@ impl Engine {
         }
     }
 
+    /// Begins on a YouTube link that is being looked up, so that a save
+    /// chosen from it has less to wait for. Other links are left alone.
+    pub fn read_ahead(&self, input: &str) {
+        let id = Url::parse(input.trim())
+            .ok()
+            .and_then(|url| youtube::video_id(&url));
+        if let (Some(backend), Some(id)) = (self.ytdlp.get(), id) {
+            backend.read_ahead(&id);
+        }
+    }
+
     pub async fn mp3_selection(&self, input: &str) -> Result<(MediaInfo, MediaFormat)> {
         self.audio_selection(input, false).await
     }

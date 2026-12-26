@@ -84,12 +84,15 @@
         <details id="one-tap" class="one-tap" hidden>
           <summary><span>Add Pawket to your Share button</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
           <p>Then you can save from any app. You do this once.</p>
-          <ol>
-            <li><label for="phone-key">Copy your code.</label>
-              <div class="one-tap-code"><input id="phone-key" type="text" readonly autocomplete="off"><button id="copy-phone-key" type="button" class="secondary-button">Copy</button></div></li>
-            <li><a href="https://repo-ing.github.io/pawket/iphone/Pawket.shortcut">Add the shortcut</a>. When it asks, paste your code.</li>
-            <li>In any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</li>
+          <a id="get-shortcut" class="easy-button" href="/Pawket.shortcut" download="Pawket.shortcut">Get the shortcut</a>
+          <ol class="step-places">
+            <li>When your iPhone asks, tap <strong>Download</strong>.</li>
+            <li>Open the <strong>Files</strong> app, then <strong>Downloads</strong>, and tap <strong>Pawket</strong>.</li>
+            <li>When it asks for your code, hold the box and tap <strong>Paste</strong>. It’s already copied.</li>
+            <li>From now on, in any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</li>
           </ol>
+          <div id="phone-key-box" class="one-tap-code" hidden><label for="phone-key">Your code</label><input id="phone-key" type="text" readonly autocomplete="off"></div>
+          <button id="copy-phone-key" type="button" class="step-back">Copy the code again</button>
           <p id="one-tap-status" class="phone-status" role="status"></p>
         </details>
       </div>

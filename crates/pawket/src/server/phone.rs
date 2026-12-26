@@ -537,6 +537,7 @@ async fn share(
                 "Pawket is looking up three links already. Try again in a moment.",
             );
         };
+        state.engine.read_ahead(&link);
         match state.engine.inspect(&link).await {
             Ok(info) => info,
             Err(error) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code(), error),

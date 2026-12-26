@@ -289,6 +289,11 @@ test "the page can be installed and receive shared links" {
             assert picture.header("content-type") == "image/png"
             assert picture.body.contains("PNG")
         }
+        // iPhones keep the shortcut as a file.
+        let shortcut = st_ask(state, st_request("GET", "/Pawket.shortcut", Option.None, Option.None, ""))
+        assert shortcut.status == 200
+        assert shortcut.header("content-type") == "application/octet-stream"
+        assert shortcut.header("content-disposition") == "attachment; filename=\"Pawket.shortcut\""
         // A shared link arrives as a query on the page itself.
         assert st_ask(state, st_request("GET", "/?url=https%3A%2F%2Fexample.com%2Fv", Option.None, Option.None, "")).status == 200
     }

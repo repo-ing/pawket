@@ -22,19 +22,37 @@ const media = (url, items) => ({ source_url: url, title: 'A clip', unsupported: 
   { id: 'a', url, extension: 'mp3', kind: 'audio', choice: { mode: 'audio', audio: 'mp3', kbps: 192 } },
 ] });
 
+/** A button may paste, as on an iPhone. Empty words are a No to its question. */
+const letPaste = words => {
+  window.clipboardWords = words;
+  const [supported, run] = [document.queryCommandSupported.bind(document), document.execCommand.bind(document)];
+  document.queryCommandSupported = name => name === 'paste' || supported(name);
+  document.execCommand = name => {
+    if (name !== 'paste') return run(name);
+    if (!window.clipboardWords.trim() || !document.activeElement.matches('input')) return false;
+    const data = new DataTransfer();
+    data.setData('text/plain', window.clipboardWords);
+    document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    return true;
+  };
+};
+
 /** One page with an engine of its own. */
-async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent } = {}) {
+async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent, clipboard } = {}) {
   const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height }, colorScheme: light ? 'light' : 'dark', userAgent: agent, isMobile: phone, hasTouch: phone });
+  if (clipboard) await context.addInitScript(letPaste, clipboard);
   const page = await context.newPage();
-  const engine = { errors: [], asked: [], posted: [], jobs: [], key: phone ? key : token, down: false,
+  const engine = { errors: [], asked: [], posted: [], jobs: [], taken: [], key: phone ? key : token, down: false,
     phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0 };
   page.setDefaultTimeout(10_000);
   page.on('pageerror', error => engine.errors.push(error.message));
+  page.on('download', file => engine.taken.push(file.suggestedFilename()));
   await page.route(/\/((v1\/.*)|(health))$/, async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const reply = (body, status = 200) => route.fulfill({ status, json: body });
     if (engine.down) return route.abort();
+    if (pathname.startsWith('/v1/files/')) return route.continue();
     if (pathname === '/health') return reply({ status: 'ok' });
     engine.asked.push(pathname);
     if (request.headers()['x-pawket-token'] !== engine.key) {
@@ -194,15 +212,17 @@ async function onPhone(browser, base) {
   assert.equal(await mainButton(page), 'Save to this phone');
   assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4');
   assert.match(await text(page, '#step-note'), /tap Download/);
-  assert.ok(!engine.asked.some(path => path.endsWith('/delivered')), 'nothing is taken without a tap');
+  assert.deepEqual(engine.taken, [], 'whoever was away is asked first');
 
   // The phone may drop the page; it comes back to the same step, even
   // without the key in the address.
   await page.goto(`${base}/phone`);
   await step(page, 'ready');
-  await page.evaluate(() => document.querySelector('#take').addEventListener('click', event => event.preventDefault()));
+  await page.waitForTimeout(700);
+  assert.deepEqual(engine.taken, [], 'nor does a page nobody touched take it');
   await page.tap('#take');
   await step(page, 'find');
+  assert.deepEqual(engine.taken, ['a-clip.mp4']);
   assert.equal(await title(page), 'Put it in your Photos');
   assert.equal(await page.locator('#step-places li').count(), 3);
   assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4', 'it can be saved again');
@@ -217,9 +237,15 @@ async function onPhone(browser, base) {
   await page.waitForSelector('#one-tap:not([hidden])');
   await page.tap('#one-tap summary');
   assert.equal(await page.inputValue('#phone-key'), `http://my-mac.local:3988/#k=${key}`);
+  assert.equal(await page.locator('#phone-key').isVisible(), false, 'no code to look at');
+  const shortcut = page.waitForEvent('download');
+  await page.tap('#get-shortcut');
+  assert.equal((await shortcut).suggestedFilename(), 'Pawket.shortcut');
+  assert.equal(new URL((await shortcut).url()).origin, base, 'from the computer itself');
+  assert.equal(await text(page, '#one-tap-status'), 'Your code is copied.');
+  await page.evaluate(() => { document.execCommand = () => false; });
   await page.tap('#copy-phone-key');
-  await page.waitForFunction(() => document.querySelector('#one-tap-status').textContent !== '');
-  assert.equal(await text(page, '#one-tap-status'), 'Copied.');
+  assert.ok(await page.locator('#phone-key').isVisible(), 'it can be copied by hand');
   assert.ok(await fits(page));
 
   // A new code from the computer replaces the old one.
@@ -231,6 +257,32 @@ async function onPhone(browser, base) {
   assert.deepEqual(engine.errors, []);
   await close();
   return 'paste, choose, save, lock and come back, take the file, new code';
+}
+
+/** One tap for the link, one for what to save, and the file comes by itself. */
+async function quickly(browser, base) {
+  const { page, engine, close } = await open(browser, base, { phone: true, width: 320, height: 500, hash: `#k=${key}`, agent: iPhone, clipboard: ' ' });
+  assert.equal(await mainButton(page), 'Paste');
+  await page.tap('#step-go');
+  await says(page, 'Nothing was pasted');
+  await page.evaluate(link => { window.clipboardWords = link; }, `Look at this ${LINK}`);
+  await page.tap('#step-go');
+  await step(page, 'choose');
+  assert.equal(await page.evaluate(() => document.activeElement.matches('input')), false, 'no keyboard in the way');
+  await page.tap('#save-video');
+  await step(page, 'getting');
+  assert.match(await text(page, '#step-note'), /tap Download/);
+  finish(engine);
+  await step(page, 'find');
+  assert.deepEqual(engine.taken, ['a-clip.mp4'], 'once');
+  assert.ok(await page.locator('#take').isVisible(), 'and again when it didn’t come');
+  await page.tap('#step-go');
+  await step(page, 'paste');
+  assert.equal(await mainButton(page), 'Paste');
+  assert.ok(await fits(page));
+  assert.deepEqual(engine.errors, []);
+  await close();
+  return 'the Paste button, a file that comes by itself';
 }
 
 async function mistakes(browser, base) {
@@ -303,7 +355,8 @@ async function strangers(browser, base) {
   await android.page.tap('#save-song');
   await step(android.page, 'getting');
   finish(android.engine, 'a-clip.mp3');
-  await step(android.page, 'ready');
+  await step(android.page, 'find');
+  assert.deepEqual(android.engine.taken, ['a-clip.mp3']);
   assert.equal(await android.page.locator('#step-note').isVisible(), false);
   assert.equal(await android.page.locator('#one-tap').isVisible(), false, 'only iPhones have Shortcuts');
   assert.ok(await fits(android.page));
@@ -319,6 +372,10 @@ async function main() {
       const isPhone = pathname === '/phone';
       const file = path.resolve(root, `web${pathname === '/' || isPhone ? '/index.html' : pathname}`);
       if (!file.startsWith(root + path.sep)) throw Error('Invalid asset path');
+      if (pathname.startsWith('/v1/files/') || pathname === '/Pawket.shortcut') {
+        response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment' });
+        return response.end('a file');
+      }
       let body = await fs.readFile(file);
       if (file.endsWith('.html')) {
         const page = body.toString().replaceAll('__SESSION_TOKEN__', isPhone ? '' : token);
@@ -338,7 +395,7 @@ async function main() {
   try {
     browser = await chromium.launch({ headless: true,
       executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH || undefined });
-    const results = await Promise.allSettled([computer, onPhone, mistakes, strangers].map(async check => {
+    const results = await Promise.allSettled([computer, onPhone, quickly, mistakes, strangers].map(async check => {
       try { return await check(browser, base); } catch (error) { error.message = `${check.name}: ${error.message}`; throw error; }
     }));
     for (const result of results) {

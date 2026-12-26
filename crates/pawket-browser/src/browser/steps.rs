@@ -12,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, HtmlElement, HtmlInputElement};
+use web_sys::{Element, HtmlDocument, HtmlElement, HtmlInputElement};
 
 const STORE: &str = "pawket.saves.v1";
 const TAKE: &str = "take";
@@ -42,6 +42,10 @@ pub(super) struct Steps {
     jobs: Vec<Job>,
     is_looking: bool,
     is_stranger: bool,
+    can_paste: bool,
+    /// Something was pressed here since the page opened. A phone may not take
+    /// a file from a page nobody has touched.
+    is_touched: bool,
     trouble: Option<Trouble>,
     misses: u32,
     shown: Option<Screen>,
@@ -60,7 +64,18 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
         state.steps.is_stranger = state.connection.token.is_empty();
         state.steps.mine = remembered();
     }
-    input("url-input")?.set_placeholder("Hold here, then tap Paste");
+    let can_paste = page().is_some_and(|page| page.query_command_supported("paste"));
+    state.borrow_mut().steps.can_paste = can_paste;
+    if can_paste {
+        if let Some(root) = document()?.document_element() {
+            root.set_attribute("data-can-paste", "")?;
+        }
+    }
+    input("url-input")?.set_placeholder(if can_paste {
+        "Your link goes here"
+    } else {
+        "Hold here, then tap Paste"
+    });
     super::bind("step-go", "click", {
         let state = state.clone();
         move |_| go(&state)
@@ -104,6 +119,7 @@ pub(super) fn began(state: &Shared, ids: Vec<String>) {
         let mut now = state.borrow_mut();
         let title = now.media.as_ref().map(|media| media.title.clone());
         let title = title.unwrap_or_default();
+        now.steps.is_touched = true;
         now.steps.mine = ids
             .into_iter()
             .map(|id| Mine {
@@ -181,9 +197,12 @@ fn go(state: &Shared) {
     let Some(go) = state.borrow().steps.shown.as_ref().and_then(|it| it.go) else {
         return;
     };
-    if go == Go::Another {
-        return start_over(state);
+    match go {
+        Go::Paste => return paste(),
+        Go::Another => return start_over(state),
+        Go::TryAgain => {}
     }
+    state.borrow_mut().steps.is_touched = true;
     let was_trouble = state.borrow_mut().steps.trouble.take();
     if was_trouble.is_none() {
         // The save itself failed.
@@ -200,6 +219,31 @@ fn go(state: &Shared) {
     } else {
         watch_jobs(state.clone());
     }
+}
+
+/// Ask the phone for what was copied. It asks the person, and what comes back
+/// arrives as any other paste. The newer way to do this needs https, which a
+/// home network has not.
+fn paste() {
+    const KEYBOARD: &str = "inputmode";
+    let (Some(page), Ok(field)) = (page(), input("url-input")) else {
+        return;
+    };
+    // Only a box with the cursor in it takes a paste, and this one needs no
+    // keyboard over the button.
+    let _ = field.set_attribute(KEYBOARD, "none");
+    let _ = field.focus();
+    field.select();
+    let is_pasted = page.exec_command("paste").unwrap_or(false);
+    let _ = field.blur();
+    let _ = field.remove_attribute(KEYBOARD);
+    if !is_pasted {
+        super::status(guide::NOT_PASTED, "error");
+    }
+}
+
+fn page() -> Option<HtmlDocument> {
+    document().ok()?.dyn_into().ok()
 }
 
 /// Back to an empty box. Whatever is still being saved stops.
@@ -306,6 +350,7 @@ fn situation(state: &State) -> Situation {
             })
             .collect(),
         is_iphone: super::phone::is_iphone(),
+        can_paste: steps.can_paste,
     }
 }
 
@@ -335,8 +380,15 @@ pub(super) fn show(state: &Shared) {
     if before.as_ref() == Some(&screen) {
         return;
     }
-    let is_new = before.as_ref().map(|it| it.step) != Some(screen.step);
+    let step_before = before.as_ref().map(|it| it.step);
+    let is_new = step_before != Some(screen.step);
     let _ = draw(state, &screen);
+    if step_before == Some(Step::Getting)
+        && screen.step == Step::Ready
+        && state.borrow().steps.is_touched
+    {
+        hand_over();
+    }
     // The first look at the page is not a change.
     if is_new && before.is_some() {
         if let Ok(window) = window() {
@@ -345,6 +397,17 @@ pub(super) fn show(state: &Shared) {
         if let Ok(heading) = element("headline").and_then(|it| Ok(it.dyn_into::<HtmlElement>()?)) {
             let _ = heading.focus();
         }
+    }
+}
+
+/// The file came while the person was watching: start it as their tap would.
+/// A phone that was put away keeps the button for when it is back.
+fn hand_over() {
+    if document().is_ok_and(|page| page.hidden()) {
+        return;
+    }
+    if let Ok(link) = element(TAKE).and_then(|it| Ok(it.dyn_into::<HtmlElement>()?)) {
+        link.click();
     }
 }
 
@@ -363,6 +426,7 @@ fn draw(state: &Shared, screen: &Screen) -> Result<(), JsValue> {
         (
             "step-go",
             match screen.go {
+                Some(Go::Paste) => "Paste",
                 Some(Go::TryAgain) => "Try again",
                 Some(Go::Another) => "Save something else",
                 None => "",

@@ -44,6 +44,8 @@ const MANIFEST: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_192: &[u8] = include_bytes!("../../../web/icons/pawket-192.png");
 const ICON_512: &[u8] = include_bytes!("../../../web/icons/pawket-512.png");
 const BOOTSTRAP: &str = include_str!("../../../web/bootstrap.js");
+/// Signed by Apple, so it is kept as it came: scripts/iphone/make_shortcut.py.
+const SHORTCUT: &[u8] = include_bytes!("../../../site/iphone/Pawket.shortcut");
 const BROWSER_JS: &str = include_str!("../../../web/pkg/pawket_browser.js");
 const BROWSER_WASM: &[u8] = include_bytes!("../../../web/pkg/pawket_browser_bg.wasm");
 const FILE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -310,6 +312,21 @@ fn page_files(assets: Option<&FilePath>) -> Router<AppState> {
         .route(
             "/icons/pawket-512.png",
             get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_512) }),
+        )
+        .route(
+            "/Pawket.shortcut",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=\"Pawket.shortcut\"",
+                        ),
+                    ],
+                    SHORTCUT,
+                )
+            }),
         )
 }
 
@@ -655,6 +672,7 @@ async fn inspect(
         );
     };
     prune_files(&state).await;
+    state.engine.read_ahead(&input.url);
     match state.engine.inspect(&input.url).await {
         Ok(info) => Json(remember_inspection(&state, &input.url, info).await).into_response(),
         Err(error) => api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code(), error),
@@ -1713,6 +1731,17 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["share_target"]["action"], "/");
         assert_eq!(manifest["share_target"]["params"]["url"], "url");
+        // iPhones keep the shortcut as a file.
+        let response = router
+            .clone()
+            .oneshot(request(Method::GET, "/Pawket.shortcut", None, None, ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"Pawket.shortcut\""
+        );
         for icon in manifest["icons"].as_array().unwrap() {
             let path = icon["src"].as_str().unwrap();
             let response = router

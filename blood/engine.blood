@@ -131,6 +131,21 @@ pub fn Engine.warm_audio(e: Engine) needs { std.sys.Process, std.sys.Net, std.sy
     defer YtdlpBackend.release(move backend)
     backend.warm_audio()
 }
+/// Notes a YouTube link that is being looked up, so that a save chosen from it has less to wait for.
+/// Says which video, for a worker to call `read_ahead` with. None for other links, and for a video
+/// that was started on already.
+pub fn Engine.expect_save(e: Engine, input: str) -> Option<str> needs { std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let source = try { std.url.parse(input.trim())? } catch { _ => return Option.None }
+    let id = youtube_video_id(source)?
+    let backend = e.ytdlp()?
+    defer YtdlpBackend.release(move backend)
+    if backend.expect_save(id) { Option.Some(id) } else { Option.None }
+}
+pub fn Engine.read_ahead(e: Engine, id: str, progress: Progress) needs { Machine } {
+    let backend = e.ytdlp() ?? return
+    defer YtdlpBackend.release(move backend)
+    backend.read_ahead(id, progress)
+}
 /// How many yt-dlp runs have ended with an error so far.
 pub fn Engine.ytdlp_failure_count(e: Engine) -> u64 { e.slot.failure_count() }
 /// Which login source is configured: a browser's name or "file".
