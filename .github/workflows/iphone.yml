@@ -1,0 +1,43 @@
+name: iPhone
+
+# The phone page on a simulated iPhone, used the way a person would.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths: ['web/**', 'crates/pawket-browser/**', 'assets/iphone/**', 'scripts/iphone/**', '.github/workflows/iphone.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    name: Simulated iPhone
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - name: FFmpeg
+        run: brew install --quiet ffmpeg
+      - name: Build Pawket
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood build --lto=full -o .blood/pawket
+      - name: Use it on an iPhone
+        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone"
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iphone
+          path: |
+            ${{ runner.temp }}/iphone
+            !${{ runner.temp }}/iphone/build
+            !${{ runner.temp }}/iphone/pawket
+          if-no-files-found: ignore

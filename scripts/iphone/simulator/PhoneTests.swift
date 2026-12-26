@@ -1,0 +1,255 @@
+// Uses Pawket's phone page the way a person does, on a simulated iPhone: in
+// Safari, on the Home Screen, in Shortcuts and in Photos. `run.sh` starts
+// Pawket, copies the link, and runs these one at a time.
+import XCTest
+
+final class PhoneTests: XCTestCase {
+    private let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    private let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
+    private let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
+    private let photos = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
+    private var shots = 0
+
+    private struct Stuck: Error {}
+
+    override func setUp() {
+        continueAfterFailure = false
+    }
+
+    // MARK: - What people do
+
+    func testSaveVideo() throws {
+        try save("Save video", ends: "Put it in your Photos")
+        XCTAssertTrue(any(safari, "Skip these steps next time").exists, "the shortcut is offered after the first video")
+    }
+
+    func testSaveSong() throws {
+        try save("Save song", ends: "Play your song")
+    }
+
+    /// Run with the phone's text at its largest.
+    func testBigText() throws {
+        try open()
+        shot("big-paste")
+        let paste = safari.webViews.buttons["Paste"]
+        let window = safari.windows.firstMatch.frame
+        note("Paste is \(Int(paste.frame.width)) by \(Int(paste.frame.height)), the window \(Int(window.width)) by \(Int(window.height))")
+        XCTAssertTrue(paste.isHittable, "the main button is on the screen")
+        XCTAssertGreaterThan(paste.frame.height, 70, "the button grew with the text")
+        XCTAssertLessThanOrEqual(paste.frame.maxX, window.maxX, "nothing sticks out")
+        try pasteLink()
+        try need(safari.webViews.buttons["Save song"], "the choice")
+        shot("big-choose")
+    }
+
+    /// The cat on the Home Screen opens a page that still knows this phone.
+    func testHomeScreenIcon() throws {
+        try open()
+        try share()
+        let add = any(safari, "Add to Home Screen")
+        try reveal(add, in: safari)
+        shot("home-share")
+        add.tap()
+        try need(safari.buttons["Add"], "Add")
+        shot("home-add")
+        safari.buttons["Add"].tap()
+        let icon = springboard.icons["Pawket"]
+        try need(icon, "the icon", 20)
+        shot("home-icon")
+        if !icon.isHittable { springboard.swipeLeft() }
+        icon.tap()
+        sleep(6)
+        shot("home-opened")
+        let web = XCUIApplication(bundleIdentifier: "com.apple.webapp")
+        let opened = web.state == .runningForeground ? web : safari
+        note("opened in \(opened === web ? "its own window" : "Safari")")
+        if any(opened, "Connect this phone").exists { return try stuck("the icon forgot this phone") }
+        try need(any(opened, "Paste your link"), "the page behind the icon")
+    }
+
+    /// Get the shortcut as the page says, then share a link to it.
+    func testShortcut() throws {
+        try open()
+        let fold = any(safari, "Add Pawket to your Share button")
+        try reveal(fold, in: safari)
+        fold.tap()
+        let get = safari.webViews.links["Get the shortcut"]
+        try reveal(get, in: safari)
+        shot("shortcut-get")
+        get.tap()
+        try need(safari.buttons["Download"], "the question")
+        shot("shortcut-ask")
+        safari.buttons["Download"].tap()
+        sleep(4)
+
+        files.launch()
+        sleep(4)
+        shot("shortcut-files")
+        let downloads = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Downloads'")).firstMatch
+        if downloads.waitForExistence(timeout: 5) { downloads.tap(); sleep(2) }
+        let file = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Pawket'")).firstMatch
+        try need(file, "the shortcut in Files", 10, in: files)
+        shot("shortcut-downloads")
+        file.tap()
+        sleep(6)
+        shot("shortcut-opened")
+        try need(any(shortcuts, "Set Up Shortcut", "Add Shortcut"), "Shortcuts asking to add it", 20, in: shortcuts)
+        any(shortcuts, "Set Up Shortcut", "Add Shortcut").tap()
+        sleep(2)
+        shot("shortcut-code")
+        let code = shortcuts.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@", [XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue])).firstMatch
+        try need(code, "the box for the code", 10, in: shortcuts)
+        code.tap()
+        code.press(forDuration: 1.2)
+        try need(menu(shortcuts, "Paste"), "Paste", 6, in: shortcuts)
+        menu(shortcuts, "Paste").tap()
+        sleep(1)
+        shot("shortcut-pasted")
+        any(shortcuts, "Add Shortcut", "Done").tap()
+        sleep(3)
+        shot("shortcut-added")
+
+        // Any page with a link will do; this one is the video itself.
+        XCUIDevice.shared.system.open(URL(string: setting("CLIP"))!)
+        sleep(6)
+        try share()
+        let pawket = any(safari, "Pawket")
+        try reveal(pawket, in: safari)
+        shot("share-pawket")
+        pawket.tap()
+        for turn in 0 ..< 40 {
+            for app in [safari, springboard, shortcuts] {
+                for word in ["Video", "Allow", "Always Allow", "Allow Full Access", "Allow Access to All Photos"] where app.buttons[word].exists {
+                    shot("share-\(word.lowercased().replacingOccurrences(of: " ", with: "-"))")
+                    app.buttons[word].tap()
+                }
+            }
+            if turn % 10 == 9 { shot("share-wait") }
+            if any(springboard, "Saved to Photos.").exists { break }
+            sleep(1)
+        }
+        shot("share-end")
+        photos.launch()
+        sleep(5)
+        shot("photos")
+    }
+
+    // MARK: - The page
+
+    private func open() throws {
+        XCUIDevice.shared.system.open(URL(string: setting("LINK"))!)
+        try welcome()
+        try need(any(safari, "Paste your link"), "the page", 40)
+    }
+
+    /// What a new iPhone's Safari shows first.
+    private func welcome() throws {
+        for _ in 0 ..< 3 {
+            guard safari.buttons["Continue"].waitForExistence(timeout: 3) else { return }
+            shot("welcome")
+            safari.buttons["Continue"].tap()
+        }
+    }
+
+    private func pasteLink() throws {
+        let button = safari.webViews.buttons["Paste"]
+        try need(button, "the Paste button")
+        XCTAssertTrue(button.isHittable, "Paste is on the screen without scrolling")
+        button.tap()
+        let bubble = menu(safari, "Paste")
+        try need(bubble, "the small Paste", 8)
+        shot("bubble")
+        bubble.tap()
+    }
+
+    private func save(_ choice: String, ends title: String) throws {
+        try open()
+        shot("paste")
+        try pasteLink()
+        let button = safari.webViews.buttons[choice]
+        try need(button, choice, 30)
+        shot("choose")
+        button.tap()
+        try need(safari.buttons["Download"], "the question", 60)
+        shot("ask")
+        safari.buttons["Download"].tap()
+        try need(any(safari, title), title, 20)
+        sleep(2)
+        shot("find")
+    }
+
+    // MARK: - Safari and the rest of the phone
+
+    private func share() throws {
+        let direct = safari.buttons["ShareButton"]
+        if !direct.waitForExistence(timeout: 3) {
+            let more = any(safari, "More", "MoreMenuButton", "Page Menu")
+            try need(more, "Safari's menu", 5)
+            more.tap()
+            sleep(1)
+            shot("menu")
+        }
+        let button = direct.exists ? direct : any(safari, "Share", "Share…")
+        try need(button, "Share", 5)
+        button.tap()
+        sleep(3)
+    }
+
+    /// By its words or its name, whatever kind of thing it is.
+    private func any(_ app: XCUIApplication, _ words: String...) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@ OR identifier IN %@", words, words)).firstMatch
+    }
+
+    /// The small menu over a text box. The page has a button of the same name.
+    private func menu(_ app: XCUIApplication, _ word: String) -> XCUIElement {
+        let item = app.menuItems[word]
+        if item.waitForExistence(timeout: 4) { return item }
+        let mine = app.webViews.buttons.matching(identifier: word).allElementsBoundByIndex.map(\.frame)
+        for other in app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", word)).allElementsBoundByIndex where !mine.contains(where: { $0.contains(other.frame) }) {
+            return other
+        }
+        return item
+    }
+
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication) throws {
+        for _ in 0 ..< 8 {
+            if element.exists && element.isHittable { return }
+            app.swipeUp(velocity: .slow)
+        }
+        try need(element, "what to scroll to", 2, in: app)
+    }
+
+    // MARK: - Notes for whoever reads the run
+
+    private func setting(_ name: String) -> String {
+        ProcessInfo.processInfo.environment["PAWKET_\(name)"] ?? ""
+    }
+
+    private var folder: URL { URL(fileURLWithPath: setting("SHOTS")) }
+
+    private func shot(_ name: String) {
+        shots += 1
+        let test = self.name.components(separatedBy: "test").last?.trimmingCharacters(in: CharacterSet(charactersIn: "]")) ?? ""
+        let file = folder.appendingPathComponent(String(format: "%@-%02d-%@.png", test, shots, name))
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: file)
+    }
+
+    private func note(_ words: String) {
+        print("NOTE: \(words)")
+    }
+
+    private func need(_ element: XCUIElement, _ what: String, _ seconds: TimeInterval = 15, in app: XCUIApplication? = nil) throws {
+        if element.waitForExistence(timeout: seconds) { return }
+        for (name, app) in [("app", app ?? safari), ("springboard", springboard)] {
+            try? app.debugDescription.write(to: folder.appendingPathComponent("stuck-\(shots)-\(name).txt"), atomically: true, encoding: .utf8)
+        }
+        try stuck("no sign of \(what)")
+    }
+
+    private func stuck(_ why: String) throws {
+        shot("stuck")
+        XCTFail(why)
+        throw Stuck()
+    }
+}
