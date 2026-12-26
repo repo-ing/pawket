@@ -225,7 +225,7 @@ If you used the command-line installer, quit Pawket and run it again with the sa
 
 To keep the source audio track in its existing format, open **More choices**, then pick **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
 
-![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
+![Pasting a link and saving the video, then writing “save this song … to my gym folder”](docs/pawket-demo.gif)
 
 ## New in 0.7.0
 
