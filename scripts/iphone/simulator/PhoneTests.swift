@@ -164,33 +164,38 @@ final class PhoneTests: XCTestCase {
         try lookInPhotos()
     }
 
-    /// Which taps open the section at the bottom of the page.
+    /// Which taps open the section at the bottom of the page. Only looks at
+    /// the screen: asking Safari can take longer than it allows here.
     func testFold() throws {
-        try open()
-        let fold = any(safari, "Add Pawket to your Share button")
-        try need(fold, "the section", 60)
-        still(fold)
-        let isOpen = { self.read().contains { $0.word.contains("Get the shortcut") } }
-        func attempt(_ what: String, _ act: () -> Void) {
-            let before = isOpen()
-            act()
+        XCUIDevice.shared.system.open(URL(string: setting("LINK"))!)
+        let see = { (word: String) in self.read().first { $0.word.contains(word) }?.place }
+        var words: CGPoint?
+        for _ in 0 ..< 60 where words == nil {
             sleep(2)
-            note("\(what): \(before) then \(isOpen())")
+            words = see("Add Pawket")
+            if words == nil, let next = see("Continue") { tap(next) }
+        }
+        guard let words else { return try stuck("the section never showed: \(self.words())") }
+        sleep(10)
+        shot("fold-ready")
+        note("the words are at \(words), screen \(XCUIScreen.main.screenshot().image.size)")
+        func attempt(_ what: String, _ act: () -> Void) {
+            let before = see("Get the shortcut") != nil
+            act()
+            sleep(4)
+            note("\(what): \(before) then \(see("Get the shortcut") != nil)")
             shot("fold-\(what)")
         }
-        note("where: \(fold.frame), can be tapped: \(fold.isHittable), window: \(safari.frame)")
-        let words = read().first { $0.word.contains("Add Pawket") }?.place
-        attempt("element") { fold.tap() }
-        attempt("element again") { fold.tap() }
-        if let words {
-            attempt("words") { tap(words) }
-            attempt("above the words") { tap(CGPoint(x: words.x, y: words.y - 16)) }
-            attempt("arrow") { tap(CGPoint(x: 370, y: words.y)) }
-        }
-        attempt("press") { fold.press(forDuration: 0.15) }
-        attempt("swipe") { safari.swipeUp(velocity: .slow) }
-        attempt("after a swipe") { fold.tap() }
-        attempt("after a swipe again") { fold.tap() }
+        attempt("1 words") { tap(words) }
+        attempt("2 words") { tap(words) }
+        attempt("3 middle") { tap(CGPoint(x: 201, y: words.y)) }
+        attempt("4 middle") { tap(CGPoint(x: 201, y: words.y)) }
+        attempt("5 arrow") { tap(CGPoint(x: 372, y: words.y)) }
+        attempt("6 arrow") { tap(CGPoint(x: 372, y: words.y)) }
+        attempt("7 higher") { tap(CGPoint(x: words.x, y: words.y - 16)) }
+        attempt("8 higher") { tap(CGPoint(x: words.x, y: words.y - 16)) }
+        let fold = any(safari, "Add Pawket to your Share button")
+        attempt("9 element") { if fold.waitForExistence(timeout: 20) { note("element at \(fold.frame)"); fold.tap() } }
     }
 
     private func lookInPhotos() throws {
