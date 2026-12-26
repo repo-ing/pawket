@@ -123,6 +123,8 @@ impl TestServer {
     /// Serves without being allowed: Pawket must never connect here.
     pub async fn forbidden() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The port may have been an earlier test's, which was allowed.
+        crate::fixture::test_origins::forget(listener.local_addr().unwrap().port());
         Self::serve(
             listener,
             Arc::new(|_: &Request| Reply::ok(b"secret".to_vec())),

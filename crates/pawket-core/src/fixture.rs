@@ -66,6 +66,10 @@ pub(crate) mod test_origins {
         PORTS.lock().unwrap().push(port);
     }
 
+    pub(crate) fn forget(port: u16) {
+        PORTS.lock().unwrap().retain(|allowed| *allowed != port);
+    }
+
     pub(crate) fn address_for(url: &Url) -> Option<SocketAddr> {
         let ports = PORTS.lock().unwrap();
         ports
@@ -78,6 +82,16 @@ pub(crate) mod test_origins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_port_is_no_longer_allowed() {
+        // Too low for the system to hand to another test's server.
+        let url = Url::parse("http://127.0.0.1:1023/a").unwrap();
+        test_origins::allow(1023);
+        assert!(test_origins::address_for(&url).is_some());
+        test_origins::forget(1023);
+        assert!(test_origins::address_for(&url).is_none());
+    }
 
     #[test]
     fn names_only_a_plain_http_loopback_origin_with_a_port() {
