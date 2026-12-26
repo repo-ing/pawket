@@ -10,7 +10,6 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
     sync::Mutex,
 };
 
@@ -209,7 +208,7 @@ impl Music {
 
     #[cfg(not(windows))]
     fn script(&self, script: &str, name: &str, files: &[&Path]) -> io::Result<String> {
-        let output = Command::new(&self.osascript)
+        let output = std::process::Command::new(&self.osascript)
             .args(["-e", script, "--", name])
             .args(files)
             .output()
