@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#FAFAF8</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="line">#3D000000</color>
+    <color name="text">#131416</color>
+    <color name="text2">#3D4248</color>
+    <color name="button">#1B1C1F</color>
+    <color name="button_text">#FFFFFF</color>
+    <color name="error">#B3261E</color>
+</resources>
