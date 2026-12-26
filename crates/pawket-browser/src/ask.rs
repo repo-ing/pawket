@@ -39,6 +39,7 @@ impl Kind {
             },
             Kind::Video(height) => Selection {
                 mode: Mode::Video,
+                tuned: next.tuned || height.is_some(),
                 height: height.or(next.height),
                 ..next
             },

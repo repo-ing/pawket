@@ -104,6 +104,8 @@ pub struct Choice {
 pub struct Entry {
     pub choice: Choice,
     pub item: Option<u32>,
+    /// It is made to play everywhere by re-encoding it, which takes a while.
+    pub slow: bool,
 }
 
 /// What the person has picked. Kept across links, so someone who wants
@@ -111,6 +113,9 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub mode: Mode,
+    /// The person chose how videos should be. Until then a video is saved
+    /// the easy way: one that plays everywhere.
+    pub tuned: bool,
     pub height: Option<u32>,
     pub sound: bool,
     pub compatible: bool,
@@ -124,6 +129,7 @@ impl Default for Selection {
     fn default() -> Self {
         Self {
             mode: Mode::Video,
+            tuned: false,
             height: None,
             sound: true,
             compatible: false,
@@ -193,6 +199,43 @@ fn video_at(entries: &[Entry], height: Option<u32>) -> impl Iterator<Item = &Cho
     of_mode(entries, Mode::Video).filter(move |c| c.height == height)
 }
 
+/// Tallest video that is re-encoded without being asked for: 4K would take
+/// far too long.
+const EASY_HEIGHT: u32 = 1080;
+/// A ready-made video this tall is good enough not to re-encode a bigger one.
+const GOOD_HEIGHT: u32 = 720;
+
+/// The video to save for someone who only said "video": with sound, playing
+/// on any device, and as sharp as that gets without a long wait.
+fn easy_video(entries: &[Entry], item: Option<u32>) -> Option<usize> {
+    let of_item = || {
+        entries
+            .iter()
+            .enumerate()
+            .filter(move |(_, e)| e.item == item && e.choice.mode == Mode::Video)
+    };
+    let has_sound = of_item().any(|(_, e)| e.choice.sound);
+    // The first of the tallest, because the engine lists its best first.
+    let tallest = |slow: bool| {
+        of_item()
+            .filter(|(_, e)| e.choice.sound == has_sound && e.choice.compatible && e.slow == slow)
+            .filter(|(_, e)| !slow || e.choice.height.is_none_or(|h| h <= EASY_HEIGHT))
+            .rev()
+            .max_by_key(|(_, e)| e.choice.height)
+    };
+    let (ready, slow) = (tallest(false), tallest(true));
+    let is_good = |found: &(usize, &Entry)| {
+        let height = found.1.choice.height;
+        height.is_none_or(|h| h >= GOOD_HEIGHT)
+            || slow.is_none_or(|(_, other)| other.choice.height <= height)
+    };
+    ready
+        .filter(is_good)
+        .or(slow)
+        .or_else(|| of_item().find(|(_, e)| e.choice.sound == has_sound))
+        .map(|(index, _)| index)
+}
+
 /// The nearest valid selection to `wanted`: each control keeps its value
 /// when some format still has it, and otherwise takes the first available.
 pub fn normalize(wanted: &Selection, entries: &[Entry]) -> Selection {
@@ -206,6 +249,15 @@ pub fn normalize(wanted: &Selection, entries: &[Entry]) -> Selection {
         mode,
         ..wanted.clone()
     };
+    if !wanted.tuned {
+        let item = entries.iter().find(|e| e.choice.mode == Mode::Video);
+        if let Some(index) = item.and_then(|first| easy_video(entries, first.item)) {
+            let choice = &entries[index].choice;
+            selection.height = choice.height;
+            selection.sound = choice.sound;
+            selection.compatible = choice.compatible;
+        }
+    }
     let heights = heights(entries);
     if !heights.contains(&selection.height) {
         selection.height = heights.first().copied().flatten();
@@ -270,6 +322,11 @@ fn matches(selection: &Selection, choice: &Choice) -> bool {
 /// single-item source). Items without that exact choice fall back to their
 /// best format of the same kind, then to their best format of any kind.
 pub fn pick(selection: &Selection, entries: &[Entry], item: Option<u32>) -> Option<usize> {
+    if selection.mode == Mode::Video && !selection.tuned {
+        if let Some(index) = easy_video(entries, item) {
+            return Some(index);
+        }
+    }
     let in_item = || {
         entries
             .iter()
@@ -281,6 +338,76 @@ pub fn pick(selection: &Selection, entries: &[Entry], item: Option<u32>) -> Opti
         .or_else(|| in_item().find(|(_, e)| e.choice.mode == selection.mode))
         .or_else(|| in_item().next())
         .map(|(index, _)| index)
+}
+
+/// One of the big buttons under a link's title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Easy {
+    pub mode: Mode,
+    /// "Save video", "Save 12 songs".
+    pub label: String,
+}
+
+/// The big buttons that make sense for a link. Each one saves everything
+/// that is ticked; only what a link really has gets a button.
+pub fn easy_saves(entries: &[Entry], checked: &[u32]) -> Vec<Easy> {
+    let items = items(entries);
+    let files: Vec<Option<u32>> = if items.is_empty() {
+        vec![None]
+    } else {
+        items.iter().copied().map(Some).collect()
+    };
+    let has = |item: Option<u32>, mode: Mode| {
+        entries
+            .iter()
+            .any(|e| e.item == item && e.choice.mode == mode)
+    };
+    let main = |item: Option<u32>| {
+        [Mode::Video, Mode::Image, Mode::Audio]
+            .into_iter()
+            .find(|mode| has(item, *mode))
+    };
+    let Some(first) = main(files[0]) else {
+        return Vec::new();
+    };
+    let count = (files.len() > 1).then(|| items.iter().filter(|i| checked.contains(i)).count());
+    let label = |one: &str| match count {
+        None => format!("Save {one}"),
+        Some(0) => format!("Save {one}s"),
+        Some(1) => format!("Save 1 {one}"),
+        Some(n) => format!("Save {n} {one}s"),
+    };
+    let word = |mode: Mode| match mode {
+        Mode::Video => "video",
+        Mode::Audio => "song",
+        Mode::Image => "photo",
+    };
+    // A post with photos and videos is one set of files.
+    if files.iter().any(|item| main(*item) != Some(first)) {
+        return vec![Easy {
+            mode: Mode::Video,
+            label: label("file"),
+        }];
+    }
+    let mut buttons = vec![Easy {
+        mode: first,
+        label: label(word(first)),
+    }];
+    if first == Mode::Video && files.iter().all(|item| has(*item, Mode::Audio)) {
+        buttons.push(Easy {
+            mode: Mode::Audio,
+            label: label(word(Mode::Audio)),
+        });
+    }
+    buttons
+}
+
+/// What a big button saves: always the same, whatever was picked before.
+pub fn easy_selection(mode: Mode) -> Selection {
+    Selection {
+        mode,
+        ..Selection::default()
+    }
 }
 
 /// One control the person changed.
@@ -330,6 +457,16 @@ pub fn parse_change(name: &str, value: &str, checked: bool) -> Option<Change> {
     }
 }
 
+/// The selection a change starts from: what the controls show, except that
+/// "plays everywhere" counts only when the person asked for it. At 1080p it
+/// comes for free; at 4K it means a long wait.
+pub fn shown(selection: &Selection, entries: &[Entry]) -> Selection {
+    Selection {
+        compatible: selection.tuned && selection.compatible,
+        ..normalize(selection, entries)
+    }
+}
+
 /// Apply a change to the current selection and checked items.
 pub fn apply(
     selection: &Selection,
@@ -337,7 +474,11 @@ pub fn apply(
     all_items: &[u32],
     change: Change,
 ) -> (Selection, Vec<u32>) {
-    let next = selection.clone();
+    let mut next = selection.clone();
+    next.tuned |= matches!(
+        change,
+        Change::Height(_) | Change::Sound(_) | Change::Compatible(_)
+    );
     let selection = match change {
         Change::Mode(mode) => Selection { mode, ..next },
         Change::Height(height) => Selection { height, ..next },
@@ -390,6 +531,14 @@ mod tests {
                 ..Choice::default()
             },
             item: None,
+            slow: false,
+        }
+    }
+
+    fn slow(entry: Entry) -> Entry {
+        Entry {
+            slow: true,
+            ..entry
         }
     }
 
@@ -403,6 +552,7 @@ mod tests {
                 ..Choice::default()
             },
             item: None,
+            slow: false,
         }
     }
 
@@ -411,7 +561,7 @@ mod tests {
         vec![
             video(Some(2160), true, false),
             video(Some(2160), false, false),
-            video(Some(2160), true, true),
+            slow(video(Some(2160), true, true)),
             video(Some(1080), true, true),
             video(Some(1080), false, true),
             audio(AudioKind::Original, None),
@@ -444,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_the_best_video_with_sound_without_re_encoding() {
+    fn defaults_to_a_video_that_plays_everywhere_without_a_wait() {
         let entries = youtube();
         let selection = normalize(&Selection::default(), &entries);
         assert_eq!(
@@ -454,17 +604,134 @@ mod tests {
                 selection.sound,
                 selection.compatible
             ),
-            (Mode::Video, Some(2160), true, false)
+            (Mode::Video, Some(1080), true, true)
         );
-        assert_eq!(pick(&selection, &entries, None), Some(0));
-        assert!(can_change_sound(&selection, &entries));
-        assert!(can_change_compatible(&selection, &entries));
+        assert_eq!(pick(&selection, &entries, None), Some(3));
+        // Asking for 4K gets the 4K there is, not an hour of re-encoding.
+        let (asked, _) = apply(
+            &shown(&Selection::default(), &entries),
+            &[],
+            &[],
+            Change::Height(Some(2160)),
+        );
+        let at_4k = normalize(&asked, &entries);
+        assert!(!at_4k.compatible);
+        assert_eq!(pick(&at_4k, &entries, None), Some(0));
+        assert!(can_change_sound(&at_4k, &entries));
+        assert!(can_change_compatible(&at_4k, &entries));
+        // Passing through 1080p on the way doesn't change that.
+        let (at_1080, _) = apply(
+            &shown(&asked, &entries),
+            &[],
+            &[],
+            Change::Height(Some(1080)),
+        );
+        let (back, _) = apply(
+            &shown(&at_1080, &entries),
+            &[],
+            &[],
+            Change::Height(Some(2160)),
+        );
+        assert_eq!(pick(&normalize(&back, &entries), &entries, None), Some(0));
+        // Asked for by name, it stays.
+        let (wanted, _) = apply(&shown(&back, &entries), &[], &[], Change::Compatible(true));
+        assert_eq!(pick(&normalize(&wanted, &entries), &entries, None), Some(2));
+    }
+
+    #[test]
+    fn the_easy_video_plays_everywhere_and_re_encodes_only_when_it_must() {
+        let easy = |entries: &[Entry]| {
+            let picked = pick(&easy_selection(Mode::Video), entries, None);
+            // The controls under "More choices" show the same one.
+            let shown = normalize(&Selection::default(), entries);
+            assert_eq!(pick(&shown, entries, None), picked);
+            picked
+        };
+        // A vertical H.264 video is taller than 1080 and fine as it is.
+        assert_eq!(
+            easy(&[video(Some(1920), true, true), video(Some(1280), true, true)]),
+            Some(0)
+        );
+        // No H.264 at all: re-encode, but not in 4K.
+        let vp9 = [
+            video(Some(2160), true, false),
+            slow(video(Some(2160), true, true)),
+            video(Some(1080), true, false),
+            slow(video(Some(1080), true, true)),
+        ];
+        assert_eq!(easy(&vp9), Some(3));
+        // H.264 only as a tiny version: a re-encoded big one is better.
+        let tiny = [
+            video(Some(1080), true, false),
+            slow(video(Some(1080), true, true)),
+            video(Some(360), true, true),
+        ];
+        assert_eq!(easy(&tiny), Some(1));
+        assert_eq!(easy(&tiny[2..]), Some(0));
+        // A plain WebM, and a plain MP4 nobody described.
+        let webm = [video(None, true, false), slow(video(None, true, true))];
+        assert_eq!(easy(&webm), Some(1));
+        assert_eq!(
+            easy(&[video(None, true, false), video(None, false, false)]),
+            Some(0)
+        );
+        // Only 4K, or no sound: still something to save.
+        assert_eq!(easy(&vp9[..2]), Some(0));
+        assert_eq!(easy(&[video(Some(720), false, true)]), Some(0));
+    }
+
+    #[test]
+    fn big_buttons_offer_only_what_a_link_has() {
+        let labels = |entries: &[Entry], checked: &[u32]| -> Vec<String> {
+            easy_saves(entries, checked)
+                .into_iter()
+                .map(|button| button.label)
+                .collect()
+        };
+        let photo = Entry {
+            choice: Choice {
+                mode: Mode::Image,
+                ..Choice::default()
+            },
+            item: None,
+            slow: false,
+        };
+        let of = |entry: Entry, item| Entry {
+            item: Some(item),
+            ..entry
+        };
+        let clip = || video(Some(720), true, true);
+        let song = || audio(AudioKind::Mp3, Some(192));
+        assert_eq!(labels(&youtube(), &[]), ["Save video", "Save song"]);
+        assert_eq!(labels(&[song()], &[]), ["Save song"]);
+        assert_eq!(labels(&[clip()], &[]), ["Save video"]);
+        assert_eq!(labels(std::slice::from_ref(&photo), &[]), ["Save photo"]);
+        assert!(labels(&[], &[]).is_empty());
+        let list = [of(clip(), 1), of(song(), 1), of(clip(), 2), of(song(), 2)];
+        assert_eq!(labels(&list, &[1, 2]), ["Save 2 videos", "Save 2 songs"]);
+        assert_eq!(labels(&list, &[2]), ["Save 1 video", "Save 1 song"]);
+        assert_eq!(labels(&list, &[]), ["Save videos", "Save songs"]);
+        let mixed = [of(clip(), 1), of(song(), 1), of(photo.clone(), 2)];
+        assert_eq!(labels(&mixed, &[1, 2]), ["Save 2 files"]);
+        // One button takes the photo as it is and the video that plays.
+        let all = easy_selection(easy_saves(&mixed, &[1, 2])[0].mode);
+        assert_eq!(pick(&all, &mixed, Some(1)), Some(0));
+        assert_eq!(pick(&all, &mixed, Some(2)), Some(2));
+        let photos = [of(photo.clone(), 1), of(photo, 2)];
+        assert_eq!(labels(&photos, &[1, 2]), ["Save 2 photos"]);
     }
 
     #[test]
     fn switching_quality_keeps_choices_that_still_exist() {
         let entries = youtube();
-        let at_4k = normalize(&Selection::default(), &entries);
+        let at_4k = normalize(
+            &Selection {
+                tuned: true,
+                height: Some(2160),
+                ..Selection::default()
+            },
+            &entries,
+        );
         let at_1080 = normalize(
             &Selection {
                 height: Some(1080),
@@ -539,6 +806,7 @@ mod tests {
                 ..Choice::default()
             },
             item: None,
+            slow: false,
         }];
         let selection = normalize(&Selection::default(), &photo);
         assert_eq!(selection.mode, Mode::Image);
@@ -607,6 +875,7 @@ mod tests {
                         ..Choice::default()
                     },
                     item: None,
+                    slow: false,
                 },
                 3,
             ),

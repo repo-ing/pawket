@@ -21,7 +21,7 @@ Both installers check the download against the release's `SHA256SUMS` before ins
 
 **Homebrew** (macOS and Linux) installs FFmpeg and yt-dlp with it: `brew install repo-ing/tap/pawket`. **Scoop** (Windows) does the same: `scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawket.json`.
 
-Pawket opens at **http://127.0.0.1:3987**. Paste a link, press **Find**, pick Video or Audio, and press **Save**. Keep the terminal open while you use it.
+Pawket opens at **http://127.0.0.1:3987**. Paste a link, then press **Save video** or **Save song**. Keep the terminal open while you use it.
 
 On its own Pawket saves X posts, direct file links and media on ordinary web pages. The Windows installer and the Apple silicon Mac app include the media tools. For the CLI and other platform ZIPs, install [FFmpeg](https://ffmpeg.org/) for HLS links (`.m3u8`), SoundCloud tracks and the audio formats, and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as well for YouTube, TikTok, Vimeo and playlists. Pawket finds them on your PATH by itself (`--no-detect` turns that off).
 
@@ -60,11 +60,12 @@ The X adapter (`crates/pawket-core/src/x/`) reads the post through X's public em
 
 - **Recent.** The website lists your last downloads. Click one to look the link up again. **Clear** empties the list. The list lives in `history.json` in the engine's transfer folder and stores titles and links only.
 - **Several files at once.** When an X post has several photos or videos, or a link is a playlist, Pawket shows a checklist. Tick what you want and Save applies your chosen format to each.
-- **Folders.** Type a name next to your save folder and the files go into that folder inside it. The website lists your folders under **Folders**, where **Open** shows one on your computer.
+- **Play and Show me.** When a save is done, **Play** opens the file in your usual player and **Show me** opens the folder it is in.
+- **Folders.** Under **More choices**, type a name in **Put it in a folder** and the files go into that folder inside your Pawket folder. The website lists your folders under **Folders**, where **Open** shows one on your computer.
 - **Write it out.** Paste a whole sentence instead of a link: “save this playlist example.com/mix to my gym folder”. When it says both save and which folder, Pawket starts right away: songs and playlists as MP3, unless you say something else, such as “as wav”, “this video playlist” or “in 720p”. Anything less clear only fills in the link and the folder, and you press Save. Links shared or dropped onto the page never start a save.
 - **Apple Music.** **Add to Apple Music** puts a folder's songs into a playlist with the same name, only when you press it. Press it again later and only new songs are added. The first time, macOS asks whether Pawket may control Music. For your iPhone, turn on **Sync Library** in Music (needs an Apple Music or iTunes Match subscription), or sync the playlist with a cable.
 - **Right-click.** With the extension installed, right-click any page, link, video or image and choose **Save with Pawket**. A small Pawket window opens with the link already looked up.
-- **Background downloads with progress.** **Save file** hands the download to the engine and shows a progress bar under the link bar. You can look up another link, or close the page or popup, while it runs. Desktop saves go to your Pawket folder even if you close the page and leave the engine running. The Chrome extension uses browser Downloads. Up to three downloads run at once; the rest wait their turn.
+- **Background downloads with progress.** Saving hands the download to the engine and shows a progress bar under the buttons. You can look up another link, or close the page or popup, while it runs. Desktop saves go to your Pawket folder even if you close the page and leave the engine running. The Chrome extension uses browser Downloads. Up to three downloads run at once; the rest wait their turn.
 
 ### Saving without typing
 
@@ -149,7 +150,9 @@ The executable serves its embedded browser interface from any working directory.
 
 Set `PAWKET_FFMPEG` to the path of a local FFmpeg executable, or pass `--ffmpeg /path/to/ffmpeg`. It needs the `fd` protocol and the `libmp3lame`, `libx264`, `aac`, `flac` and `pcm_s16le` encoders; `libopus` adds Opus. The setting applies to the website, extension, CLI, MCP, and HTTP API.
 
-The website shows a simple picker: **Video** or **Audio**, then the quality. Video comes with or without **Sound**, and **Plays everywhere** converts it to H.264/AAC MP4 when the original isn't already. Audio comes as the original track, **MP3** at 320, 192 or 128 kbps, **WAV**, **FLAC** or **Opus**. Every format also carries a `choice` object (`mode`, `height`, `sound`, `compatible`, `audio`, `kbps`) so other clients can build the same picker.
+The website shows two buttons. **Save video** saves the best version that plays on any device: H.264 with AAC sound, usually 1080p or less, because sites rarely offer more in that format. **Save song** makes a 192 kbps MP3. Photos get **Save photo**.
+
+**More choices** has the rest: **Video** or **Audio**, then the quality. Video comes with or without **Sound**, and **Plays everywhere** converts it to H.264/AAC MP4 when the original isn't already. Audio comes as the original track, **MP3** at 320, 192 or 128 kbps, **WAV**, **FLAC** or **Opus**. Every format also carries a `choice` object (`mode`, `height`, `sound`, `compatible`, `audio`, `kbps`) so other clients can build the same picker.
 
 For direct files and X posts the CLI and MCP IDs are `original-as-mp3` (192 kbps), `original-as-mp3-320`, `original-as-mp3-128`, `original-as-wav`, `original-as-flac`, `original-as-opus`, `original-muted` and `original-as-mp4`. When a source has unknown audio status, audio conversions can fail if the file has no audio track. FFmpeg receives local, already downloaded file descriptors.
 
@@ -183,7 +186,7 @@ pawket serve --ffmpeg /opt/homebrew/bin/ffmpeg --yt-dlp /opt/homebrew/bin/yt-dlp
 ```
 
 - **Choices:** every video quality comes with sound, without sound (`-mute`) and, where the site has no H.264 at that height, re-encoded so it plays everywhere (`-h264`, slower). Audio comes as the original track (`ytdlp-audio-<ext>`), MP3 at 320/192/128 kbps (`ytdlp-mp3-320`, `ytdlp-mp3`, `ytdlp-mp3-128`), `ytdlp-wav`, `ytdlp-flac` and `ytdlp-opus` (when FFmpeg has libopus). Pawket's own FFmpeg step does every conversion. Direct files and X posts get the same audio choices plus `-muted`.
-- **Playlists and channels** list their first 200 entries as numbered items with the same video and audio choices. The web page shows them as a checklist; Save applies the chosen format to every ticked entry.
+- **Playlists and channels** list their first 200 entries as numbered items with the same video and audio choices, plus the best version that is already H.264 (`ytdlp-item-<n>-everywhere`), which **Save video** uses. The web page shows them as a checklist; Save applies the chosen format to every ticked entry.
 - **Order:** X posts, HLS links and SoundCloud tracks use the built-in readers first (yt-dlp only if they fail). Other links go to yt-dlp first. When only yt-dlp's generic page scan matches, Pawket's own direct-file and HTML result is used if it finds anything, which keeps exact bytes.
 - **Same limits:** every connection yt-dlp makes (redirects, embedded players, stream segments) goes through a loopback proxy inside Pawket that only allows HTTPS on port 443 to public addresses, resolved and pinned per connection. yt-dlp is limited to its native downloaders so no external tool fetches around the proxy. Existing files are preserved. yt-dlp runs with `--ignore-config --no-plugin-dirs` and without `PYTHON*` variables, so local config can't add cookies, `--exec`, plugins or output paths (this needs a yt-dlp recent enough to have `--no-plugin-dirs`). Public YouTube audio shortcuts can reuse one extractor. Pawket loads its own embedded worker code from a private temporary directory for that process. Concurrent saves and signed-in sessions use separate processes.
 - **Signed-in media:** add `--cookies-from-browser chrome` (or `firefox`, `safari`, `brave`, `edge`, `chromium`, `opera`, `vivaldi`, `whale`, optionally `:PROFILE`) to use that browser's logins, or `--cookies cookies.txt` for a Netscape-format cookies file. This covers private and members-only videos, age-restricted videos, and sites that block logged-out visitors, such as Reddit and Instagram. On macOS, Chromium browsers ask for Keychain access the first time; Safari needs Full Disk Access for the app running Pawket. Your logins then apply to every link Pawket opens, so only paste links you trust.
@@ -208,11 +211,11 @@ The repository includes a ready-to-load `extension` directory with the compiled 
 1. Start `pawket serve` on the default port, 3987.
 2. Open `chrome://extensions`, enable Developer mode, and choose **Load unpacked**.
 3. Select this project's `extension` folder.
-4. On the local Pawket website, click the **Ready** button at the top right, then **Copy code**.
+4. On the local Pawket website, open **More** at the bottom, then **Chrome extension**, press **Show pairing code** and then **Copy code**.
 5. Open the extension, open **Connection**, and save that pairing code.
 6. Open an X post (or another supported page) and click the Pawket icon. The current tab URL is filled in. Inspect, choose a file, and save.
 
-The pairing code changes when the native engine restarts. Reload the local Pawket page, copy its new code from **Connection**, and pair the extension again. When updating, also reload the updated extension at `chrome://extensions`. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. **Alt+Shift+P** opens it on the current tab. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. If the engine itself restarts, unfinished jobs are remembered as **Interrupted** and await an explicit **Retry**. See [Cancel, retry and restart](#cancel-retry-and-restart).
+The pairing code changes when the native engine restarts. Reload the local Pawket page, copy its new code from the same place, and pair the extension again. When updating, also reload the updated extension at `chrome://extensions`. The extension accepts only `http://127.0.0.1:3987` or `http://localhost:3987`; these match its host permissions. It requests `activeTab`, `downloads` and `contextMenus` (for the right-click item), and does not run a content script over every page. **Alt+Shift+P** opens it on the current tab. You can close the popup while a download runs; the engine finishes it, and the popup hands the file to Chrome the next time you open it. If the engine itself restarts, unfinished jobs are remembered as **Interrupted** and await an explicit **Retry**. See [Cancel, retry and restart](#cancel-retry-and-restart).
 
 ## Agent MCP
 

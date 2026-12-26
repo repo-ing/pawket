@@ -118,6 +118,8 @@ pub struct JobView {
     @std.Json(omit_empty) pub error: Option<JobError> = Option.None,
     @std.Json(omit_empty) pub note: Option<str> = Option.None,
     pub delivered: bool,
+    /// The finished file is in the person's folder, so it can be played and shown from here.
+    pub openable: bool,
     pub cancellable: bool,
     pub retryable: bool,
 }
@@ -607,6 +609,15 @@ pub fn JobStore.claim_delivery(s: JobStore, id: str) -> bool needs { std.sys.Fs 
     }
 }
 
+/// Where a finished job's file went in the person's folder.
+pub fn JobStore.saved_path(s: JobStore, id: str) -> str fails { StoreError } {
+    s.state.with_try { state =>
+        let .Some(i) = state.find(id) else { fail StoreError.Missing }
+        if !(state.records[i].status is .Done) { fail StoreError.Inactive }
+        state.records[i].local_path.clone() ?? fail StoreError.Inactive
+    }
+}
+
 pub fn JobStore.expire_prepared(s: JobStore, ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     s.state.with_try { state =>
         let records = state.records.clone()
@@ -656,6 +667,7 @@ priv fn JobsState.view_of_job(state: JobsState, job: JobRecord) -> JobView {
         error: job.error.clone(),
         note: job.note.clone(),
         delivered: job.delivered,
+        openable: job.status is .Done && job.local_path is .Some(_),
         cancellable: active && !state.shutting_down,
         retryable: job.status.retryable() && !state.shutting_down,
     }
@@ -1192,7 +1204,7 @@ test "what clients see is written like the Rust version" {
         let store = JobStore.memory()
         defer JobStore.close(move store)
         JobRun.release(store.enqueue("one", "Clip", Option.None, "web", jobs_test_spec())?)
-        assert std.json.encode(store.list()) == "[{\"id\":\"one\",\"title\":\"Clip\",\"source_url\":\"https://example.com/watch\",\"client\":\"web\",\"status\":\"queued\",\"bytes_done\":0,\"bytes_total\":null,\"delivered\":false,\"cancellable\":true,\"retryable\":false}]"
+        assert std.json.encode(store.list()) == "[{\"id\":\"one\",\"title\":\"Clip\",\"source_url\":\"https://example.com/watch\",\"client\":\"web\",\"status\":\"queued\",\"bytes_done\":0,\"bytes_total\":null,\"delivered\":false,\"openable\":false,\"cancellable\":true,\"retryable\":false}]"
         let disk = store.state.with { state => std.json.encode(state.records) }
         assert disk.contains("\"label\":null,\"client\":\"web\",\"status\":\"queued\",\"spec\":{\"source_url\":")
         assert disk.contains(",\"save_to_folder\":false},\"attempt\":1,\"filename\":null,\"local_path\":null,\"error\":null,\"delivered\":false,\"updated_at\":")

@@ -1,5 +1,6 @@
 mod alerts;
 mod arrivals;
+mod easy;
 mod folders;
 mod picker_view;
 
@@ -13,7 +14,8 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
     AbortController, Document, Element, Event, HtmlAnchorElement, HtmlButtonElement,
-    HtmlInputElement, Request, RequestInit, RequestMode, Response, Url,
+    HtmlInputElement, Request, RequestInit, RequestMode, Response, ScrollIntoViewOptions,
+    ScrollLogicalPosition, Url,
 };
 
 const CONNECTION_KEY: &str = "pawket.connection.v1";
@@ -65,6 +67,11 @@ struct State {
     watched_jobs: Vec<String>,
     /// Everything started since the queue was last empty, for "12 of 48".
     batch: Vec<String>,
+    /// What to say once everything being saved is done; `None` while the
+    /// status line is about something else.
+    after_saving: Option<String>,
+    /// Bring the Downloads list into view the next time it is drawn.
+    show_jobs: bool,
     /// The folder a sentence named, where the page has no folder box.
     folder: Option<String>,
     /// The folder whose songs are being added to Apple Music.
@@ -137,6 +144,9 @@ struct Job {
     #[serde(default)]
     note: Option<String>,
     delivered: bool,
+    /// The file is in a folder on this computer and can be opened from here.
+    #[serde(default)]
+    openable: bool,
     /// The folder inside the Pawket folder it was saved into.
     #[serde(default)]
     folder: Option<String>,
@@ -241,6 +251,8 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
         job_actions: Vec::new(),
         watched_jobs: Vec::new(),
         batch: Vec::new(),
+        after_saving: None,
+        show_jobs: false,
         folder: None,
         adding_music: None,
     }));
@@ -267,30 +279,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
     arrivals::bind(&state)?;
     alerts::bind()?;
     folders::bind(&state)?;
-
-    if surface == Surface::Web {
-        bind("quick-mp3", "click", {
-            let state = state.clone();
-            move |_| {
-                if state.borrow().busy {
-                    return;
-                }
-                let Ok(field) = input("url-input") else {
-                    return;
-                };
-                let source = take_ask(&state, &field)
-                    .map_or_else(|| field.value().trim().to_owned(), |ask| ask.link);
-                if let Err(message) = valid_source(&source) {
-                    status(&message, "error");
-                    return;
-                }
-                let state = state.clone();
-                spawn_local(
-                    async move { start_jobs(state, source, vec!["quick-mp3".into()]).await },
-                );
-            }
-        })?;
-    }
+    easy::bind(&state)?;
 
     bind("inspect-form", "submit", {
         let state = state.clone();
@@ -317,8 +306,12 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 let Ok(window) = window() else { return };
                 match JsFuture::from(window.navigator().clipboard().read_text()).await {
                     Ok(value) => {
+                        let text = value.as_string().unwrap_or_default();
+                        if arrivals::take_pasted(&state, &text) {
+                            return;
+                        }
                         if let Ok(field) = input("url-input") {
-                            field.set_value(value.as_string().unwrap_or_default().trim());
+                            field.set_value(text.trim());
                             clear_result(&state);
                             status("", "idle");
                             let _ = field.focus();
@@ -343,7 +336,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 let state = state.borrow();
                 state.media.as_ref().map(|media| {
                     let entries = picker_view::entries(media);
-                    let current = picker::normalize(&state.selection, &entries);
+                    let current = picker::shown(&state.selection, &entries);
                     let all = picker::items(&entries);
                     picker::apply(&current, &state.checked, &all, change)
                 })
@@ -401,7 +394,7 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 let Some(action) = button.get_attribute("data-job-action") else {
                     return;
                 };
-                if !matches!(action.as_str(), "cancel" | "retry")
+                if !matches!(action.as_str(), "cancel" | "retry" | "play" | "show")
                     || id.is_empty()
                     || !id
                         .bytes()
@@ -411,7 +404,13 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 }
                 event.prevent_default();
                 let state = state.clone();
-                spawn_local(async move { change_job(state, id, action).await });
+                spawn_local(async move {
+                    if matches!(action.as_str(), "play" | "show") {
+                        open_saved(state, &id, &action).await;
+                    } else {
+                        change_job(state, id, action).await;
+                    }
+                });
             }
         })?;
     }
@@ -464,6 +463,10 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                 .map(|panel| panel.has_attribute("hidden"))
                 .unwrap_or(true);
             show_connection(&state, is_hidden);
+            if state.borrow().surface == Surface::Web {
+                let label = if is_hidden { "Hide" } else { "Show" };
+                set_button_text("connection-toggle", &format!("{label} pairing code"));
+            }
             if is_hidden {
                 if let Ok(field) = input("pairing-token") {
                     field.set_value(&state.borrow().connection.token);
@@ -535,10 +538,15 @@ pub fn start(surface: &str, current_url: &str, auto_inspect: bool) -> Result<(),
                     }
                     let Ok(window) = window() else { return };
                     match JsFuture::from(window.navigator().clipboard().write_text(&token)).await {
-                        Ok(_) => status(
-                            "Code copied. Paste it into the extension, under Connection.",
-                            "success",
-                        ),
+                        Ok(_) => {
+                            // Said on the button too: the status line is far
+                            // up the page from here.
+                            set_button_text("copy-token", "Copied");
+                            status(
+                                "Code copied. Paste it into the extension, under Connection.",
+                                "success",
+                            );
+                        }
                         Err(_) => status(
                             "Your browser blocked the copy. Select the code and copy it yourself.",
                             "error",
@@ -609,7 +617,7 @@ async fn inspect(state: Shared) {
     }
     clear_result(&state);
     let (connection, revision) = begin_request(&state);
-    busy(true, "Inspecting…");
+    busy(true, "Looking…");
     status("Looking for files…", "busy");
     let body = serde_json::json!({ "url": source });
     let result = request_json(&connection, "/v1/inspect", Some(body), 45_000).await;
@@ -688,6 +696,7 @@ fn take_ask(state: &Shared, field: &HtmlInputElement) -> Option<ask::Ask> {
             state.borrow_mut().folder = folder.clone().filter(|name| !name.is_empty());
         }
     }
+    easy::show_place(state);
     Some(asked)
 }
 
@@ -768,7 +777,7 @@ async fn save_file(state: Shared) {
         );
         return;
     };
-    start_jobs(state, source, format_ids).await;
+    start_jobs(state, source, format_ids, "save-button").await;
 }
 
 /// "MP3 files", "videos" or just "files": what a set about to be saved is.
@@ -798,8 +807,9 @@ fn kind_of_files(state: &Shared, format_ids: &[String]) -> String {
 }
 
 /// Ask the engine to download each format in the background, then follow
-/// their progress. The engine keeps going if this window closes.
-async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
+/// their progress. The engine keeps going if this window closes. `button` is
+/// the one that asked, which counts along and keeps the keyboard's place.
+async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>, button: &'static str) {
     state.borrow_mut().jobs_revision += 1;
     let surface = state.borrow().surface;
     let folder = chosen_folder(&state);
@@ -813,7 +823,7 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
         if format_ids.len() > 1 {
             // On the button, so screen readers don't hear every number.
             let label = format!("Adding {} of {}…", started + 1, format_ids.len());
-            set_button_text("save-button", &label);
+            set_button_text(button, &label);
         }
         let mut body = serde_json::json!({
             "url": source,
@@ -865,15 +875,19 @@ async fn start_jobs(state: Shared, source: String, format_ids: Vec<String>) {
                 .map(|folder| format!(" to “{folder}”"))
                 .unwrap_or_default();
             let mut message = format!("Saving{files}{place}. You can close this window.");
-            if let Some(shortened) = only_part_of_playlist(&state) {
+            let shortened = only_part_of_playlist(&state).unwrap_or_default();
+            if !shortened.is_empty() {
                 message = format!("{message} {shortened}");
             }
             status(&message, "success");
+            let mut state = state.borrow_mut();
+            state.after_saving = Some(shortened);
+            state.show_jobs = true;
         }
     }
     // Restore the Save button's label and any switches that stay locked.
     let _ = show_media(&state);
-    refocus("save-button");
+    refocus(button);
     watch_jobs(state);
 }
 
@@ -889,6 +903,33 @@ fn folder_of(answer: &serde_json::Value, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Take "Saving…" down once nothing is being saved: the list says the rest.
+fn finish_saving_note(state: &Shared) {
+    let note = {
+        let mut state = state.borrow_mut();
+        if !state.watched_jobs.is_empty() {
+            return;
+        }
+        state.after_saving.take()
+    };
+    let is_saving = element("status")
+        .ok()
+        .and_then(|line| line.text_content())
+        .is_some_and(|text| text.starts_with("Saving"));
+    if let Some(note) = note.filter(|_| is_saving) {
+        status(&note, if note.is_empty() { "idle" } else { "success" });
+    }
+}
+
+/// Scroll just far enough to see the Downloads list, if at all.
+fn bring_jobs_into_view() {
+    if let Ok(jobs) = element("jobs") {
+        let options = ScrollIntoViewOptions::new();
+        options.set_block(ScrollLogicalPosition::Nearest);
+        jobs.scroll_into_view_with_scroll_into_view_options(&options);
+    }
+}
+
 /// Put the keyboard back on `id` when locking a control dropped it. Someone
 /// who moved on by themselves stays where they are.
 fn refocus(id: &str) {
@@ -897,8 +938,7 @@ fn refocus(id: &str) {
         .and_then(|document| document.active_element())
         .is_none_or(|active| {
             active.tag_name().eq_ignore_ascii_case("body")
-                || active.id() == "url-input"
-                || active.id() == "inspect-button"
+                || ["url-input", "inspect-button", "paste-button"].contains(&active.id().as_str())
         });
     if !is_lost {
         return;
@@ -966,8 +1006,14 @@ fn show_media(state: &Shared) -> Result<(), JsValue> {
     let Some(media) = media else {
         return Ok(());
     };
+    easy::show(Some(&media), &checked, is_busy);
+    easy::show_place(state);
     if !picker_view::supports(&media) {
         hidden("save-summary", true);
+        // The plain list is all there is to choose from.
+        if let Ok(choices) = element("more-choices") {
+            choices.set_attribute("open", "")?;
+        }
         return render_formats(state, &media);
     }
     element("media-title")?.set_text_content(Some(&media.title));
@@ -1102,7 +1148,17 @@ async fn save_all(state: Shared) {
         status("Find a post with more than one file first.", "error");
         return;
     };
-    start_jobs(state, source, format_ids).await;
+    start_jobs(state, source, format_ids, "save-all-button").await;
+}
+
+/// Play a saved file, or show it in its folder, on this computer.
+async fn open_saved(state: Shared, id: &str, action: &str) {
+    let connection = state.borrow().connection.clone();
+    let path = format!("/v1/jobs/{id}/{action}");
+    if let Err(error) = request_json(&connection, &path, Some(serde_json::json!({})), 35_000).await
+    {
+        show_error(&state, error);
+    }
 }
 
 /// Cancel or retry the engine job, not merely the browser's progress display.
@@ -1216,12 +1272,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
                 return false;
             }
         },
-        Err(mut error) => {
-            if surface == Surface::Web && error.pairing {
-                error.message =
-                    "Pawket restarted. Reload this page to reconnect and see your saved queue."
-                        .into();
-            }
+        Err(error) => {
             show_error(state, error);
             return false;
         }
@@ -1231,6 +1282,7 @@ async fn refresh_jobs(state: &Shared) -> bool {
         .filter(|job| job.client == surface.client_tag())
         .collect();
     let has_finished = alerts::after_refresh(state, &mine);
+    finish_saving_note(state);
     let mut collected = false;
     for job in mine
         .iter()
@@ -1244,6 +1296,9 @@ async fn refresh_jobs(state: &Shared) -> bool {
     let pending = state.borrow().job_actions.clone();
     if render_jobs(&connection, &mine, &pending).is_err() {
         hidden("jobs", true);
+    }
+    if std::mem::take(&mut state.borrow_mut().show_jobs) {
+        bring_jobs_into_view();
     }
     if collected || has_finished {
         load_history(state.clone()).await;
@@ -1290,9 +1345,10 @@ fn jobs_shape(jobs: &[Job], rows: &[usize], waiting: usize, pending: &[String]) 
         .map(|&index| {
             let job = &jobs[index];
             format!(
-                "{} {} {} {:?} {} {}",
+                "{} {} {} {} {:?} {} {}",
                 job.id,
                 job.status,
+                job.openable,
                 job.cancellable,
                 job.retryable,
                 job.url.is_some(),
@@ -1368,20 +1424,13 @@ fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Res
         show_job_progress(&row, job)?;
         let actions = document.create_element("div")?;
         actions.set_class_name("job-actions");
-        let action = if job.cancellable && job.is_active() {
-            Some(("cancel", "Cancel"))
-        } else if job.retryable == Some(true) && !job.is_active() && job.status != "done" {
-            Some(("retry", "Retry"))
-        } else {
-            None
-        };
-        if let Some((action, label)) = action {
+        for (action, label) in job_actions(job) {
             let button: HtmlButtonElement = document.create_element("button")?.dyn_into()?;
             button.set_type("button");
             button.set_class_name("job-action");
             button.set_attribute("data-job-id", &job.id)?;
             button.set_attribute("data-job-action", action)?;
-            button.set_attribute("aria-label", &format!("{label} download: {heading}"))?;
+            button.set_attribute("aria-label", &format!("{label}: {heading}"))?;
             let waiting = pending.contains(&job.id);
             button.set_disabled(waiting);
             button.set_text_content(Some(if waiting { "Please wait…" } else { label }));
@@ -1428,6 +1477,41 @@ fn render_jobs(connection: &Connection, jobs: &[Job], pending: &[String]) -> Res
     list.set_scroll_top(scroll_top);
     Ok(())
 }
+
+/// The buttons a row has, as (what the engine calls it, what it says).
+fn job_actions(job: &Job) -> Vec<(&'static str, &'static str)> {
+    if job.is_active() {
+        return if job.cancellable {
+            vec![("cancel", "Cancel")]
+        } else {
+            Vec::new()
+        };
+    }
+    if job.status == "done" {
+        return if job.openable {
+            let is_picture = job
+                .filename
+                .as_deref()
+                .and_then(|name| name.rsplit_once('.'))
+                .is_some_and(|(_, kind)| PICTURES.contains(&kind.to_ascii_lowercase().as_str()));
+            vec![
+                ("play", if is_picture { "Open" } else { "Play" }),
+                ("show", "Show me"),
+            ]
+        } else {
+            Vec::new()
+        };
+    }
+    if job.retryable == Some(true) {
+        vec![("retry", "Retry")]
+    } else {
+        Vec::new()
+    }
+}
+
+const PICTURES: [&str; 9] = [
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "bmp", "tiff",
+];
 
 /// One line describing where a job stands, and the engine's note about it.
 fn job_detail(job: &Job) -> String {
@@ -1856,6 +1940,7 @@ fn clear_result(state: &Shared) {
         state.format_listeners.clear();
     }
     hidden("results", true);
+    easy::show(None, &[], false);
     hidden("save-button", true);
     hidden("save-all-button", true);
     hidden("save-summary", true);
@@ -1872,11 +1957,13 @@ fn busy(value: bool, inspect_label: &str) {
     }
     for id in [
         "inspect-button",
-        "quick-mp3",
         "paste-button",
         "save-button",
         "save-all-button",
         "save-connection",
+        "save-video",
+        "save-song",
+        "save-photo",
     ] {
         if let Ok(button) = element(id)
             .and_then(|element| element.dyn_into::<HtmlButtonElement>().map_err(Into::into))
@@ -1909,6 +1996,14 @@ fn busy(value: bool, inspect_label: &str) {
 }
 
 fn show_error(state: &Shared, error: ApiError) {
+    if error.pairing && state.borrow().surface == Surface::Web {
+        // The page gets its code from Pawket itself; a new one takes a reload.
+        status(
+            "Pawket restarted. Reload this page, then try again.",
+            "error",
+        );
+        return;
+    }
     if error.pairing {
         show_connection(state, true);
         set_badge("pairing", "Not paired");

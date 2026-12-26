@@ -37,7 +37,10 @@ pub struct ServerState {
     priv session: str,
     priv files: Mutex<Vec<SavedFile>>,
     priv plans: Mutex<Vec<InspectionPlan>>,
+    /// Places for saving. Looking links up has its own, so a playlist being saved never turns a new
+    /// link away.
     priv slots: std.sync.Semaphore,
+    priv lookups: std.sync.Semaphore,
     priv history: History,
     priv jobs: JobStore,
     priv work: std.sync.Channel<JobWork>,
@@ -77,6 +80,7 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
             files: Mutex.new([]),
             plans: Mutex.new([]),
             slots: std.sync.Semaphore.new(SERVER_SLOTS),
+            lookups: std.sync.Semaphore.new(SERVER_SLOTS),
             history: History.load(output),
             jobs: move store,
             work: std.sync.Channel.unbounded(),
@@ -369,7 +373,7 @@ priv fn server_route(state: ServerState, request: ServerRequest, progress: Progr
         let id = pieces.before.clone()
         let action = pieces.after.clone()
         if id.len == 0 { return server_not_found() }
-        if action != "delivered" && action != "cancel" && action != "retry" { return server_not_found() }
+        if !server_is_job_action(action) { return server_not_found() }
         if !posts { return server_wrong_method("POST") }
         return server_job_action(state, server_decoded(id)?, action, progress)?
     }
@@ -380,6 +384,10 @@ priv fn server_route(state: ServerState, request: ServerRequest, progress: Progr
     // Everything left is only read.
     if !reads { return if server_is_page(state, path) { server_wrong_method("GET, HEAD") } else { server_not_found() } }
     server_read(state, path, request)
+}
+
+priv fn server_is_job_action(action: str) -> bool {
+    match action { "delivered" | "cancel" | "retry" | "play" | "show" => true, _ => false }
 }
 
 priv fn server_from_assets(state: ServerState, path: str) -> bool {
@@ -516,8 +524,10 @@ priv fn server_busy() -> ServerRefusal { server_refuse(429, "busy", "Pawket is b
 
 priv fn server_inspect(state: ServerState, request: ServerRequest, progress: Progress) -> ServerReply needs { Machine, std.sys.Stdio } fails { ServerRefusal } {
     let input = server_input<InspectInput>(request)?
-    if !state.slots.try_acquire_one() { fail server_busy() }
-    defer state.slots.release(1)
+    if !state.lookups.try_acquire_one() {
+        fail server_refuse(429, "busy", "Pawket is looking up three links already. Try again in a moment.")
+    }
+    defer state.lookups.release(1)
     server_prune_files(state)
     let info = try { state.engine.inspect(input.url, progress)? } catch { e => fail server_engine_refusal(e) }
     ServerReply.json(std.json.encode(server_remember(state, input.url, info)?))
@@ -880,6 +890,7 @@ priv fn server_job_action(state: ServerState, id: str, action: str, progress: Pr
         let claimed = try { state.jobs.claim_delivery(id)? } catch { e => fail server_job_refusal(e) }
         return ServerReply.json(std.json.encode(ClaimReport { claimed }))
     }
+    if action == "play" || action == "show" { return server_open_saved(state, id, action, progress)? }
     if action == "cancel" {
         let stopped = try { state.jobs.cancel(id)? } catch { e => fail server_job_refusal(e) }
         defer JobSignal.release(move stopped)
@@ -890,6 +901,21 @@ priv fn server_job_action(state: ServerState, id: str, action: str, progress: Pr
         server_spawn_job(state, JobWork { run: move run, spec, inspected: Option.None })
     }
     ServerReply.json(std.json.encode(JobReport { id: id.clone(), jobs: state.jobs.list() }))
+}
+
+@derive(std.Json)
+priv struct OpenedReport { opened: bool }
+
+/// Opens the file a job saved. The path comes from Pawket's own record of the job, never from the
+/// request.
+priv fn server_open_saved(state: ServerState, id: str, action: str, progress: Progress) -> ServerReply needs { Machine } fails { ServerRefusal } {
+    let path = try { state.jobs.saved_path(id)? } catch { e => fail server_job_refusal(e) }
+    let there = try { std.sys.Fs.stat(path)?.kind is .File } catch { _ => false }
+    if !there { fail server_refuse(404, "file_moved", "That file isn’t where Pawket saved it. It was moved, renamed or deleted.") }
+    try {
+        if action == "play" { folder_play(path, progress)? } else { folder_reveal(path, progress)? }
+    } catch { FolderProblem { message } => fail server_refuse(500, "open_failed", message) }
+    ServerReply.json(std.json.encode(OpenedReport { opened: true }))
 }
 
 // ---- finished files

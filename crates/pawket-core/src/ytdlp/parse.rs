@@ -702,7 +702,7 @@ mod tests {
                 .iter()
                 .filter(|f| f.item == Some(2))
                 .count(),
-            9
+            10
         );
     }
 

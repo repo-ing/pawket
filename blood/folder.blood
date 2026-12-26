@@ -120,12 +120,45 @@ pub fn Folder.open(f: Folder, progress: Progress) needs { std.sys.Fs, std.sys.Pr
 
 /// Shows `path` in the system's file manager.
 pub fn folder_show(path: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    folder_launch([path.clone()], "Could not open the folder.", progress)?
+}
+
+/// Plays `file` in the program the person uses for it. Anything that isn't plainly a video, a
+/// sound or a picture is only shown.
+pub fn folder_play(file: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    if folder_is_media(file) { folder_launch([file.clone()], FOLDER_NOT_OPENED, progress)? }
+    else { folder_reveal(file, progress)? }
+}
+
+/// Shows the folder `file` is in, with the file picked out where the system can do that.
+pub fn folder_reveal(file: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    let args: Vec<str> = if std.os.target() is .MacOs { ["-R", file.clone()] } else { [file[0..std.text.rfind(file, "/") ?? file.len].clone()] }
+    folder_launch(args, FOLDER_NOT_OPENED, progress)?
+}
+
+/// Hands `args` to the system's own "open this" program.
+priv fn folder_launch(args: Vec<str>, problem: str, progress: Progress) needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
     let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
     // Whatever it answers, the window is its own business: only a missing program is our problem.
-    let _ = try { run_tool(ToolRun { program, args: [path.clone()], timeout_ms: 30_000 }, progress)?.ok } catch {
-        ToolError.DidNotStart => fail FolderProblem { message: "Could not open the folder." },
+    let _ = try { run_tool(ToolRun { program, args: args.clone(), timeout_ms: 30_000 }, progress)?.ok } catch {
+        ToolError.DidNotStart => fail FolderProblem { message: problem.clone() },
         _ => false,
     }
+}
+
+priv const FOLDER_NOT_OPENED: str = "Your computer couldn’t open that file."
+
+/// File types that only ever hold video, sound or a picture.
+priv const FOLDER_MEDIA: [str; 33] = [
+    "mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ts", "mpg", "mpeg", "ogv", "mp3", "m4a", "aac", "opus", "ogg", "oga",
+    "wav", "flac", "aiff", "aif", "wma", "weba", "mka", "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "bmp", "tiff",
+]
+
+priv fn folder_is_media(file: str) -> bool {
+    let dot = std.text.rfind(file, ".") ?? return false
+    let extension = std.text.lower(file[dot + 1..])
+    for known in FOLDER_MEDIA { if extension == known { return true } }
+    false
 }
 
 /// One folder inside the Pawket folder.
@@ -218,6 +251,11 @@ pub fn folder_files(folder: str) -> Vec<FolderFile> needs { std.sys.Fs } fails {
     }
     files.sort_by_key({ file => file.name.clone() })
     files
+}
+
+test "only media is played" {
+    for name in ["/a/b.mp4", "/a/B.MP3", "/a/b.c.webm", "/a/photo.JPG"] { std.test.assert_msg(folder_is_media(name), name) }
+    for name in ["/a/b.command", "/a/b.app", "/a/b.exe", "/a/b.html", "/a/b.svg", "/a/mp4", "/a/b", ""] { std.test.assert_msg(!folder_is_media(name), name) }
 }
 
 test "a folder's name is always one safe step down" {

@@ -138,15 +138,65 @@ impl Folder {
 
 /// Show `folder` in the system's file manager.
 pub fn show(folder: &Path) -> io::Result<()> {
-    let program = if cfg!(windows) {
+    launch(opener().arg(folder))
+}
+
+/// Play `file` in the program the person uses for it. Anything that isn't
+/// plainly a video, a sound or a picture is only shown.
+pub fn play(file: &Path) -> io::Result<()> {
+    if is_media(file) {
+        launch(opener().arg(file))
+    } else {
+        reveal(file)
+    }
+}
+
+/// Show the folder `file` is in, with the file picked out where the system
+/// can do that.
+pub fn reveal(file: &Path) -> io::Result<()> {
+    let mut command = opener();
+    #[cfg(target_os = "macos")]
+    command.arg("-R").arg(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the quotes around the path alone.
+        command.raw_arg(format!("/select,\"{}\"", file.display()));
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    command.arg(file.parent().unwrap_or(file));
+    launch(&mut command)
+}
+
+/// The system's own "open this" program.
+fn opener() -> Command {
+    Command::new(if cfg!(windows) {
         "explorer.exe"
     } else if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
-    };
-    Command::new(program).arg(folder).spawn()?;
+    })
+}
+
+fn launch(command: &mut Command) -> io::Result<()> {
+    let mut child = command.spawn()?;
+    // What it answers is its own business, but someone has to hear it end.
+    std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// File types that only ever hold video, sound or a picture.
+const MEDIA: &[&str] = &[
+    "mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ts", "mpg", "mpeg", "ogv", "mp3", "m4a",
+    "aac", "opus", "ogg", "oga", "wav", "flac", "aiff", "aif", "wma", "weba", "mka", "jpg", "jpeg",
+    "png", "gif", "webp", "avif", "heic", "bmp", "tiff",
+];
+
+fn is_media(file: &Path) -> bool {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| MEDIA.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
 /// One folder inside the Pawket folder.
@@ -263,6 +313,16 @@ pub fn files_in(folder: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_media_is_played() {
+        for name in ["a.mp4", "A.MP3", "b.c.webm", "photo.JPG"] {
+            assert!(is_media(Path::new(name)), "{name}");
+        }
+        for name in ["a.command", "a.app", "a.exe", "a.html", "a.svg", "mp4", "a"] {
+            assert!(!is_media(Path::new(name)), "{name}");
+        }
+    }
 
     #[test]
     fn a_folder_name_is_always_one_safe_step_down() {

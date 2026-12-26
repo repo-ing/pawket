@@ -20,10 +20,14 @@ async function folderAction(action) {
     const data = await response.json();
     if (!response.ok) throw Error(data.error?.message || "Could not access the folder.");
     folderName.textContent = data.path.split(/[/\\]/).filter(Boolean).slice(-2).join("/");
-    document.querySelector("#choose-folder").title = `Change folder (${data.path})`;
+    folderName.title = data.path;
     folderStatus.textContent = "";
     if (action === "choose") document.dispatchEvent(new Event("pawket-folder"));
-  } catch (error) { folderStatus.textContent = error.message; }
+  } catch (error) {
+    folderStatus.textContent = error.message;
+    // A folder that can't be used is news, even while this part is folded away.
+    document.querySelector("#more").open = true;
+  }
   finally { folderButtons.forEach(button => button.disabled = false); }
 }
 document.querySelector("#choose-folder").onclick = () => folderAction("choose");

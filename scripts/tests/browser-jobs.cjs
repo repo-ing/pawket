@@ -47,7 +47,7 @@ async function main() {
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       let jobs = [job('running1', 'running', surface, { bytes_total: 0 }), job('recover1', 'interrupted', surface),
-        ...Array.from({ length: 8 }, (_, index) => job(`done${index}`, 'done', surface, { delivered: true, filename: `saved${index}.mp4` })),
+        ...Array.from({ length: 8 }, (_, index) => job(`done${index}`, 'done', surface, { delivered: true, openable: index < 2, filename: index === 1 ? 'saved1.JPG' : `saved${index}.mp4` })),
         job('hidden1', 'interrupted', surface === 'web' ? 'extension' : 'web')];
       let polls = 0;
       let expiredToken = false;
@@ -75,13 +75,15 @@ async function main() {
           if (expiredToken) return reply({ error: { code: 'pairing_required', message: 'Pair again.' } }, 401);
           return reply({ jobs });
         }
-        const action = pathname.match(/^\/v1\/jobs\/([a-zA-Z0-9_-]+)\/(cancel|retry)$/);
+        const action = pathname.match(/^\/v1\/jobs\/([a-zA-Z0-9_-]+)\/(cancel|retry|play|show)$/);
         if (action) {
           assert.equal(request.method(), 'POST');
           assert.deepEqual(request.postDataJSON(), {});
           actions.push(action.slice(1));
           const entry = jobs.find(job => job.id === action[1]);
           assert.ok(entry);
+          if (action[2] === 'show') return reply({ error: { code: 'file_moved', message: 'That file was moved.' } }, 404);
+          if (action[2] === 'play') return reply({ opened: true });
           // Leave a window for repeated clicks and polling during the action.
           await new Promise(resolve => setTimeout(resolve, 120));
           Object.assign(entry, action[2] === 'cancel'
@@ -135,7 +137,16 @@ async function main() {
       await page.reload();
       await page.waitForSelector('button[data-job-id="recover1"][data-job-action="retry"]');
       assert.match(await page.locator('.job[data-status="interrupted"]').innerText(), /Retry to start again/);
-      assert.equal(await page.locator('.job[data-status="done"] button').count(), 0, 'completed jobs cannot be retried accidentally');
+      assert.equal(await page.locator('.job[data-status="done"] [data-job-action="retry"]').count(), 0, 'completed jobs cannot be retried accidentally');
+
+      // Only files in a folder on this computer can be played and shown.
+      const opens = await page.locator('.job[data-status="done"] button').evaluateAll(all => all.map(one => `${one.dataset.jobId} ${one.textContent}`));
+      assert.deepEqual(opens, ['done0 Play', 'done0 Show me', 'done1 Open', 'done1 Show me']);
+      await page.getByRole('button', { name: 'Play: done0' }).click();
+      await page.getByRole('button', { name: 'Show me: done1' }).click();
+      await page.waitForFunction(() => document.querySelector('#status').textContent === 'That file was moved.');
+      assert.deepEqual(actions.slice(-2), [['done0', 'play'], ['done1', 'show']]);
+      assert.equal(await page.locator('.job[data-status="done"] button').count(), 4, 'opening a file changes nothing in the list');
 
       // Old engines omit action flags; loading them must not invent endpoints.
       jobs = [job('legacy1', 'failed', surface, { error: { message: 'A source error.' } })];

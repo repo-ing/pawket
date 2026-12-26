@@ -666,6 +666,47 @@ test "jobs need pairing, report progress and can be marked delivered" {
     }
 }
 
+priv fn st_publish(state: ServerState, id: str, path: Option<str>) needs { Machine } fails { StoreError } {
+    let run = st_queue(state, id)?
+    defer JobRun.release(move run)
+    let _ = state.jobs.start(run)?
+    let _ = state.jobs.publish(run, "clip.mp4", path, Option.None, 5) { Option.None }?
+}
+
+test "only a file Pawket saved and still has can be opened" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        let waiting = st_queue(state, "waiting")?
+        defer JobRun.release(move waiting)
+        // One went to the browser, one is in the folder, one left it.
+        st_publish(state, "browser", Option.None)?
+        let here = "${dir.path()}/clip.mp4"
+        std.sys.Fs.write(here, b"video")?
+        st_publish(state, "here", Option.Some(here.clone()))?
+        st_publish(state, "gone", Option.Some("${dir.path()}/gone.mp4"))?
+
+        assert state.jobs.saved_path("here")? == here
+        let openable = 0u64
+        for job in state.jobs.list() {
+            if job.openable { openable += 1 }
+            if job.id == "browser" { assert !job.openable }
+        }
+        assert openable == 2
+
+        for action in ["play", "show"] {
+            assert st_ask(state, st_request("POST", "/v1/jobs/here/$action", Option.None, Option.None, "")).status == 401
+            assert st_get(state, "/v1/jobs/here/$action").status == 405
+            for (id, status, code) in [("nope", 404u16, "job_not_found"), ("gone", 404u16, "file_moved"), ("waiting", 409u16, "job_not_actionable"), ("browser", 409u16, "job_not_actionable")] {
+                let refused = st_post(state, "/v1/jobs/$id/$action", "")
+                std.test.assert_msg(refused.status == status && refused.code() == code, "$action $id")
+            }
+        }
+    }
+}
+
 test "starting a job refuses a bad link before it is queued" {
     provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pawket-server")?
@@ -869,6 +910,25 @@ test "removing an expired attempt cannot take a retry's folder" {
     }
 }
 
+test "saves in progress don't stop a new link from being looked up" {
+    provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pawket-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = st_state(dir.path())?
+        defer ServerState.close(move state)
+        // Refused for what it is, not because Pawket is busy; nothing goes over the network.
+        let link = "{\"url\":\"http://127.0.0.1/file.mp4\"}"
+        state.slots.acquire(3)
+        assert st_post(state, "/v1/inspect", link).status == 422
+        state.slots.release(3)
+        state.lookups.acquire(3)
+        let busy = st_post(state, "/v1/inspect", link)
+        state.lookups.release(3)
+        assert busy.status == 429 && busy.code() == "busy"
+        assert state.lookups.available_permits() == 3
+    }
+}
+
 test "work slots limit one-shot requests, but kept inspections still queue" {
     provide { std.sys.Host, http.DnsLookup, LinkPolicy.Public, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pawket-server")?
@@ -876,7 +936,7 @@ test "work slots limit one-shot requests, but kept inspections still queue" {
         let state = st_state(dir.path())?
         defer ServerState.close(move state)
         state.slots.acquire(3)
-        for target in ["/v1/jobs", "/v1/inspect", "/v1/download"] {
+        for target in ["/v1/jobs", "/v1/download"] {
             let busy = st_post(state, target, "{\"url\":\"https://8.8.8.8/file.mp4\"}")
             std.test.assert_msg(busy.status == 429 && busy.code() == "busy", target)
         }

@@ -61,7 +61,10 @@ struct AppState {
     session: Arc<tempfile::TempDir>,
     files: Arc<Mutex<HashMap<String, SavedFile>>>,
     plans: Arc<Mutex<HashMap<String, InspectionPlan>>>,
+    /// Places for saving. Looking links up has its own, so a playlist being
+    /// saved never turns a new link away.
     slots: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
     history: Arc<History>,
     jobs: Arc<JobStore>,
     port: u16,
@@ -82,6 +85,7 @@ impl AppState {
             files: Default::default(),
             plans: Default::default(),
             slots: Arc::new(Semaphore::new(3)),
+            lookups: Arc::new(Semaphore::new(3)),
             history: Arc::new(History::load(output).await),
             jobs: Arc::new(JobStore::load(output)?),
             port,
@@ -310,6 +314,8 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
         .route("/v1/jobs/{id}/delivered", post(job_delivered))
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/v1/jobs/{id}/retry", post(retry_job))
+        .route("/v1/jobs/{id}/play", post(play_job))
+        .route("/v1/jobs/{id}/show", post(show_job))
         .route("/v1/history", get(history))
         .route("/v1/routes", get(routes))
         .route("/v1/history/clear", post(clear_history))
@@ -622,11 +628,11 @@ async fn inspect(
         Ok(Json(input)) => input,
         Err(error) => return json_error(error),
     };
-    let Ok(_permit) = state.slots.clone().try_acquire_owned() else {
+    let Ok(_permit) = state.lookups.clone().try_acquire_owned() else {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "busy",
-            "Pawket is busy with three things already. Try again in a moment.",
+            "Pawket is looking up three links already. Try again in a moment.",
         );
     };
     prune_files(&state).await;
@@ -1229,6 +1235,38 @@ async fn retry_job(State(state): State<AppState>, Path(id): Path<String>) -> Res
             Json(json!({"id":id,"jobs":state.jobs.list()})).into_response()
         }
         Err(error) => job_error(error),
+    }
+}
+
+async fn play_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    open_saved(&state, &id, crate::folder::play)
+}
+
+async fn show_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    open_saved(&state, &id, crate::folder::reveal)
+}
+
+/// Open the file a job saved. The path comes from Pawket's own record of
+/// the job, never from the request.
+fn open_saved(state: &AppState, id: &str, open: fn(&FilePath) -> std::io::Result<()>) -> Response {
+    let path = match state.jobs.saved_path(id) {
+        Ok(path) => path,
+        Err(error) => return job_error(error),
+    };
+    if !path.is_file() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "file_moved",
+            "That file isn’t where Pawket saved it. It was moved, renamed or deleted.",
+        );
+    }
+    match open(&path) {
+        Ok(()) => Json(json!({ "opened": true })).into_response(),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "open_failed",
+            "Your computer couldn’t open that file.",
+        ),
     }
 }
 
@@ -2046,6 +2084,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_file_pawket_saved_and_still_has_can_be_opened() {
+        let (directory, state, router) = fixture().await;
+        let ask = |path: String, token: Option<String>| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(request(Method::POST, &path, None, token.as_deref(), ""))
+                    .await
+                    .unwrap()
+            }
+        };
+        let token = Some(state.token.clone());
+        let publish = |id: &str, path: Option<PathBuf>| {
+            let run = queued_fixture(&state, id);
+            state.jobs.start(&run).unwrap();
+            state
+                .jobs
+                .publish(&run, "clip.mp4", path, None, 5, || Ok(()))
+                .unwrap();
+        };
+        queued_fixture(&state, "waiting");
+        // One went to the browser, one is in the folder, one left it.
+        publish("browser", None);
+        let here = directory.path().join("clip.mp4");
+        fs::write(&here, b"video").await.unwrap();
+        publish("here", Some(here.clone()));
+        publish("gone", Some(directory.path().join("gone.mp4")));
+
+        assert_eq!(state.jobs.saved_path("here").unwrap(), here);
+        let openable: Vec<_> = state
+            .jobs
+            .list()
+            .into_iter()
+            .filter(|job| job.openable)
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(openable.len(), 2);
+        assert!(!openable.contains(&"browser".to_string()));
+
+        for action in ["play", "show"] {
+            let path = |id: &str| format!("/v1/jobs/{id}/{action}");
+            let unpaired = ask(path("here"), None).await;
+            assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
+            for (id, status, code) in [
+                ("nope", StatusCode::NOT_FOUND, "job_not_found"),
+                ("gone", StatusCode::NOT_FOUND, "file_moved"),
+                ("waiting", StatusCode::CONFLICT, "job_not_actionable"),
+                ("browser", StatusCode::CONFLICT, "job_not_actionable"),
+            ] {
+                let refused = ask(path(id), token.clone()).await;
+                assert_eq!(refused.status(), status, "{id}");
+                assert_eq!(error_code(refused).await, code, "{id}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn starting_a_job_rejects_a_bad_link_before_queueing() {
         let (_directory, state, router) = fixture().await;
         let response = router
@@ -2449,6 +2544,30 @@ mod tests {
         );
         assert_eq!(state.jobs.list()[0].status, crate::jobs::JobStatus::Queued);
         drop(retry);
+    }
+
+    #[tokio::test]
+    async fn saves_in_progress_do_not_stop_a_new_link_from_being_looked_up() {
+        let (_directory, state, router) = fixture().await;
+        // Refused for what it is, not because Pawket is busy; nothing goes
+        // over the network.
+        let look = || {
+            router.clone().oneshot(request(
+                Method::POST,
+                "/v1/inspect",
+                None,
+                Some(&state.token),
+                r#"{"url":"http://127.0.0.1/file.mp4"}"#,
+            ))
+        };
+        let saving = state.slots.clone().acquire_many_owned(3).await.unwrap();
+        let response = look().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        drop(saving);
+        let _looking = state.lookups.clone().acquire_many_owned(3).await.unwrap();
+        let response = look().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error_code(response).await, "busy");
     }
 
     #[tokio::test]

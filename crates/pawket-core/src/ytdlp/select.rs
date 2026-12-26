@@ -10,6 +10,10 @@ use crate::{
 /// Prefer H.264 video and AAC audio at the highest resolution allowed.
 const SORT_COMPATIBLE: &str = "res,vcodec:h264,acodec:aac";
 const MAX_HEIGHT: u32 = 10_000;
+/// The best H.264 and AAC a video comes in, or its best of anything when it
+/// has none.
+const EVERYWHERE: &str = "bv*[vcodec~='^(avc|h264)']+ba[acodec~='^(mp4a|aac)']/\
+bv*[vcodec~='^(avc|h264)']+ba/b[vcodec~='^(avc|h264)']/bv*+ba/b";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -78,6 +82,16 @@ pub(crate) fn plan(id: &str, can_merge: bool) -> Option<Plan> {
         // A save with no format chosen: yt-dlp finds the video and its best
         // format in the same run.
         "best" | "quick-video" => return Some(Plan::download(joined("", can_merge, "mp4"))),
+        "everywhere" => {
+            return needs_ffmpeg(Plan::download(strings(&[
+                "-f",
+                EVERYWHERE,
+                "-S",
+                SORT_COMPATIBLE,
+                "--merge-output-format",
+                "mp4",
+            ])))
+        }
         "best-mute" | "mute" => {
             return needs_ffmpeg(Plan::download(video_only("")).then(Conversion::Mute, None))
         }
@@ -177,6 +191,17 @@ mod tests {
             plan("ytdlp-360p", false).unwrap().args,
             ["-f", "b[height<=360]"]
         );
+    }
+
+    #[test]
+    fn everywhere_wants_h264_and_aac_and_settles_for_what_there_is() {
+        let everywhere = plan("ytdlp-item-2-everywhere", true).unwrap();
+        let asked = &everywhere.args[1];
+        assert!(asked.starts_with("bv*[vcodec~='^(avc|h264)']+ba[acodec~='^(mp4a|aac)']/bv*"));
+        assert!(asked.ends_with("/bv*+ba/b"));
+        assert_eq!(everywhere.args[3], SORT_COMPATIBLE);
+        assert_eq!(everywhere.post, None);
+        assert!(plan("ytdlp-item-2-everywhere", false).is_none());
     }
 
     #[test]

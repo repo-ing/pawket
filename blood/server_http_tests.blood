@@ -290,19 +290,19 @@ priv fn ht_slow(state: ServerState, port: u16) -> Vec<str> needs { Machine, std.
         waiting.push_linear(move fd)
     }
     for _ in 0..300 {
-        if state.slots.available_permits() == 0 { break }
+        if state.lookups.available_permits() == 0 { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    ht_want(mut wrong, state.slots.available_permits() == 0, "three at work")
+    ht_want(mut wrong, state.lookups.available_permits() == 0, "three at work")
     let since = std.sys.Clock.now()
     ht_want(mut wrong, ht_status(ht_get(port, "/health", "")) == "200", "health meanwhile")
     ht_want(mut wrong, server_waited(since) < 1000, "health at once")
     ht_want(mut wrong, ht_status(ht_talk(port, ask.replace("Content-Length", "Connection: close\r\nContent-Length"))) == "429", "a fourth is busy")
     for fd in move waiting { std.sys.Fs.close_quiet(move fd) }
     for _ in 0..300 {
-        if state.slots.available_permits() == 3 { break }
+        if state.lookups.available_permits() == 3 { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    ht_want(mut wrong, state.slots.available_permits() == 3, "all three stopped")
+    ht_want(mut wrong, state.lookups.available_permits() == 3, "all three stopped")
     wrong
 }

@@ -294,6 +294,15 @@ pub(crate) fn playlist_item(item: u32, entry: &Entry, abilities: Abilities) -> V
     if !abilities.merge {
         return formats;
     }
+    // A list doesn't say what each video comes in, so yt-dlp looks for H.264
+    // when it gets there.
+    formats.push(video(
+        &base,
+        format!("{prefix}everywhere"),
+        label.clone(),
+        "mp4",
+        Choice::video(None, true, true),
+    ));
     formats.push(muted(video(
         &base,
         format!("{prefix}mute"),
@@ -449,6 +458,7 @@ mod tests {
             ids(&formats),
             [
                 "ytdlp-item-3-best",
+                "ytdlp-item-3-everywhere",
                 "ytdlp-item-3-mute",
                 "ytdlp-item-3-audio",
                 "ytdlp-item-3-mp3-320",

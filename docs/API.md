@@ -98,10 +98,10 @@ Add `"folder":"ipod music"` to save into a folder of that name inside the Pawket
 Requires `X-Pawket-Token`. Returns jobs newest first:
 
 ```json
-{"jobs":[{"id":"…","title":"Clip","source_url":"https://example.org/media/video.mp4","label":"1280×720","client":"web","status":"running","bytes_done":4063223,"bytes_total":14601970,"delivered":false,"cancellable":true,"retryable":false}]}
+{"jobs":[{"id":"…","title":"Clip","source_url":"https://example.org/media/video.mp4","label":"1280×720","client":"web","status":"running","bytes_done":4063223,"bytes_total":14601970,"delivered":false,"openable":false,"cancellable":true,"retryable":false}]}
 ```
 
-`status` is `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`. `bytes_total` is `null` when the source states no size or the attempt is no longer active. A `done` job adds `filename`; a prepared browser download also has a ticketed `url`, while a completed local-folder save has `delivered:true` and needs no URL. Errors contain `code` and `message`. Use the returned `cancellable` and `retryable` booleans to enable actions instead of guessing from status alone. Poll about twice a second while anything is active. A failed, cancelled or interrupted row can temporarily have `retryable:false` while its previous attempt finishes cleanup; keep polling that row until its actions settle. An older engine that omits the flag does not announce that cleanup state.
+`status` is `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`. `bytes_total` is `null` when the source states no size or the attempt is no longer active. A `done` job adds `filename`; a prepared browser download also has a ticketed `url`, while a completed local-folder save has `delivered:true` and needs no URL. `openable` is true for a `done` job whose file is in a folder on this computer, so `play` and `show` work on it. Errors contain `code` and `message`. Use the returned `cancellable` and `retryable` booleans to enable actions instead of guessing from status alone. Poll about twice a second while anything is active. A failed, cancelled or interrupted row can temporarily have `retryable:false` while its previous attempt finishes cleanup; keep polling that row until its actions settle. An older engine that omits the flag does not announce that cleanup state.
 
 Job metadata survives restarts in `jobs.json` in the engine's state directory. The list retains at most 300 jobs and evicts the oldest finished entries first; it never drops active work to make room. The journal is replaced atomically, synced, bounded to 1 MiB, and protected by an exclusive operating-system lock. A second engine using the same state directory refuses to start rather than overwriting another engine's queue. A malformed journal is left unchanged and reported as a startup error.
 
@@ -125,7 +125,13 @@ Requires `X-Pawket-Token`; no request body is needed. A failed, cancelled or int
 
 When its slot opens, the retry reinspects the original source and matches the saved provider, media identity and format choices. Changed, unavailable or ambiguous selections fail with `format_unavailable` and require the user to Find again. Playlist entry identity is checked independently of its old index. Quick MP3/original-audio intentions are retained; for playlists and ordinary pages, quick retries still identify the originally chosen item. Single-YouTube-video fast shortcuts resolve their audio again at download time. An expired inspection-plan ID is never replayed and no saved CDN URL is fetched directly. Local-folder retries use the currently configured Pawket folder.
 
-Both actions return `404 job_not_found` for a missing row, `409 job_not_actionable` for an incompatible state, `409 job_stopping` while cleanup or engine shutdown is in progress, `429 busy` when the queue is full, and `500 storage_error` if the required state transition could not be saved. A failed persistence operation is not acknowledged as accepted or cancelled.
+Cancel and retry return `404 job_not_found` for a missing row, `409 job_not_actionable` for an incompatible state, `409 job_stopping` while cleanup or engine shutdown is in progress, `429 busy` when the queue is full, and `500 storage_error` if the required state transition could not be saved. A failed persistence operation is not acknowledged as accepted or cancelled.
+
+## POST /v1/jobs/{id}/play and /show
+
+Require `X-Pawket-Token`; no request body is needed. `play` opens a saved file in the computer's usual app for it, and `show` opens the folder it is in with the file selected (on Linux, just the folder). Only a file this job saved can be opened: the request names a job, never a path. `play` opens video, sound and pictures; anything else is shown in its folder instead. Both return `{"opened":true}` once the system has been asked.
+
+They return `404 job_not_found` for a missing row, `409 job_not_actionable` when the job has no saved file here, `404 file_moved` when the file is no longer where it was saved, and `500 open_failed` when the system can't open it.
 
 ## POST /v1/jobs/{id}/delivered
 

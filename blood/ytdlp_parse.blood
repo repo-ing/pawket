@@ -690,7 +690,7 @@ test "playlists become numbered items and skip unsafe links" {
     assert media.unsupported[1].kind == "playlist"
     let second = 0u64
     for f in ytdlp_test_media(YTDLP_TEST_PLAYLIST, YTDLP_BOTH)?.formats { if f.item == Option.Some(2) { second += 1 } }
-    assert second == 9
+    assert second == 10
 }
 
 test "an empty playlist is unsupported" {

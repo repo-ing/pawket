@@ -131,7 +131,7 @@ main { padding: 16px; }
 .format-name { font-size: 0.8125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
 .format-meta { color: var(--muted); font-size: 0.75rem; }
 
-.jobs { margin-top: 14px; }
+.jobs { scroll-margin: 16px; margin-top: 14px; }
 .jobs-head { display: flex; align-items: center; justify-content: space-between; min-height: 1.5rem; color: var(--muted); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .jobs-head:not(:has(button:not([hidden]))) { display: none; }
 .jobs-list:focus { outline: none; }
@@ -203,7 +203,22 @@ noscript { display: block; padding: 12px 16px; color: var(--error); font-size: 0
 .pk-item-title { flex: 1; min-width: 0; overflow: hidden; font-size: 0.8438rem; text-overflow: ellipsis; white-space: nowrap; }
 .pk-item-count { color: var(--muted); font-size: 0.7812rem; }
 .results .formats { margin-bottom: 14px; }
+.job-actions { flex-wrap: wrap; }
 .save-summary { margin-bottom: 10px; color: var(--muted); font-size: 0.7812rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* What to save. The same block is in web/style.css and extension/popup.css. */
+.easy { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 10px; margin-top: 14px; }
+.easy-button { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 3.75rem; padding: 8px 14px; border-radius: 12px; background: var(--button); color: var(--on-button); font-size: 1.0625rem; font-weight: 600; line-height: 1.25; transition: background 0.15s; }
+.easy-button:hover { background: var(--button-hover); }
+.easy-button svg { width: 1.5rem; height: 1.5rem; flex-shrink: 0; }
+.save-where { margin-top: 10px; color: var(--text-2); font-size: 0.8438rem; overflow-wrap: anywhere; }
+.more-choices { margin-top: 12px; }
+.more-choices summary { display: inline-flex; align-items: center; gap: 6px; padding: 6px 0; color: var(--muted); font-size: 0.8438rem; cursor: pointer; list-style: none; transition: color 0.15s; }
+.more-choices summary::-webkit-details-marker { display: none; }
+.more-choices summary:hover { color: var(--text); }
+details:not([open]) > summary > .chevron { transform: none; }
+.easy { margin-top: 12px; }
+.easy-button { min-height: 3.125rem; padding: 6px 10px; gap: 8px; font-size: 0.9375rem; }
+
 /* One bright button at a time: Find until there is something to save, then Save. */
 main:has(#results:not([hidden])) #inspect-button { background: rgba(var(--tint), 0.08); color: var(--text); }
 main:has(#results:not([hidden])) #inspect-button:hover { background: rgba(var(--tint), 0.13); }
