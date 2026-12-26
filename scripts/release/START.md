@@ -18,7 +18,7 @@ On its own, Pawket saves X posts, direct file links and media on ordinary web
 pages. Install FFmpeg to add HLS links, SoundCloud tracks, MP3, WAV, FLAC, Opus
 and "plays everywhere" video, and yt-dlp as well to add YouTube, TikTok, Vimeo,
 playlists and more.
-Pawket finds them automatically when they're on your PATH.
+Pawket finds them by itself. Start it again after you install them.
 
 - **macOS:** `brew install ffmpeg yt-dlp deno`
 - **Windows:** `winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno`

@@ -11,12 +11,13 @@ const YTDLP_MAX_STDERR_BYTES: u64 = 65_536
 /// A line of output longer than this is nothing Pawket reads.
 const YTDLP_MAX_LINE_BYTES: u64 = 65_536
 
-/// Takes the variables that change which Python code yt-dlp loads out of its environment, then
-/// becomes yt-dlp: same process, same group. The program and its arguments are passed on as they
+/// Takes the variables that change which Python code yt-dlp loads out of its environment, adds the
+/// places Deno usually is to the end of PATH (an app opened from the Dock passes on a short one),
+/// then becomes yt-dlp: same process, same group. The program and its arguments are passed on as they
 /// are, never read as shell text.
-const YTDLP_START: str = "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; exec \"$0\" \"$@\""
+const YTDLP_START: str = "PATH=\"$${PATH:+$$PATH:}$${0%/*}:/opt/homebrew/bin:/usr/local/bin\"; export PATH; unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; exec \"$0\" \"$@\""
 /// The same for the helper that stays, whose own code must not leave compiled copies behind.
-const YTDLP_START_HELPER: str = "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; PYTHONDONTWRITEBYTECODE=1; export PYTHONDONTWRITEBYTECODE; exec \"$0\" \"$@\""
+const YTDLP_START_HELPER: str = "PATH=\"$${PATH:+$$PATH:}$${0%/*}:/opt/homebrew/bin:/usr/local/bin\"; export PATH; unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT; PYTHONDONTWRITEBYTECODE=1; export PYTHONDONTWRITEBYTECODE; exec \"$0\" \"$@\""
 
 /// The shell command that runs `executable`. Local configuration stays out of Pawket's runs: config
 /// files can add --exec, cookies or output paths, and plugins run code.

@@ -9,66 +9,13 @@
 [![Downloads](https://img.shields.io/github/downloads/repo-ing/pawket/total)](https://github.com/repo-ing/pawket/releases)
 [![License: MIT](https://img.shields.io/github/license/repo-ing/pawket)](LICENSE)
 
-Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved on your own computer. Pawket is one 10 MiB program that starts in 2 ms. It's a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages, X posts, HLS links and SoundCloud tracks by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
+Paste a link, get the file. Pawket saves videos, songs and pictures from YouTube, TikTok, X, SoundCloud and most web pages to your own computer. It's free, there's no account, and it runs on your computer.
+
+**Start here:** [Get the app](#download-pawket) · [Use it in a terminal](#install) · [Give it to an AI agent](#for-ai-agents)
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
 **Next, in 0.7.0:** a simpler page, folders, captions, a new way to save on your phone, and an Android app. The old iPhone shortcut has shut down. [What’s coming](#coming-in-070)
-
-## Install
-
-**macOS and Linux** (Apple silicon and Intel Macs, x64 and ARM64 Linux):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/repo-ing/pawket/main/install.sh | sh
-```
-
-**Windows** (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/repo-ing/pawket/main/install.ps1 | iex
-```
-
-**Homebrew** or **Scoop**, which also install FFmpeg and yt-dlp:
-
-```sh
-brew install repo-ing/tap/pawket
-scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawket.json
-```
-
-The two installers fetch the latest release for your system and check it against the release's `SHA256SUMS` before installing anything. `install.sh` installs into `~/.local/share/pawket` and links `pawket` into `~/.local/bin`. `install.ps1` installs into `%LOCALAPPDATA%\Programs\pawket-cli` and adds that folder to your PATH. If `~/.local/bin` isn't on your PATH, `install.sh` prints the line that adds it. Run either one again to update.
-
-For YouTube, TikTok, playlists and audio conversion, Pawket also needs FFmpeg and yt-dlp, and it finds them by itself. HLS links (`.m3u8`) and SoundCloud tracks need only FFmpeg. Homebrew and Scoop install them for you; otherwise:
-
-| | |
-| --- | --- |
-| macOS | `brew install ffmpeg yt-dlp deno` |
-| Windows | `winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno` |
-| Linux | FFmpeg from your package manager, plus `pipx install yt-dlp` |
-
-`PAWKET_INSTALL_DIR` chooses another install folder for either installer, and `PAWKET_BIN_DIR` another link folder for `install.sh`. `install.sh` keeps your files in an existing install and refuses to replace another program named `pawket`. `PAWKET_ZIP` installs a trusted release ZIP you already downloaded.
-
-## Quick start
-
-```sh
-pawket get "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --format mp3           # MP3
-pawket get "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --format ytdlp-1080p   # 1080p MP4
-pawket serve --open                                                             # the web app
-```
-
-Files go to `./downloads` (`--output` changes it). `pawket inspect URL` lists every format a link offers. Pass an ID from that list to `--format`. See the [command-line guide](docs/GUIDE.md#cli).
-
-## For AI agents
-
-`pawket ingest` turns one link into text and pictures an agent can use. It runs on your computer and needs no API key.
-
-```sh
-pawket ingest "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --output notes
-```
-
-You get the captions in timed chunks, up to 12 key pictures, and a JSON file that ties them together. For a video without captions, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) writes down the speech, if you've [set it up](docs/GUIDE.md#set-up-speech). In an [MCP client](docs/GUIDE.md#agent-mcp), the same thing is the `pawket_ingest` tool.
-
-It can't tell speakers apart, read text in pictures or handle live streams, and transcripts can contain mistakes. [How it works and what it can't do](docs/GUIDE.md#ingest-one-link-in-text-and-pictures-out)
 
 ## Download Pawket
 
@@ -78,13 +25,23 @@ It can't tell speakers apart, read text in pictures or handle live streams, and 
 | **Mac with an M1 or newer chip** (macOS 15+) | **[Download for Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** | Unzip the download, move **Pawket.app** to **Applications**, then open it. |
 | **Intel Mac or Linux** | [Other downloads](https://github.com/repo-ing/pawket/releases/latest) | Extract the ZIP and follow **START.md** inside. |
 
-On a Mac with an M1 or newer chip and macOS 15 or newer, you get the Pawket written in [Blood](blood/README.md), at about half the size. Everyone else gets the Rust one. They work the same way, apart from a few [limits](blood/README.md#known-limits): for one, nobody has audited the code Blood uses for secure connections yet.
-
 The Windows installer and Apple silicon Mac app include the media tools. Pawket opens in your web browser. On Windows, leave the Pawket window running while you download.
 
 The first time you open Pawket, your computer will probably warn you about it. [Here's how to open it anyway](#if-your-computer-warns-you).
 
-### If your computer warns you
+On a Mac with an M1 or newer chip and macOS 15 or newer, you get the Pawket written in [Blood](blood/README.md), at about half the size. Everyone else gets the Rust one. They work the same way, apart from a few [limits](blood/README.md#known-limits): for one, nobody has audited the code Blood uses for secure connections yet.
+
+## Save your first file
+
+1. Copy a public video link and paste it into Pawket.
+2. Click **Save MP3** for audio. For video, click **Find**, then **Save**.
+3. Click **Open** to find your file.
+
+To keep the source audio track in its existing format, click **Find**, then choose **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
+
+![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
+
+## If your computer warns you
 
 Pawket isn't signed by a registered developer yet, so macOS and Windows can't tell who made it, and they ask you before opening it. You only need to do this once for each download, including updates. Pawket is open source, and every release lists its files' checksums in `SHA256SUMS`.
 
@@ -103,6 +60,157 @@ On an Intel Mac, the same thing happens with **Start Pawket.command**, and then 
 2. When **Windows protected your PC** appears, click **More info**, then **Run anyway**.
 
 If Windows 11 says **Smart App Control** blocked Pawket, there is no option to run it anyway. Pawket won't run on that PC until it is signed.
+
+## Install
+
+For the terminal, and for AI agents. If you just want the app, [download it](#download-pawket) instead.
+
+**Homebrew** (Mac and Linux) is the quickest, because it also installs what YouTube and MP3 need:
+
+```sh
+brew install repo-ing/tap/pawket
+```
+
+On Windows, **Scoop** does the same:
+
+```powershell
+scoop install https://raw.githubusercontent.com/repo-ing/pawket/main/scoop/pawket.json
+```
+
+**Without Homebrew or Scoop,** it takes two steps.
+
+1\. Install Pawket.
+
+**macOS and Linux** (Apple silicon and Intel Macs, x64 and ARM64 Linux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/repo-ing/pawket/main/install.sh | sh
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/repo-ing/pawket/main/install.ps1 | iex
+```
+
+2\. Install FFmpeg and yt-dlp. YouTube, TikTok, playlists and MP3 need them, and Pawket finds them by itself.
+
+| | |
+| --- | --- |
+| macOS | `brew install ffmpeg yt-dlp deno` ([get Homebrew](https://brew.sh)) |
+| Windows | `winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno` |
+| Linux | FFmpeg from your package manager, plus `pipx install yt-dlp` |
+
+<details><summary>What the installers do, and their options</summary>
+
+The two installers fetch the latest release for your system and check it against the release's `SHA256SUMS` before installing anything. `install.sh` installs into `~/.local/share/pawket` and links `pawket` into `~/.local/bin`. `install.ps1` installs into `%LOCALAPPDATA%\Programs\pawket-cli` and adds that folder to your PATH. If `~/.local/bin` isn't on your PATH, `install.sh` prints the line that adds it. Run either one again to update.
+
+`PAWKET_INSTALL_DIR` chooses another install folder for either installer, and `PAWKET_BIN_DIR` another link folder for `install.sh`. `install.sh` keeps your files in an existing install and refuses to replace another program named `pawket`. `PAWKET_ZIP` installs a trusted release ZIP you already downloaded.
+
+</details>
+
+## Quick start
+
+```sh
+pawket get "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --format mp3           # MP3
+pawket get "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --format ytdlp-1080p   # 1080p MP4
+pawket serve --open                                                             # the web app
+```
+
+Files go to `./downloads` (`--output` changes it). `pawket inspect URL` lists every format a link offers. Pass an ID from that list to `--format`. See the [command-line guide](docs/GUIDE.md#cli). If your terminal can't find `pawket`, open a new window, or run the `PATH` line the installer printed.
+
+## For AI agents
+
+Pawket is an MCP server, so an agent can save files, read transcripts and look at videos for you. It runs on your computer and needs no API key.
+
+1\. [Install Pawket](#install). Homebrew or Scoop is best here, because an agent also needs FFmpeg and yt-dlp.
+
+2\. Connect it. For **Claude Code** or **Codex**, run one of these:
+
+```sh
+claude mcp add --scope user pawket -- pawket mcp --output ~/Downloads/Pawket
+codex mcp add pawket -- pawket mcp --output ~/Downloads/Pawket
+```
+
+For **Claude Desktop, Cursor and other apps**, add this to the app's MCP settings. `which pawket` prints the first path. Write out both paths in full, because `~` doesn't work here:
+
+```json
+{
+  "mcpServers": {
+    "pawket": {
+      "command": "/opt/homebrew/bin/pawket",
+      "args": ["mcp", "--output", "/Users/you/Downloads/Pawket"],
+      "env": { "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
+    }
+  }
+}
+```
+
+The `env` line is for Macs: apps opened from the Dock don't know where Homebrew keeps FFmpeg and yt-dlp. Leave it out on Windows.
+
+3\. Ask for something:
+
+> Save the audio from these three links.
+>
+> What does this video say and show? https://www.youtube.com/watch?v=SkVqJ1SGeL0
+
+**Set limits** by adding them after `mcp`: `--read-only`, `--allow-site youtube.com`, `--max-saves 20`. The agent can't change them, and it can only save into the folder you chose. [All the tools and limits](docs/GUIDE.md#agent-mcp)
+
+**An agent with a terminal but no MCP** can run `pawket` itself. `inspect`, `get` and `ingest` print JSON:
+
+```sh
+pawket ingest "https://www.youtube.com/watch?v=SkVqJ1SGeL0" --output notes
+```
+
+`ingest` turns one link into text and pictures an agent can use: the captions in timed chunks, up to 12 key pictures, and a JSON file that ties them together. For a video without captions, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) writes down the speech, if you've [set it up](docs/GUIDE.md#set-up-speech). Over MCP, it's the `pawket_ingest` tool.
+
+It can't tell speakers apart, read text in pictures or handle live streams, and transcripts can contain mistakes. [How it works and what it can't do](docs/GUIDE.md#ingest-one-link-in-text-and-pictures-out)
+
+## Common questions
+
+**Where did my file go?** In Pawket, click **Open**. Files go to **Downloads/Pawket** by default. Click the folder’s name to change it. Choose a folder your cloud drive already syncs to see your saves on your other devices.
+
+**It says YouTube links don’t work yet.** That means yt-dlp is missing. The Windows and Mac apps include it. If you installed Pawket another way, run the line for your computer in step 2 of [Install](#install), then start Pawket again.
+
+**Why did my computer show a security prompt?** These builds are unsigned on Windows and not notarized on Mac. Check that your download came from this repository’s [official releases](https://github.com/repo-ing/pawket/releases). On a Mac, see [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
+
+**Which links work?** Pawket supports public videos, playlists, music and direct media links. Availability depends on the site and the post. Some posts require a login. DRM-protected videos and live streams are unsupported. [See supported sources and limits](docs/GUIDE.md#what-works).
+
+## Update Pawket
+
+Quit Pawket first. On Windows, run the latest **Pawket-Setup.exe**. On an Apple silicon Mac, unzip the latest **Pawket-for-Mac.zip**, drag **Pawket.app** into the same Applications folder as your current copy, and choose **Replace**. Open that copy to use the update. [Latest release and downloads](https://github.com/repo-ing/pawket/releases/latest)
+
+If you used the command-line installer, quit Pawket and run it again with the same folder settings. It checks the new program before replacing the current copy and restores the previous install if the replacement fails. Your existing downloads, history and settings are preserved.
+
+## Coming in 0.7.0
+
+This is in `main` now, but not in the downloads above, which are 0.6.0. To try it, [build it from source](docs/GUIDE.md#build-from-source).
+
+- **A simpler page.** Paste a link and press **Save video** or **Save song**. When it’s done, press **Play** or **Show me**. It follows your computer’s light or dark setting and works with the keyboard alone.
+- **Folders.** Save into a folder by name, or write it out: “save this playlist example.com/mix to my gym folder”. On a Mac or Windows PC, **Add to Apple Music** adds a folder’s songs to your library. [How folders work](docs/GUIDE.md#everyday-shortcuts)
+- **On your phone.** Scan a code on your computer’s Pawket page, and your phone saves through the computer over your Wi-Fi. An iPhone can also get Pawket in its Share menu. The phone’s page takes one step at a time, follows the iPhone’s text size, and speaks Spanish and Portuguese too. [How to set it up](docs/GUIDE.md#on-your-phone)
+- **An Android app,** for saving with no computer at all: **Share**, **Pawket**, **Save video** or **Save song**. It works on Android 10 and 14 emulators, and still has to be tried on a real phone. [About the app](android/README.md)
+- **Captions.** They go inside saved videos when the site has them. [Which ones](docs/GUIDE.md#captions-inside-videos)
+
+## Why Pawket?
+
+Pawket is one 10 MiB program that starts in 2 ms: a local web app, a command line, a Chrome extension, an MCP server for AI agents and an HTTP API. It reads direct files, web pages, X posts, HLS links and SoundCloud tracks by itself, and runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) for YouTube and the other sites yt-dlp supports. Every connection, yt-dlp's included, can reach only public HTTPS addresses.
+
+| | Pawket | yt-dlp |
+| --- | --- | --- |
+| Program | One 10.4 MiB executable | 129.8 MiB standalone build (Python included), or a Python package |
+| Start-up (`--version`) | 2.0 ms | 200 ms |
+| Memory (`--version`) | 3.1 MiB | 61.1 MiB |
+| YouTube catalogue look-up | 669 ms: lists the choices, resolves no stream URL | 2.70 s for `-J`, which resolves every stream URL |
+| YouTube to MP3 | 3.03 s with `--format mp3` | 4.41 s |
+| HLS, 1080p with separate audio (local server) | 110 ms | 747 ms |
+| Large direct files | Up to 8 connections when one is slow; resumes where it stopped | One connection, resumes; or aria2c with `--downloader aria2c` |
+| Ways to use it | Web app, command line, Chrome extension, MCP server, HTTP API | Command line, Python library |
+| Sites | Direct files, web pages, X posts, HLS links and SoundCloud tracks natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
+| Where it connects | Public HTTPS addresses only, DNS pinned per connection, yt-dlp's traffic included | Wherever a link or page points |
+| Keeping current | Keeps the yt-dlp it found up to date, checked against yt-dlp's `SHA2-256SUMS` | `yt-dlp -U` |
+
+Figures from the [benchmarks](#benchmarks) below, live unless marked local. Pawket uses yt-dlp for most sites, so it complements yt-dlp: it adds a fast native path for direct media, an app and extension for people who don't use a terminal, and a guarded way to let agents save media.
 
 ## Benchmarks
 
@@ -192,58 +300,6 @@ python3 benchmarks/bench.py --live            # over the internet
 ```
 
 [How the benchmarks work](benchmarks/README.md) · [Before-and-after results and raw data](docs/BENCHMARK.md). Pawket's web app has its own test, which starts timing with the app already open: [3.35 s from YouTube link to MP3 vs 8.36 s](docs/BENCHMARK.md#app-vs-yt-dlp-v036-result-december-17-2026) for yt-dlp, across 11 videos.
-
-## Why Pawket?
-
-| | Pawket | yt-dlp |
-| --- | --- | --- |
-| Program | One 10.4 MiB executable | 129.8 MiB standalone build (Python included), or a Python package |
-| Start-up (`--version`) | 2.0 ms | 200 ms |
-| Memory (`--version`) | 3.1 MiB | 61.1 MiB |
-| YouTube catalogue look-up | 669 ms: lists the choices, resolves no stream URL | 2.70 s for `-J`, which resolves every stream URL |
-| YouTube to MP3 | 3.03 s with `--format mp3` | 4.41 s |
-| HLS, 1080p with separate audio (local server) | 110 ms | 747 ms |
-| Large direct files | Up to 8 connections when one is slow; resumes where it stopped | One connection, resumes; or aria2c with `--downloader aria2c` |
-| Ways to use it | Web app, command line, Chrome extension, MCP server, HTTP API | Command line, Python library |
-| Sites | Direct files, web pages, X posts, HLS links and SoundCloud tracks natively; everything yt-dlp supports through yt-dlp | Its own extractors for its supported sites |
-| Where it connects | Public HTTPS addresses only, DNS pinned per connection, yt-dlp's traffic included | Wherever a link or page points |
-| Keeping current | Keeps the yt-dlp it found up to date, checked against yt-dlp's `SHA2-256SUMS` | `yt-dlp -U` |
-
-Figures from the benchmarks above, live unless marked local. Pawket uses yt-dlp for most sites, so it complements yt-dlp: it adds a fast native path for direct media, an app and extension for people who don't use a terminal, and a guarded way to let agents save media.
-
-## Update Pawket
-
-Quit Pawket first. On Windows, run the latest **Pawket-Setup.exe**. On an Apple silicon Mac, unzip the latest **Pawket-for-Mac.zip**, drag **Pawket.app** into the same Applications folder as your current copy, and choose **Replace**. Open that copy to use the update. [Latest release and downloads](https://github.com/repo-ing/pawket/releases/latest)
-
-If you used the command-line installer, quit Pawket and run it again with the same folder settings. It checks the new program before replacing the current copy and restores the previous install if the replacement fails. Your existing downloads, history and settings are preserved.
-
-## Save your first file
-
-1. Copy a public video link and paste it into Pawket.
-2. Click **Save MP3** for audio. For video, click **Find**, then **Save**.
-3. Click **Open** to find your file.
-
-To keep the source audio track in its existing format, click **Find**, then choose **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
-
-![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
-
-## Coming in 0.7.0
-
-This is in `main` now, but not in the downloads above, which are 0.6.0. To try it, [build it from source](docs/GUIDE.md#build-from-source).
-
-- **A simpler page.** Paste a link and press **Save video** or **Save song**. When it’s done, press **Play** or **Show me**. It follows your computer’s light or dark setting and works with the keyboard alone.
-- **Folders.** Save into a folder by name, or write it out: “save this playlist example.com/mix to my gym folder”. On a Mac or Windows PC, **Add to Apple Music** adds a folder’s songs to your library. [How folders work](docs/GUIDE.md#everyday-shortcuts)
-- **On your phone.** Scan a code on your computer’s Pawket page, and your phone saves through the computer over your Wi-Fi. An iPhone can also get Pawket in its Share menu. The phone’s page takes one step at a time, follows the iPhone’s text size, and speaks Spanish and Portuguese too. [How to set it up](docs/GUIDE.md#on-your-phone)
-- **An Android app,** for saving with no computer at all: **Share**, **Pawket**, **Save video** or **Save song**. It works on Android 10 and 14 emulators, and still has to be tried on a real phone. [About the app](android/README.md)
-- **Captions.** They go inside saved videos when the site has them. [Which ones](docs/GUIDE.md#captions-inside-videos)
-
-## Common questions
-
-**Where did my file go?** In Pawket, click **Open**. Files go to **Downloads/Pawket** by default. Click the folder’s name to change it. Choose a folder your cloud drive already syncs to see your saves on your other devices.
-
-**Why did my computer show a security prompt?** These builds are unsigned on Windows and not notarized on Mac. Check that your download came from this repository’s [official releases](https://github.com/repo-ing/pawket/releases). On a Mac, see [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
-
-**Which links work?** Pawket supports public videos, playlists, music and direct media links. Availability depends on the site and the post. Some posts require a login. DRM-protected videos and live streams are unsupported. [See supported sources and limits](docs/GUIDE.md#what-works).
 
 ## More ways to use Pawket
 
