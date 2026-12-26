@@ -22,8 +22,10 @@ FunctionEnd
 
 ; An open Pawket holds on to its own files, and it may have no window to close.
 ; Only the one in this folder: others may be at work for something else.
+; This installer is a 32-bit program, so it gets the 32-bit PowerShell, whose
+; Get-Process can't tell where a 64-bit program is. Windows itself can.
 !macro StopPawket
-  nsExec::Exec `powershell -NoProfile -NonInteractive -Command "Get-Process pawket -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '*\Programs\Pawket\pawket.exe' } | Stop-Process -Force -PassThru | Wait-Process -Timeout 10"`
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -like '*\Programs\Pawket\pawket.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -PassThru | Wait-Process -Timeout 10 }"`
   Pop $0
 !macroend
 

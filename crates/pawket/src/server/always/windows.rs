@@ -62,8 +62,10 @@ impl Starter {
     pub fn is_on(&self) -> bool {
         let runs = read(RUN, self.name, RRF_RT_REG_SZ).is_some_and(|bytes| {
             let wide: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .take_while(|unit| *unit != 0)
                 .collect();
             String::from_utf16_lossy(&wide)

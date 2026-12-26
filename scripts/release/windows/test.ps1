@@ -51,6 +51,7 @@ try {
     $always = Invoke-RestMethod "$base/v1/always/on" -Method Post -Headers $headers -ContentType 'application/json' -Body '{}'
     $line = (Get-Item $run).GetValue('Pawket')
     if (!$always.on -or !$line) { throw 'Always ready did not turn on' }
+    Write-Host 'Verified off at first, then on'
     Get-Mine | Stop-Process -Force
     Wait-Until 'Pawket stopped' { @(Get-Mine).Count -eq 0 }
 
@@ -65,21 +66,25 @@ try {
     if (!(Invoke-RestMethod "$base/v1/always" -Headers $headers).on) { throw 'Always ready was forgotten' }
     $offers = (Invoke-RestMethod "$base/v1/inspect" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{url=$url}|ConvertTo-Json)).formats
     if (!($offers | Where-Object extension -eq 'mp3')) { throw 'Without its window Pawket lost its media tools' }
+    Write-Host 'Verified starting with Windows, with no window'
 
     $phone = Invoke-RestMethod "$base/v1/phone/on" -Method Post -Headers $headers -ContentType 'application/json' -Body '{}'
     Wait-Until 'Windows is asked to stay awake' { (powercfg /requests | Out-String) -match 'pawket\.exe' }
-    Write-Host "Phone link: $($phone.lasting)"
+    Write-Host 'Verified that the computer stays awake'
+    Write-Host "Phone link: $($phone.lasting -replace '#.*')"
 
     # Clicking Pawket now shows the page of the one that is open.
     Start-Process -FilePath $link
     Start-Sleep 5
     $open = @(Get-Mine)
     if ($open.Count -ne 1 -or $open[0].Id -ne $quiet[0].Id) { throw 'A second Pawket stayed open' }
+    Write-Host 'Verified opening it twice'
 
     # Installing again over an open Pawket works, and keeps the choice.
     $again = Start-Process -FilePath (Resolve-Path $Installer) -ArgumentList '/S' -Wait -PassThru
     if ($again.ExitCode -ne 0) { throw "Installing over an open Pawket exited with $($again.ExitCode)" }
     if (@(Get-Mine).Count -ne 0) { throw 'The old Pawket still runs after an update' }
+    Write-Host 'Verified an update over an open Pawket'
     if ((Get-Item $run).GetValue('Pawket') -ne $line) { throw 'An update forgot Always ready' }
     Write-Host 'Verified Always ready'
 } finally {
@@ -89,4 +94,6 @@ try {
     # The uninstaller goes on from a copy of itself.
     for ($i=0; $i -lt 40 -and (Test-Path "$dir\pawket.exe"); $i++) { Start-Sleep -Milliseconds 500 }
     if ((Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').GetValue('Pawket')) { throw 'Pawket still starts with Windows after it was removed' }
+    if (Test-Path "$dir\pawket.exe") { throw 'Pawket is still there after it was removed' }
+    Write-Host 'Verified uninstalling'
 }
