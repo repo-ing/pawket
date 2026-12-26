@@ -21,22 +21,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The iPhones of this year and last: iOS 27 and iOS 26.
-        mac: [macos-26]
+        # The iPhones of this year and last, and both Pawkets: iOS 27 with the
+        # Blood one, iOS 26 with the Rust one. GitHub's Intel Macs have twice
+        # the memory of its small M1 ones, where an iPhone with iOS 26 freezes.
+        include:
+          - mac: macos-26-intel
+            pawket: target/release/pawket
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
+        if: runner.arch == 'ARM64'
       - name: FFmpeg
         run: brew install --quiet ffmpeg
-      - name: Build Pawket
+      - name: Build Pawket in Blood
+        if: runner.arch == 'ARM64'
         working-directory: blood
         run: |
           blood pkg fetch
           blood build --lto=full -o .blood/pawket
+      - name: Build Pawket in Rust
+        if: runner.arch != 'ARM64'
+        run: cargo build --release --locked -p pawket
       - name: Use it on an iPhone
-        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone" Fold
+        run: scripts/iphone/simulator/run.sh ${{ matrix.pawket }} "$RUNNER_TEMP/iphone" Fold SaveVideo
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4
