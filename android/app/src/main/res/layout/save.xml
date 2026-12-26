@@ -2,37 +2,20 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:paddingBottom="24dp">
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingTop="12dp">
     <TextView
-        android:id="@+id/title"
-        android:layout_width="match_parent"
+        android:id="@+id/name"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_marginEnd="12dp"
+        android:layout_weight="1"
         android:ellipsize="end"
         android:maxLines="2"
         android:textColor="@color/text"
-        android:textSize="17sp"
-        android:textStyle="bold" />
-    <TextView
-        android:id="@+id/state"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:accessibilityLiveRegion="polite"
-        android:textColor="@color/text2"
-        android:textSize="16sp" />
-    <ProgressBar
-        android:id="@+id/bar"
-        style="@android:style/Widget.DeviceDefault.ProgressBar.Horizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:importantForAccessibility="no"
-        android:max="100" />
+        android:textSize="17sp" />
     <Button
         android:id="@+id/act"
-        style="@style/Small"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp" />
+        style="@style/Small" />
 </LinearLayout>

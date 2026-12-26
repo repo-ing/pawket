@@ -4,12 +4,15 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../app/src/main/python"))
 import pawket  # noqa: E402
@@ -116,19 +119,38 @@ class Links(unittest.TestCase):
 
 
 class Trouble(unittest.TestCase):
-    def test_problems_are_said_plainly(self):
-        for text, part in {
-            "ERROR: Unsupported URL: https://a.com": "can’t find",
+    def test_problems_have_a_name_the_app_has_words_for(self):
+        for text, name in {
+            "ERROR: Unsupported URL: https://a.com": "nothing",
             "ERROR: [youtube] a: Private video. Sign in if you've been granted access": "account",
-            "ERROR: Unable to download webpage: [Errno 7] No address associated with hostname": "internet",
-            "ERROR: [youtube] a: Video unavailable": "anymore",
+            "ERROR: Unable to download webpage: [Errno 7] No address associated with hostname": "offline",
+            "ERROR: [youtube] a: Video unavailable": "gone",
             "[Errno 28] No space left on device": "full",
-            "ERROR: Unable to download webpage: not a public address": "can’t find",
+            "ERROR: Unable to download webpage: not a public address": "nothing",
             "ERROR: [vimeo] 1: The web client only works when logged-in.": "account",
-            "HTTP Error 403: Forbidden": "didn’t work",
+            "HTTP Error 403: Forbidden": "failed",
             "ERROR: This format is DRM protected; Try selecting another": "locked",
         }.items():
-            self.assertIn(part, pawket.in_plain_words(text), text)
+            self.assertEqual(name, pawket.problem_of(text), text)
+
+    def test_every_language_has_every_word(self):
+        res = Path(__file__).parent.parent / "app/src/main/res"
+        java = (res.parent / "java/ing/repo/pawket/Saves.java").read_text()
+        words = {}
+        for language in ("values", "values-es", "values-pt"):
+            rows = ElementTree.parse(res / language / "strings.xml").getroot()
+            words[language] = {row.get("name"): row.text for row in rows if row.get("translatable") != "false"}
+        for language, own in words.items():
+            self.assertEqual(own.keys(), words["values"].keys(), language)
+            for name, text in own.items():
+                holes = re.findall(r"%\d\$.|%%", text)
+                self.assertEqual(holes, re.findall(r"%\d\$.|%%", words["values"][name]), (language, name))
+        source = Path(pawket.__file__).read_text()
+        named = {name for _, name in pawket.PROBLEMS} | {pawket.FAILED} | set(re.findall(r'Trouble\("(\w+)"\)', source))
+        self.assertLessEqual({"whole_list", "live"}, named)
+        for name in named:
+            self.assertIn(name, words["values"])
+            self.assertTrue(name == pawket.FAILED or f'case "{name}":' in java, name)
 
     def test_a_whole_list_is_not_quietly_cut_to_one(self):
         with self.assertRaises(pawket.Trouble):

@@ -9,7 +9,7 @@
         android:name=".App"
         android:allowBackup="false"
         android:icon="@drawable/pawket"
-        android:label="Pawket"
+        android:label="@string/app"
         android:supportsRtl="true"
         android:theme="@style/Pawket"
         android:usesCleartextTraffic="false">

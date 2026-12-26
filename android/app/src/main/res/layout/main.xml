@@ -8,42 +8,97 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="20dp">
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="32dp"
-            android:accessibilityHeading="true"
-            android:gravity="center"
-            android:text="Paste a link.\nKeep the file."
-            android:textColor="@color/text"
-            android:textSize="34sp"
-            android:textStyle="bold" />
-        <TextView
-            android:id="@+id/hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:gravity="center"
-            android:labelFor="@id/link"
-            android:text="Copy the link to a video or a song, then paste it here."
-            android:textColor="@color/text2"
-            android:textSize="17sp" />
+        android:orientation="vertical">
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
             android:gravity="center_vertical"
-            android:orientation="horizontal">
-            <EditText
-                android:id="@+id/link"
+            android:minHeight="56dp"
+            android:orientation="horizontal"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp">
+            <ImageView
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/cat_full" />
+            <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
                 android:layout_weight="1"
+                android:text="@string/app"
+                android:textColor="@color/text"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/count"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text2"
+                android:textSize="16sp" />
+        </LinearLayout>
+        <ProgressBar
+            android:id="@+id/steps"
+            style="@android:style/Widget.DeviceDefault.ProgressBar.Horizontal"
+            android:layout_width="match_parent"
+            android:layout_height="3dp"
+            android:importantForAccessibility="no"
+            android:max="3"
+            android:maxHeight="3dp"
+            android:minHeight="3dp"
+            android:progressDrawable="@drawable/steps" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingStart="24dp"
+            android:paddingTop="40dp"
+            android:paddingEnd="24dp">
+            <ImageView
+                android:id="@+id/cat"
+                android:layout_width="136dp"
+                android:layout_height="136dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/cat_level" />
+            <TextView
+                android:id="@+id/title"
+                style="@style/Words"
+                android:layout_marginTop="16dp"
+                android:accessibilityHeading="true"
+                android:textColor="@color/text"
+                android:textSize="30sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/subject"
+                style="@style/Words"
+                android:layout_marginTop="8dp"
+                android:ellipsize="end"
+                android:maxLines="3"
+                android:textColor="@color/text"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/progress"
+                style="@style/Words"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/accent"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/help"
+                style="@style/Words"
+                android:layout_marginTop="8dp" />
+            <EditText
+                android:id="@+id/link"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
                 android:background="@drawable/field"
-                android:hint="Paste a link"
-                android:imeOptions="actionDone"
+                android:gravity="center"
+                android:hint="@string/link_goes_here"
+                android:imeOptions="actionGo"
                 android:importantForAutofill="no"
                 android:inputType="textUri"
                 android:maxLines="1"
@@ -53,50 +108,46 @@
                 android:textColor="@color/text"
                 android:textColorHint="@color/text2"
                 android:textSize="17sp" />
-            <Button
-                android:id="@+id/paste"
-                style="@style/Small"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:minHeight="56dp"
-                android:text="Paste" />
+            <TextView
+                android:id="@+id/problem"
+                style="@style/Words"
+                android:layout_marginTop="14dp"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="@color/error"
+                android:visibility="gone" />
         </LinearLayout>
         <LinearLayout
-            android:id="@+id/choices"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:visibility="gone">
+            android:padding="24dp">
             <Button
                 android:id="@+id/video"
                 style="@style/Big"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:text="Save video" />
+                android:text="@string/save_video" />
             <Button
                 android:id="@+id/song"
                 style="@style/Big"
+                android:text="@string/save_song" />
+            <Button
+                android:id="@+id/go"
+                style="@style/Big" />
+            <Button
+                android:id="@+id/back"
+                style="@style/Quiet"
+                android:layout_marginTop="8dp" />
+            <TextView
+                android:id="@+id/earlier"
+                style="@style/Words"
+                android:layout_marginTop="20dp"
+                android:accessibilityHeading="true"
+                android:gravity="start"
+                android:text="@string/earlier" />
+            <LinearLayout
+                android:id="@+id/saves"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Save song" />
+                android:orientation="vertical" />
         </LinearLayout>
-        <TextView
-            android:id="@+id/problem"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:accessibilityLiveRegion="polite"
-            android:textColor="@color/error"
-            android:textSize="16sp"
-            android:visibility="gone" />
-        <LinearLayout
-            android:id="@+id/saves"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
-            android:orientation="vertical" />
     </LinearLayout>
 </ScrollView>

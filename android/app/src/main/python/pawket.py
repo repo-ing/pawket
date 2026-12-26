@@ -25,7 +25,7 @@ MAX_WHEEL = 20_000_000
 
 
 class Trouble(Exception):
-    """Something to tell the person, in their words."""
+    """Something to tell the person, by its name in `strings.xml`."""
 
 
 # --- Only public addresses -------------------------------------------------
@@ -198,26 +198,26 @@ def choose(formats, wanted):
 
 # --- Fetching ---------------------------------------------------------------
 
-NOTHING = "Pawket can’t find a video or a song at that link."
-FAILED = "That didn’t work. Try again, or try another link."
-SAY = (
-    (r"no space", "Your phone is full. Make some room, then try again."),
+# What went wrong, by its name in `strings.xml`: the app has the words, in the
+# phone's own language.
+NOTHING = "nothing"
+FAILED = "failed"
+PROBLEMS = (
+    (r"no space", "full"),
     (r"not a public address|unsupported url|no video|no media|not a valid url|no formats", NOTHING),
-    (r"\bdrm\b", "Its site keeps that one locked, so it can’t be saved."),
-    (r"name or service|address associated|timed out|network|unreachable|connection|resolve",
-     "Pawket can’t reach that. Check your internet, then try again."),
-    (r"\bcountry\b|\bregion|\bgeo", "That one can’t be played in your country."),
-    (r"\bprivate\b|\blog(ged)?[- ]?in\b|sign in|\baccount|members|subscri|\bage\b",
-     "That one needs an account, so Pawket can’t get it."),
-    (r"unavailable|does not exist|removed|deleted|\b404\b|\b410\b", "That one isn’t there anymore."),
+    (r"\bdrm\b", "locked"),
+    (r"name or service|address associated|timed out|network|unreachable|connection|resolve", "offline"),
+    (r"\bcountry\b|\bregion|\bgeo", "country"),
+    (r"\bprivate\b|\blog(ged)?[- ]?in\b|sign in|\baccount|members|subscri|\bage\b", "account"),
+    (r"unavailable|does not exist|removed|deleted|\b404\b|\b410\b", "gone"),
 )
 
 
-def in_plain_words(error):
+def problem_of(error):
     text = str(error)
-    for pattern, words in SAY:
+    for pattern, name in PROBLEMS:
         if re.search(pattern, text, re.IGNORECASE):
-            return words
+            return name
     return FAILED
 
 
@@ -257,7 +257,7 @@ def _one(info):
         raise Trouble(NOTHING)
     kind = (info.get("extractor_key") or "").lower()
     if any(word in kind for word in ("tab", "playlist", "set", "album", "user", "channel")):
-        raise Trouble("That’s a whole list. Share one video or one song from it.")
+        raise Trouble("whole_list")
     return entries[0]
 
 
@@ -335,7 +335,7 @@ def fetch(link, wanted, folder, watcher):
         with yt_dlp.YoutubeDL(options) as ydl:
             info = _one(ydl.extract_info(link, download=False))
             if info.get("is_live"):
-                raise Trouble("That’s still live. Try again when it’s over.")
+                raise Trouble("live")
             if watcher.stopped():
                 raise stop()
             watcher.title(info.get("title") or "")
@@ -373,4 +373,4 @@ def fetch(link, wanted, folder, watcher):
         return json.dumps({"error": str(error)})
     except Exception as error:
         print("could not save:", type(error).__name__, error)
-        return json.dumps({"error": in_plain_words(error)})
+        return json.dumps({"error": problem_of(error)})

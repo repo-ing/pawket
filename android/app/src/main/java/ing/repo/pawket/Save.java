@@ -14,14 +14,23 @@ final class Save {
     /** Where it is, once saved. */
     Uri file;
     String type;
-    /** What went wrong, in plain words. */
-    String problem;
+    /** What went wrong, as a text of the app. */
+    int problem;
     volatile boolean stopped;
 
     Save(String link, boolean song) {
         this.link = link;
         this.song = song;
-        this.title = link.replaceFirst("^https://(www\\.)?", "");
+        this.title = nameOf(link);
+    }
+
+    /** What to call it before its title is known. */
+    static String nameOf(String link) {
+        return link.replaceFirst("^https://(www\\.)?", "");
+    }
+
+    boolean isSong() {
+        return type != null && type.startsWith("audio/");
     }
 
     boolean isBusy() {

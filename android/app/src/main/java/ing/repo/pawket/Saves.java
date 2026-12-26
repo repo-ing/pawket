@@ -17,14 +17,14 @@ import org.json.JSONObject;
 
 /** The list of saves, newest first, worked through one at a time. */
 final class Saves {
-    static final String FAILED = "That didn’t work. Try again, or try another link.";
-
     private final Context context;
     private final Engine engine;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Save> all = new ArrayList<>();
     private final List<Runnable> listeners = new ArrayList<>();
+    /** The one on the screen. */
+    Save shown;
 
     Saves(Context context) {
         this.context = context;
@@ -72,6 +72,7 @@ final class Saves {
     void add(String link, boolean song) {
         Save save = new Save(link, song);
         all.add(0, save);
+        shown = save;
         SaveService.start(context);
         worker.execute(() -> run(save));
         changed();
@@ -79,13 +80,45 @@ final class Saves {
 
     void stop(Save save) {
         save.stopped = true;
+        remove(save);
+    }
+
+    /** Off the list. One that is still being saved takes its place on the screen. */
+    void remove(Save save) {
         all.remove(save);
+        shown = current();
         changed();
     }
 
-    void remove(Save save) {
+    void again(Save save) {
         all.remove(save);
-        changed();
+        add(save.link, save.song);
+    }
+
+    /** The words for what `pawket.py` says went wrong. */
+    private static int wordsFor(String problem) {
+        switch (problem) {
+            case "full":
+                return R.string.full;
+            case "nothing":
+                return R.string.nothing;
+            case "locked":
+                return R.string.locked;
+            case "offline":
+                return R.string.offline;
+            case "country":
+                return R.string.country;
+            case "account":
+                return R.string.account;
+            case "gone":
+                return R.string.gone;
+            case "whole_list":
+                return R.string.whole_list;
+            case "live":
+                return R.string.live;
+            default:
+                return R.string.failed;
+        }
     }
 
     private void run(Save save) {
@@ -98,7 +131,7 @@ final class Saves {
         });
         File folder = new File(context.getCacheDir(), "saving");
         clear(folder);
-        String problem = null;
+        int problem = 0;
         try {
             if (!folder.mkdirs()) {
                 throw new IOException("no folder");
@@ -128,19 +161,19 @@ final class Saves {
                 }
             });
             if (said.has("error")) {
-                problem = said.getString("error");
+                problem = wordsFor(said.getString("error"));
             } else if (!said.has("stopped")) {
                 keep(save, said, folder);
             }
         } catch (IOException | JSONException | RuntimeException error) {
             Log.w("Pawket", "could not save", error);
             problem = String.valueOf(error.getMessage()).contains("ENOSPC")
-                    ? "Your phone is full. Make some room, then try again." : FAILED;
+                    ? R.string.full : R.string.failed;
         } finally {
             clear(folder);
         }
-        if (problem != null) {
-            String words = problem;
+        if (problem != 0) {
+            int words = problem;
             main.post(() -> {
                 save.state = Save.State.FAILED;
                 save.problem = words;

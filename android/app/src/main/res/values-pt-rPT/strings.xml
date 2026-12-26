@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="save_video">Guardar vídeo</string>
+    <string name="save_song">Guardar música</string>
+    <string name="paste_help">Em qualquer app, toque em Partilhar e depois em Pawket. Ou copie um link e cole aqui.</string>
+    <string name="not_a_link">Isso não é um link. Volte à outra app, toque em Partilhar e depois em Copiar link.</string>
+    <string name="getting_title">A preparar</string>
+    <string name="getting_help">Pode continuar a usar o telemóvel.</string>
+    <string name="waiting">À espera da vez</string>
+    <string name="starting">A começar</string>
+    <string name="saved_title">Está guardado</string>
+    <string name="in_music">Está nas suas apps de música.</string>
+    <string name="play">Reproduzir</string>
+    <string name="something_else">Guardar outra coisa</string>
+    <string name="no_player">Este telemóvel não tem uma app que reproduza isso.</string>
+    <string name="try_again">Tentar outra vez</string>
+    <string name="earlier">Guardados antes</string>
+    <string name="saving">A guardar</string>
+    <string name="failed">Tente outra vez ou use outro link.</string>
+    <string name="full">O seu telemóvel está cheio. Libere espaço e tente outra vez.</string>
+    <string name="locked">O site protege esse conteúdo, por isso não dá para guardar.</string>
+    <string name="offline">O Pawket não conseguiu abrir. Confira a sua internet e tente outra vez.</string>
+    <string name="account">Isso precisa de uma conta, por isso o Pawket não consegue guardar.</string>
+    <string name="whole_list">Isso é uma lista inteira. Partilhe só um vídeo ou uma música dela.</string>
+</resources>

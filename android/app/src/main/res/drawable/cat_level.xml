@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fills up from below as the file comes in. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/cat_empty" />
+    <item><clip android:clipOrientation="vertical" android:drawable="@drawable/cat_full" android:gravity="bottom" /></item>
+</layer-list>

@@ -28,7 +28,7 @@ public final class SaveService extends Service {
         super.onCreate();
         saves = ((App) getApplication()).saves;
         NotificationChannel channel =
-                new NotificationChannel(CHANNEL, "Saving", NotificationManager.IMPORTANCE_LOW);
+                new NotificationChannel(CHANNEL, getString(R.string.saving), NotificationManager.IMPORTANCE_LOW);
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
         saves.listen(listener);
     }
@@ -58,7 +58,7 @@ public final class SaveService extends Service {
         Intent open = new Intent(this, MainActivity.class);
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.notice)
-                .setContentTitle("Saving")
+                .setContentTitle(getString(R.string.saving))
                 .setContentText(save == null ? "" : save.title)
                 .setProgress(100, save == null ? 0 : save.percent, save == null || save.percent == 0)
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
