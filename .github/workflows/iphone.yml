@@ -18,7 +18,11 @@ concurrency:
 jobs:
   simulator:
     name: Simulated iPhone
-    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +40,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iphone
+          name: iphone-${{ matrix.mac }}
           path: |
             ${{ runner.temp }}/iphone
             !${{ runner.temp }}/iphone/build
