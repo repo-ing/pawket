@@ -336,7 +336,9 @@ priv fn phone_route(state: ServerState, request: ServerRequest, progress: Progre
 
 priv fn phone_page() -> str {
     let page = std.text.replace(WEB_INDEX, "__SESSION_TOKEN__", "")
-    std.text.replace(page, "name=\"pawket-surface\" content=\"web\"", "name=\"pawket-surface\" content=\"phone\"")
+    let phone = std.text.replace(page, " data-surface=\"web\"", " data-surface=\"phone\"")
+    // With it, a Home Screen icon would open the page without its key.
+    std.text.replace(phone, "<link rel=\"manifest\" href=\"/manifest.webmanifest\">", "")
 }
 
 priv fn phone_cant() -> ServerReply { ServerReply.error(404, "not_found", PHONE_CANT) }

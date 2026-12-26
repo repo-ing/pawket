@@ -119,7 +119,8 @@ test "the phone's page has no code in it" {
         let key = pt_turn_on(state)?
         let page = pt_ask(state, "GET", "/", [], "")
         assert page.status == 200
-        assert page.body.contains("name=\"pawket-surface\" content=\"phone\"")
+        assert page.body.contains("data-surface=\"phone\"") && !page.body.contains("data-surface=\"web\"")
+        assert !page.body.contains("rel=\"manifest\"")
         assert !page.body.contains(state.token) && !page.body.contains(key) && !page.body.contains("__SESSION_TOKEN__")
         assert page.header("x-frame-options") == "DENY"
         assert pt_ask(state, "GET", "/style.css", [], "").status == 200

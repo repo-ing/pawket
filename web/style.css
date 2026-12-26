@@ -384,3 +384,26 @@ footer { border-top: 1px solid var(--line); }
 
 /* A link held over the page: show where it will land. */
 body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6px; }
+
+/* Use it on your phone: the code to scan, and what the phone itself shows. */
+[data-surface="phone"] .not-on-phone, :root:not([data-surface="phone"]) .only-on-phone { display: none !important; }
+.phone { padding-bottom: 0; color: var(--text-2); font-size: 0.9062rem; line-height: 1.6; }
+.phone h2 { margin-bottom: 8px; color: var(--text); }
+.phone-code { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; margin-top: 18px; }
+.phone-code[hidden] { display: none; }
+.phone-code p { flex: 1 1 220px; }
+.phone-code strong { color: var(--text); font-weight: 550; }
+/* Dark on white in both themes: cameras read it best that way. */
+.phone-qr { flex: 0 0 auto; width: 13rem; max-width: 100%; border-radius: 12px; background: #fff; overflow: hidden; forced-color-adjust: none; }
+.phone-qr svg { display: block; width: 100%; height: auto; fill: #000; stroke: none; shape-rendering: crispEdges; }
+.phone-status { margin-top: 12px; color: var(--text); }
+.phone-status:empty { display: none; }
+.phone-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
+.phone .fine-print { color: var(--muted); font-size: 0.8125rem; }
+.phone-hint { padding: 2px 18px 14px; color: var(--text-2); font-size: 0.8438rem; line-height: 1.5; }
+.job a.take-file { display: flex; align-items: center; justify-content: center; min-height: 3.25rem; padding: 8px 16px; border: 0; border-radius: 12px; background: var(--button); color: var(--on-button); font-size: 1.0625rem; font-weight: 600; text-decoration: none; }
+[data-surface="phone"] .job { grid-template-columns: minmax(0, 1fr); }
+[data-surface="phone"] .job-actions { justify-content: stretch; }
+[data-surface="phone"] .job-actions > * { flex: 1; min-height: 2.75rem; }
+/* iPhones zoom into any box with smaller text. */
+[data-surface="phone"] #url-input { font-size: 1rem; }

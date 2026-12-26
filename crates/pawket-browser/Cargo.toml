@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+qrcodegen = "1.8"
 serde = { version = "1", features = ["derive"] }
 
 # The browser UI itself only exists in the WebAssembly build; native builds

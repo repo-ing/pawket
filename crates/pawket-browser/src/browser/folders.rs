@@ -1,7 +1,7 @@
 //! The folders of saves on the page: which ones there are, opening one, and
 //! adding its songs to Apple Music when the person presses the button.
 
-use super::{document, element, hidden, human_bytes, request_json, Shared};
+use super::{document, element, hidden, human_bytes, request_json, Shared, Surface};
 use serde::Deserialize;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
@@ -83,7 +83,7 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
 
 /// Fetch and draw the folders. An engine without them leaves the list out.
 pub(super) async fn load(state: &Shared) {
-    if element(LIST).is_err() {
+    if element(LIST).is_err() || state.borrow().surface == Surface::Phone {
         return;
     }
     let connection = state.borrow().connection.clone();

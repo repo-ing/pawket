@@ -1,6 +1,6 @@
 # Local HTTP API
 
-Base URL: `http://127.0.0.1:3987` by default. This release is local-only. The Rust server refuses a non-loopback bind address.
+Base URL: `http://127.0.0.1:3987` by default. The server refuses a non-loopback bind address. A phone reaches it only through the [phone link](#the-phone-link), which is off until you turn it on.
 
 ## Authentication and transport
 
@@ -178,6 +178,27 @@ Requires `X-Pawket-Token`, because it names sites you have used. Returns what th
 ```
 
 `network` is a short local hash of this computer's network (see [How Pawket picks a route](GUIDE.md#how-pawket-picks-a-route)). Each entry covers one network, site and task (`inspect` or `save_audio`). `success_rate` starts from Pawket's built-in expectation and moves with each attempt. Counts fade over time, so they are not whole numbers. When the routes ahead of a route are at least 50% likely to all fail, that route starts alongside them. Learning never changes which answer is used. Routes are `x_native`, `youtube_catalog`, `direct_native`, `page_native`, `ytdlp`, `direct_audio` and `full_audio`. The data is kept in `routes.json` in the engine's state folder, capped at 256 entries.
+
+## GET /v1/phone, POST /v1/phone/{on|off|forget}
+
+Requires `X-Pawket-Token`. The first says whether the phone link is on; the others turn it on or off, or replace its key, so that every phone has to scan again:
+
+```json
+{"on":true,"link":"http://192.168.1.20:3988/#k=0123…","lasting":"http://my-mac.local:3988/#k=0123…"}
+```
+
+`link` is what the code on the page holds. `lasting` uses the computer's name, which stays the same when its address changes. `problem` says why there is no link, for example without a home network. The setting, the key and the port are kept in `phone.json` in the transfer folder, readable only by you.
+
+## The phone link
+
+While it is on, a second listener answers on the computer's home network address, on the first free port from 3988 to 3997, and keeps that port. It never listens on a public address. Send the key (what follows `#k=`) as `X-Pawket-Token`. It is not the pairing code, and the pairing code doesn't work here. `Host` and `Origin` are checked as above.
+
+A phone can use only `/health`, `/v1/inspect`, `/v1/jobs` (its own jobs, with `cancel`, `retry` and `delivered`), `/v1/files`, and:
+
+- `POST /v1/share` with `{"url":"…","want":"video"}` or `"song"`: starts the save that **Save video** or **Save song** would. `url` may have other words around the link. Returns `{"id":"…","title":"…"}`.
+- `GET /v1/share/{id}`: `{"state":"working|done|failed","title":"…","bytes_done":5,"bytes_total":10,"url":"/v1/files/…","filename":"clip.mp4","kind":"video","message":null}`. When it is done, `url` is the file, with its real media type.
+
+Everything else is refused, and nothing a phone saves goes into the computer's Pawket folder. The home network carries it as plain HTTP.
 
 ## GET /v1/files/{id}?ticket=...
 

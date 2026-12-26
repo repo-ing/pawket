@@ -2,7 +2,7 @@
 //! turned them on. Shown only while the page is out of sight: on screen, the
 //! Downloads list already says so.
 
-use super::{document, element, status, Job, Shared};
+use super::{document, element, status, Job, Shared, Surface};
 use crate::notice::{self, JobState};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -55,7 +55,13 @@ pub(super) fn after_refresh(state: &Shared, jobs: &[Job]) -> bool {
         })
         .collect();
     let previous = std::mem::take(&mut state.borrow_mut().watched_jobs);
-    let notices = notice::finished_since(&previous, &states);
+    let mut notices = notice::finished_since(&previous, &states);
+    if state.borrow().surface == Surface::Phone {
+        // It is on the computer still; the phone's own save comes next.
+        for ready in notices.iter_mut().filter(|notice| !notice.is_problem) {
+            ready.heading = "Ready to save to this phone".to_owned();
+        }
+    }
     let progress = {
         let mut state = state.borrow_mut();
         state.watched_jobs = notice::active_ids(&states);

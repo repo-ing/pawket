@@ -83,6 +83,17 @@ Every way in ends the same way: the link lands in the box and Pawket looks it up
 
 The address bar, a share sheet or the Mac app can open the page with a link, and Pawket looks it up as if you had pasted it. A link from another website opens the plain page instead: the browser marks such visits, and Pawket drops the link. Every lookup uses the same checks as any other: public addresses only. Nothing is saved until you choose to.
 
+### On your phone
+
+Your phone can save through your computer. On the Pawket page, open **More**, and under **Use it on your phone** press **Turn on**. Point the phone's camera at the code and tap the link that shows up.
+
+- **Paste a link** on the phone, press **Save video** or **Save song**, then **Save to this phone**. The computer must be on, with Pawket open, and on the same Wi-Fi.
+- **Keep it handy.** Add the page to your phone's Home Screen. If it stops opening, the computer has a new address on your Wi-Fi: scan the code again.
+- **iPhone.** Files go to the Files app, under Downloads. To put a video in Photos, open it there, tap Share, then Save.
+- **If the page doesn't open**, your computer's firewall may be asking: press **Allow** when it says Pawket wants to accept incoming connections. Some guest and work Wi-Fi keeps devices apart, and then it can't work.
+- **Who can use it.** Only phones that scanned the code. They see their own saves, not your folders or history. **Make a new code** shuts out every phone that scanned the old one, and **Turn off** closes it. It stays on, also after a restart, until you turn it off.
+- **Use it at home.** The page isn't encrypted, so somebody else on the same Wi-Fi could see what you save.
+
 ### How Pawket picks a route
 
 There is often more than one way to read a link. Pawket has its own reader for X posts, direct files and ordinary pages. It can read YouTube's public format list without starting yt-dlp. With yt-dlp installed, it can use yt-dlp for all of them.
@@ -439,6 +450,7 @@ The Rust `xtask` builds `pawket-browser`, generates its browser bindings, and co
 - HLS playlists, keys and segments come over the same checked connections: every address in a playlist, and every redirect, must be public HTTPS on port 443. Playlists are capped at 16 MiB. FFmpeg gets only open files and pipes, never an address from a playlist, and may read only the containers HLS uses. An HLS save starts with 8 connections to a host (4 for separate sound), adds more while that makes it faster (up to 16, and 8 for sound), and halves them when the site answers 429 or 503. Its progress is recorded about four times a second, less often on a slow disk, in hidden `.pawket-stream-…` files that a finished save removes and that are cleared after a day.
 - Whisper gets the sound as an opened file and a language code from a fixed list, never a link, a title or a path from a site. It runs one at a time with a time limit, and stops with the call that started it.
 - The local HTTP API checks Host, Origin, and its pairing token; completed file links use unguessable download tickets.
+- The phone link is the only part that listens beyond this computer. It is off until you turn it on, answers on the home network address only, needs its own key, and opens a small part of the API. See [The phone link](API.md#the-phone-link).
 - Queue recovery stores the original pasted link, including its query string, selected-format identity and final local path when applicable. The queue does not store extracted CDN links, cookies, pairing codes or download tickets. A signed media link pasted directly is still an original source link and is retained locally; if it expires, paste a fresh link.
 - There are no analytics, external font requests, cloud accounts, or hard-coded API keys. Logins are opt-in: only `--cookies-from-browser` or `--cookies` hands yt-dlp your sessions.
 - Outbound proxy transport is intentionally unsupported until it can preserve destination validation. Do not remove a required proxy to work around this limit.

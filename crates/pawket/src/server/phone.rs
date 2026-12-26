@@ -418,10 +418,12 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
 
 /// The same page, without any code in it: the phone brings its own.
 async fn index() -> Html<String> {
-    Html(INDEX.replace("__SESSION_TOKEN__", "").replace(
-        r#"name="pawket-surface" content="web""#,
-        r#"name="pawket-surface" content="phone""#,
-    ))
+    let page = INDEX
+        .replace("__SESSION_TOKEN__", "")
+        .replace(r#" data-surface="web""#, r#" data-surface="phone""#)
+        // With it, a Home Screen icon would open the page without its key.
+        .replace(r#"<link rel="manifest" href="/manifest.webmanifest">"#, "");
+    Html(page)
 }
 
 fn jobs_of(state: &AppState, client: &str) -> Vec<crate::jobs::JobView> {

@@ -162,7 +162,8 @@ async fn the_page_has_no_code_in_it() {
     let page = ask(&router, Method::GET, "/", &[], "").await;
     let text = String::from_utf8(page.body).unwrap();
     assert_eq!(page.status, StatusCode::OK);
-    assert!(text.contains(r#"name="pawket-surface" content="phone""#));
+    assert!(text.contains(r#"data-surface="phone""#) && !text.contains(r#"data-surface="web""#));
+    assert!(!text.contains("rel=\"manifest\""));
     assert!(!text.contains(&state.token) && !text.contains(&key));
     assert!(!text.contains("__SESSION_TOKEN__"));
     assert_eq!(page.headers["x-frame-options"], "DENY");

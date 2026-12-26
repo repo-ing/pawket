@@ -9,6 +9,7 @@ mod browser;
 pub mod intake;
 pub mod notice;
 pub mod picker;
+pub mod qr;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
