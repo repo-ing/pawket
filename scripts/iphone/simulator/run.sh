@@ -11,7 +11,7 @@ mkdir -p "$2/shots" "$2/pawket"
 out=$(cd "$2" && pwd)
 shift 2
 tests=("$@")
-[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut BigText)
+[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut TextProbe BigText)
 clip=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
 port=4351
 
@@ -21,11 +21,15 @@ address=$(ipconfig getifaddr en0 || ipconfig getifaddr en1) || { echo "This Mac 
 PAWKET_PHONE_ADDRESS=$address "$pawket" serve --port $port --output "$out/pawket" > "$out/pawket.log" 2>&1 &
 server=$!
 sim=
+probe=
 finish() {
   kill -INT $server 2>/dev/null
+  [ -z "$probe" ] || kill $probe 2>/dev/null
   [ -z "$sim" ] || xcrun simctl shutdown "$sim" 2>/dev/null
 }
 trap finish EXIT
+python3 -m http.server 4352 --directory "$here" >/dev/null 2>&1 &
+probe=$!
 for _ in $(seq 50); do curl -fs -o /dev/null http://127.0.0.1:$port/health && break; sleep 0.2; done
 token=$(curl -fs http://127.0.0.1:$port/ | sed -n 's/.*pawket-token" content="\([a-z0-9]*\)".*/\1/p')
 link=$(curl -fs -H "x-pawket-token: $token" -H 'content-type: application/json' -d '{}' http://127.0.0.1:$port/v1/phone/on | jq -r '.link // empty')
@@ -48,11 +52,12 @@ xcodebuild build-for-testing -quiet -project "$here/Phone.xcodeproj" -scheme Pho
 failed=0
 for test in "${tests[@]}"; do
   size=large
-  [ "$test" != BigText ] || size=accessibility-extra-extra-extra-large
+  case $test in BigText | TextProbe) size=accessibility-extra-extra-extra-large ;; esac
   xcrun simctl ui "$sim" content_size $size
   printf %s "$clip" | xcrun simctl pbcopy "$sim"
+  xcrun simctl terminate "$sim" com.apple.mobilesafari 2>/dev/null
   start=$SECONDS
-  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots \
+  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots TEST_RUNNER_PAWKET_PROBE=http://$address:4352/probe.html \
     xcodebuild test-without-building -project "$here/Phone.xcodeproj" -scheme PhoneTests \
     -destination "id=$sim" -derivedDataPath "$out/build" -only-testing "PhoneTests/PhoneTests/test$test" \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 300 > "$out/$test.log" 2>&1

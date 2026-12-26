@@ -1,0 +1,19 @@
+<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>probe</title>
+<body style="font:16px monospace"><div id="out"></div><p style="font:-apple-system-body">plain body text</p>
+<script>
+const seen = [];
+function size(parent, how) {
+  const it = document.createElement('span');
+  if (how === 'css') it.style.setProperty('font', '-apple-system-body'); else it.style.font = '-apple-system-body';
+  parent.append(it);
+  const value = getComputedStyle(it).getPropertyValue('font-size');
+  it.remove();
+  return value;
+}
+function look(when) {
+  seen.push(`${when} html=${size(document.documentElement, 'css')} body=${size(document.body, 'x')} vis=${document.visibilityState}`);
+  document.getElementById('out').innerHTML = seen.map(line => `<p>${line}</p>`).join('');
+}
+look('start'); setTimeout(() => look('1s'), 1000); setTimeout(() => look('5s'), 5000);
+addEventListener('visibilitychange', () => look('seen again'));
+</script>

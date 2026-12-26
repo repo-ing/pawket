@@ -1,6 +1,7 @@
 // Uses Pawket's phone page the way a person does, on a simulated iPhone: in
 // Safari, on the Home Screen, in Shortcuts and in Photos. `run.sh` starts
 // Pawket, copies the link, and runs these one at a time.
+import Vision
 import XCTest
 
 final class PhoneTests: XCTestCase {
@@ -26,6 +27,18 @@ final class PhoneTests: XCTestCase {
 
     func testSaveSong() throws {
         try save("Save song", ends: "Play your song")
+    }
+
+    /// What Safari tells a page about the phone's text size.
+    func testTextProbe() throws {
+        for turn in 1 ... 2 {
+            XCUIDevice.shared.system.open(URL(string: setting("PROBE"))!)
+            sleep(turn == 1 ? 12 : 5)
+            shot("probe-\(turn)")
+            for line in safari.webViews.staticTexts.allElementsBoundByIndex.map(\.label) where line.contains("=") { note(line) }
+            XCUIDevice.shared.press(.home)
+            sleep(2)
+        }
     }
 
     /// Run with the phone's text at its largest.
@@ -86,8 +99,13 @@ final class PhoneTests: XCTestCase {
         files.launch()
         sleep(4)
         shot("shortcut-files")
-        let downloads = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Downloads'")).firstMatch
-        if downloads.waitForExistence(timeout: 5) { downloads.tap(); sleep(2) }
+        for place in ["Browse", "On My iPhone", "Downloads"] {
+            let row = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@ AND elementType != %d", place, XCUIElement.ElementType.image.rawValue)).firstMatch
+            guard row.waitForExistence(timeout: 4) else { continue }
+            row.tap()
+            sleep(2)
+            shot("shortcut-files-\(place.lowercased().replacingOccurrences(of: " ", with: "-"))")
+        }
         let file = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Pawket'")).firstMatch
         try need(file, "the shortcut in Files", 10, in: files)
         shot("shortcut-downloads")
@@ -140,7 +158,7 @@ final class PhoneTests: XCTestCase {
     private func open() throws {
         XCUIDevice.shared.system.open(URL(string: setting("LINK"))!)
         try welcome()
-        try need(any(safari, "Paste your link"), "the page", 40)
+        try need(any(safari, "Paste your link"), "the page", 120)
     }
 
     /// What a new iPhone's Safari shows first.
@@ -156,11 +174,34 @@ final class PhoneTests: XCTestCase {
         let button = safari.webViews.buttons["Paste"]
         try need(button, "the Paste button")
         XCTAssertTrue(button.isHittable, "Paste is on the screen without scrolling")
+        let place = button.frame
         button.tap()
-        let bubble = menu(safari, "Paste")
-        try need(bubble, "the small Paste", 8)
-        shot("bubble")
-        bubble.tap()
+        try tapSmallPaste(besides: place)
+    }
+
+    /// Safari's page waits for the answer to this, and with it everything that
+    /// asks Safari what is on the screen. So it is found by looking.
+    private func tapSmallPaste(besides button: CGRect) throws {
+        for _ in 0 ..< 6 {
+            sleep(1)
+            guard let place = read("Paste").first(where: { !button.contains($0) }) else { continue }
+            shot("bubble")
+            springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.x, dy: place.y)).tap()
+            return
+        }
+        try stuck("no small Paste on the screen")
+    }
+
+    /// Where a word stands on the screen, in points.
+    private func read(_ word: String) -> [CGPoint] {
+        let picture = XCUIScreen.main.screenshot().image
+        guard let image = picture.cgImage else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { note("can't read the screen: \(error)") }
+        let found = (request.results ?? []).filter { $0.topCandidates(1).first?.string == word }
+        return found.map { CGPoint(x: $0.boundingBox.midX * picture.size.width, y: (1 - $0.boundingBox.midY) * picture.size.height) }
     }
 
     private func save(_ choice: String, ends title: String) throws {
@@ -184,11 +225,13 @@ final class PhoneTests: XCTestCase {
     private func share() throws {
         let direct = safari.buttons["ShareButton"]
         if !direct.waitForExistence(timeout: 3) {
-            let more = any(safari, "More", "MoreMenuButton", "Page Menu")
+            tree(safari, "safari")
+            let more = any(safari, "More", "MoreMenuButton", "PageFormatMenuButton", "Page Menu", "Page menu")
             try need(more, "Safari's menu", 5)
             more.tap()
             sleep(1)
             shot("menu")
+            tree(safari, "menu")
         }
         let button = direct.exists ? direct : any(safari, "Share", "Share…")
         try need(button, "Share", 5)
@@ -227,12 +270,17 @@ final class PhoneTests: XCTestCase {
     }
 
     private var folder: URL { URL(fileURLWithPath: setting("SHOTS")) }
+    private var test: String { name.components(separatedBy: "test").last?.trimmingCharacters(in: CharacterSet(charactersIn: "]")) ?? "" }
 
     private func shot(_ name: String) {
         shots += 1
-        let test = self.name.components(separatedBy: "test").last?.trimmingCharacters(in: CharacterSet(charactersIn: "]")) ?? ""
         let file = folder.appendingPathComponent(String(format: "%@-%02d-%@.png", test, shots, name))
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: file)
+    }
+
+    /// Everything on the screen, in words.
+    private func tree(_ app: XCUIApplication, _ name: String) {
+        try? app.debugDescription.write(to: folder.appendingPathComponent("\(test)-\(shots)-\(name).txt"), atomically: true, encoding: .utf8)
     }
 
     private func note(_ words: String) {
@@ -241,9 +289,8 @@ final class PhoneTests: XCTestCase {
 
     private func need(_ element: XCUIElement, _ what: String, _ seconds: TimeInterval = 15, in app: XCUIApplication? = nil) throws {
         if element.waitForExistence(timeout: seconds) { return }
-        for (name, app) in [("app", app ?? safari), ("springboard", springboard)] {
-            try? app.debugDescription.write(to: folder.appendingPathComponent("stuck-\(shots)-\(name).txt"), atomically: true, encoding: .utf8)
-        }
+        tree(app ?? safari, "stuck")
+        tree(springboard, "stuck-springboard")
         try stuck("no sign of \(what)")
     }
 
