@@ -1,6 +1,20 @@
 <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>probe</title>
-<body style="font:16px monospace"><div id="out"></div><p style="font:-apple-system-body">plain body text</p>
+<body style="font:16px monospace"><div id="links"></div><div id="out"></div><p style="font:-apple-system-body">plain body text</p>
 <script>
+const clip = new URLSearchParams(location.search).get('clip') || '';
+const near = `${location.origin}/Pawket.shortcut`;
+const far = 'https://raw.githubusercontent.com/repo-ing/pawket/main/assets/iphone/Pawket.shortcut';
+for (const [name, to] of [
+  ['add near', `shortcuts://import-shortcut?name=Pawket&url=${encodeURIComponent(near)}`],
+  ['add far', `shortcuts://import-shortcut?name=Pawket&url=${encodeURIComponent(far)}`],
+  ['callback near', `shortcuts://x-callback-url/import-shortcut?name=Pawket&url=${encodeURIComponent(near)}`],
+  ['callback far', `shortcuts://x-callback-url/import-shortcut?name=Pawket&url=${encodeURIComponent(far)}`],
+  ['run it', `shortcuts://run-shortcut?name=Pawket&input=text&text=${encodeURIComponent(clip)}`],
+]) {
+  const it = document.createElement('a');
+  it.href = to; it.textContent = name; it.style.cssText = 'display:block;padding:12px;font-size:20px';
+  document.getElementById('links').append(it);
+}
 const seen = [];
 function size(parent, how) {
   const it = document.createElement('span');

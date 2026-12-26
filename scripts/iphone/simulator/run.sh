@@ -11,7 +11,7 @@ mkdir -p "$2/shots" "$2/pawket"
 out=$(cd "$2" && pwd)
 shift 2
 tests=("$@")
-[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut TextChanges BigText)
+[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon ImportLinks Shortcut RunLink TextChanges BigText)
 clip=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
 port=4351
 
@@ -28,7 +28,7 @@ finish() {
   [ -z "$sim" ] || xcrun simctl shutdown "$sim" 2>/dev/null
 }
 trap finish EXIT
-python3 -m http.server 4352 --directory "$here" >/dev/null 2>&1 &
+python3 "$here/probe.py" 4352 > "$out/probe.log" 2>&1 &
 probe=$!
 for _ in $(seq 50); do curl -fs -o /dev/null http://127.0.0.1:$port/health && break; sleep 0.2; done
 token=$(curl -fs http://127.0.0.1:$port/ | sed -n 's/.*pawket-token" content="\([a-z0-9]*\)".*/\1/p')

@@ -166,22 +166,78 @@ final class PhoneTests: XCTestCase {
         try reveal(pawket, in: safari)
         shot("share-pawket")
         pawket.tap()
-        var pressed: [String] = []
-        for _ in 0 ..< 40 {
-            sleep(1)
-            let words = read()
-            if words.contains(where: { $0.word.contains("Saved to Photos") }) { break }
-            let answers = ["Video", "Always Allow", "Allow", "Allow Once", "Allow Full Access", "Allow Access to All Photos", "OK"]
-            guard let answer = answers.lazy.compactMap({ answer in words.first { $0.word == answer } }).first else { continue }
-            pressed.append(answer.word)
-            shot("share-\(answer.word.lowercased().replacingOccurrences(of: " ", with: "-"))")
-            tap(answer.place)
-        }
-        note("answered: \(pressed.joined(separator: ", "))")
+        answer("share")
         shot("share-end")
         photos.launch()
         sleep(5)
         shot("photos")
+    }
+
+    /// Shorter ways to the shortcut: which of them does an iPhone take?
+    func testImportLinks() throws {
+        for name in ["add near", "add far", "callback near", "callback far"] {
+            try follow(name)
+            sleep(12)
+            shot(name.replacingOccurrences(of: " ", with: "-"))
+            note("\(name): \(words())")
+            shortcuts.terminate()
+            safari.terminate()
+        }
+        let file = setting("PROBE").replacingOccurrences(of: "probe.html", with: "Pawket.shortcut")
+        for type in ["application/x-apple-shortcut", "application/octet-stream", "application/x-plist"] {
+            XCUIDevice.shared.system.open(URL(string: file + "?type=" + type)!)
+            sleep(12)
+            shot("inline-" + type.replacingOccurrences(of: "/", with: "-"))
+            note("inline \(type): \(words())")
+            safari.terminate()
+        }
+    }
+
+    /// The shortcut, started by a link on a page instead of the Share button.
+    func testRunLink() throws {
+        try follow("run it")
+        answer("run")
+        shot("run-end")
+        photos.launch()
+        sleep(6)
+        shot("run-photos")
+    }
+
+    /// Tap a link of the probe page, and Open if Safari asks.
+    private func follow(_ name: String) throws {
+        let clip = setting("CLIP").addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        XCUIDevice.shared.system.open(URL(string: setting("PROBE") + "?clip=" + clip)!)
+        try welcome()
+        let link = safari.webViews.links[name]
+        try need(link, name, 60)
+        link.tap()
+        sleep(3)
+        shot("asks")
+        note("after tapping \(name): \(words())")
+        if let open = read().last(where: { $0.word == "Open" }) { tap(open.place) }
+    }
+
+    private func words() -> String {
+        read().map(\.word).joined(separator: " | ")
+    }
+
+    /// Say yes to whatever the shortcut asks, until it says it is done.
+    private func answer(_ name: String) {
+        var pressed: [String] = []
+        for turn in 0 ..< 45 {
+            sleep(1)
+            let words = read()
+            if words.contains(where: { $0.word.contains("Saved to Photos") }) { pressed.append("saved"); break }
+            let answers = ["Video", "Always Allow", "Allow", "Allow Once", "Allow Full Access", "Allow Access to All Photos", "OK"]
+            guard let answer = answers.lazy.compactMap({ answer in words.first { $0.word == answer } }).first else {
+                if turn % 15 == 14 { shot("\(name)-wait") }
+                continue
+            }
+            pressed.append(answer.word)
+            shot("\(name)-\(answer.word.lowercased().replacingOccurrences(of: " ", with: "-"))")
+            tap(answer.place)
+        }
+        note("answered: \(pressed.joined(separator: ", "))")
     }
 
     // MARK: - The page
