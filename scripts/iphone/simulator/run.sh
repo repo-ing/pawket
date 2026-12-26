@@ -20,9 +20,12 @@ port=4351
 address=$(ipconfig getifaddr en0 || ipconfig getifaddr en1) || { echo "This Mac isn't on a network"; exit 1; }
 PAWKET_PHONE_ADDRESS=$address "$pawket" serve --port $port --output "$out/pawket" > "$out/pawket.log" 2>&1 &
 server=$!
+python3 "$here/probe.py" 4352 > "$out/probe.log" 2>&1 &
+probe=$!
 sim=
 finish() {
   kill -INT $server 2>/dev/null
+  kill $probe 2>/dev/null
   [ -z "$sim" ] || xcrun simctl shutdown "$sim" 2>/dev/null
 }
 trap finish EXIT
@@ -55,12 +58,14 @@ for test in "${tests[@]}"; do
   start=$SECONDS
   # While the page is open, for the test that watches it change.
   [ "$test" != TextChanges ] || (sleep 60; xcrun simctl ui "$sim" content_size accessibility-extra-extra-extra-large) &
-  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots \
+  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots TEST_RUNNER_PAWKET_PROBE=http://$address:4352/Pawket.shortcut \
     xcodebuild test-without-building -project "$here/Phone.xcodeproj" -scheme PhoneTests \
     -destination "id=$sim" -derivedDataPath "$out/build" -only-testing "PhoneTests/PhoneTests/test$test" \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 600 > "$out/$test.log" 2>&1
   code=$?
   word=passed
+  xcrun simctl spawn "$sim" log show --style compact --last "$((SECONDS - start + 5))s" --info \
+    --predicate 'process == "Shortcuts" OR process == "siriactionsd" OR process == "BackgroundShortcutRunner"' 2>/dev/null | sed 's/#k=[a-z0-9]*/#k=…/g' | tail -6000 > "$out/$test.phone.log"
   [ $code -eq 0 ] || { word=FAILED; failed=1; }
   echo "$test: $word in $((SECONDS - start)) s"
   grep -h -E 'NOTE: |error: ' "$out/$test.log" | sort -u | sed 's/#k=[a-z0-9]*/#k=…/g; s/^/    /'
