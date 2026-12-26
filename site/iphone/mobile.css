@@ -13,3 +13,4 @@ summary { min-height: 44px; padding-block: .5rem; }
 #ready { width: 100%; }
 #share-tip { margin: 1.25rem 0; }
 input[aria-invalid="true"] { border-color: #f0aaa8; }
+main p { margin-top: 1rem; }

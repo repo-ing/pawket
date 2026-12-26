@@ -13,7 +13,7 @@ Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved 
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
-[Get Pawket for iPhone](https://repo-ing.github.io/pawket/iphone/) to save supported video links on the phone using a-Shell mini and the SW-DLT share shortcut.
+Pawket for iPhone isn’t working right now: the shortcut it used has shut down. A new way to save from a phone is on the way.
 
 ## Install
 
