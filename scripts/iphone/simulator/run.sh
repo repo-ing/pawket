@@ -39,11 +39,18 @@ sim=$(xcrun simctl list devices available --json | jq -r '
 xcrun simctl list devices available | grep "$sim"
 xcrun simctl bootstatus "$sim" -b > "$out/boot.log" 2>&1
 # A new iPhone is busy with itself at first, too busy to show anything.
-for _ in $(seq 20); do
-  sleep 10
-  start=$SECONDS
-  xcrun simctl io "$sim" screenshot "$out/warm.png" > /dev/null 2>&1 && [ $((SECONDS - start)) -lt 3 ] && [ $SECONDS -gt 90 ] && break
-done
+settle() {
+  local since=$SECONDS start
+  for _ in $(seq 20); do
+    sleep 10
+    start=$SECONDS
+    xcrun simctl io "$sim" screenshot "$out/warm.png" > /dev/null 2>&1 && [ $((SECONDS - start)) -lt 3 ] && [ $((SECONDS - since)) -gt 60 ] && break
+  done
+}
+settle
+# And Safari takes so long to open the first time that a test gives up on it.
+xcrun simctl openurl "$sim" "${link%%#*}health"
+settle
 echo "Ready after $SECONDS s"
 xcrun simctl listapps "$sim" | grep -o 'CFBundleIdentifier = "[^"]*"' | sort -u > "$out/apps.txt"
 home=$(xcrun simctl getenv "$sim" HOME)
@@ -74,7 +81,7 @@ for test in "${tests[@]}"; do
   echo "$test: $word in $((SECONDS - start)) s"
   grep -h -E 'NOTE: |error: ' "$out/$test.log" | sort -u | sed 's/#k=[a-z0-9]*/#k=…/g; s/^/    /'
   find "$home" \( -name 'sintel*' -o -path '*/Media/DCIM/*' \) -type f -newer "$out/boot.log" 2>/dev/null | while read -r file; do
-    about=$(ffprobe -v error -show_entries stream=codec_name:format=duration -of csv=p=0 "$file" 2>/dev/null | sort -u | head -4 | tr '\n' ' ')
+    about=$(ffmpeg -hide_banner -i "$file" 2>&1 | grep -o -E 'Duration: [0-9:.]+|(Video|Audio): [a-z0-9]+' | tr '\n' ' ')
     echo "    on the phone: $(basename "$(dirname "$file")")/$(basename "$file") $about"
   done
 done

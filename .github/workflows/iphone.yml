@@ -28,13 +28,16 @@ jobs:
           - mac: macos-26-intel
             pawket: target/release/pawket
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
         if: runner.arch == 'ARM64'
-      - name: FFmpeg
-        run: brew install --quiet ffmpeg
+      # Homebrew would build FFmpeg from its source on an Intel Mac.
+      - name: The media tools that come with Pawket
+        run: |
+          python3 scripts/release/media_tools.py "macos-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}" "$RUNNER_TEMP/media"
+          echo "$RUNNER_TEMP/media/tools" >> "$GITHUB_PATH"
       - name: Build Pawket in Blood
         if: runner.arch == 'ARM64'
         working-directory: blood
@@ -45,7 +48,7 @@ jobs:
         if: runner.arch != 'ARM64'
         run: cargo build --release --locked -p pawket
       - name: Use it on an iPhone
-        run: scripts/iphone/simulator/run.sh ${{ matrix.pawket }} "$RUNNER_TEMP/iphone" Fold SaveVideo
+        run: scripts/iphone/simulator/run.sh ${{ matrix.pawket }} "$RUNNER_TEMP/iphone" SaveVideo Fold
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4

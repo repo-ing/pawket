@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 from zipfile import ZipFile
 
@@ -41,3 +42,9 @@ def stage_tools(platform, directory):
         tool.chmod(0o755)
         staged.append(tool)
     return staged
+
+
+if __name__ == "__main__":
+    folder = Path(sys.argv[2])
+    folder.mkdir(parents=True, exist_ok=True)
+    stage_tools(sys.argv[1], folder)
