@@ -1,6 +1,8 @@
 //! When to tell someone a background save finished, and what to say. Pure
 //! rules, tested natively; the browser module shows the notification.
 
+use crate::languages::Language;
+
 /// What a job looks like to the notice rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobState<'a> {
@@ -93,7 +95,7 @@ const FEW: usize = 3;
 
 /// What a screen reader should say about the queue, if anything: each file
 /// of a small group, and for a playlist only problems and the end.
-pub fn news(finished: &[Notice], progress: &Progress) -> Option<String> {
+pub fn news(finished: &[Notice], progress: &Progress, language: Language) -> Option<String> {
     if finished.is_empty() {
         return None;
     }
@@ -101,13 +103,16 @@ pub fn news(finished: &[Notice], progress: &Progress) -> Option<String> {
     let mut lines: Vec<String> = finished
         .iter()
         .filter(|notice| is_few || notice.is_problem)
-        .map(|notice| format!("{}: {}.", notice.heading, notice.body.trim_end_matches('.')))
+        .map(|notice| {
+            let heading = language.say(&notice.heading);
+            format!("{heading}: {}.", notice.body.trim_end_matches('.'))
+        })
         .collect();
     if progress.active == 0 && progress.total > 1 {
-        lines.push(match progress.failed {
+        lines.push(language.say(&match progress.failed {
             0 => format!("All {} files saved.", progress.saved),
             failed => format!("Finished. {} saved, {failed} didn’t work.", progress.saved),
-        });
+        }));
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
@@ -242,16 +247,26 @@ mod tests {
         let middle = at(["queued", "queued", "running", "failed", "done"]);
         let progress = follow(&mut batch, &middle);
         assert_eq!(progress.label().as_deref(), Some("1 of 5 saved"));
-        let said = news(&finished_since(&watched, &middle), &progress).unwrap();
+        let said = news(
+            &finished_since(&watched, &middle),
+            &progress,
+            Language::English,
+        )
+        .unwrap();
         assert_eq!(said, "Couldn’t save: Me at the zoo.");
         let watched = active_ids(&middle);
 
         let end = at(["done", "done", "done", "failed", "done"]);
         let progress = follow(&mut batch, &end);
         assert_eq!(progress.label(), None);
-        let said = news(&finished_since(&watched, &end), &progress).unwrap();
+        let said = news(
+            &finished_since(&watched, &end),
+            &progress,
+            Language::English,
+        )
+        .unwrap();
         assert_eq!(said, "Finished. 4 saved, 1 didn’t work.");
-        assert_eq!(news(&[], &progress), None);
+        assert_eq!(news(&[], &progress, Language::English), None);
     }
 
     #[test]
@@ -262,7 +277,10 @@ mod tests {
             ..job("a", "done")
         }];
         let progress = follow(&mut batch, &done);
-        let said = news(&finished_since(&["a".into()], &done), &progress);
+        let finished = finished_since(&["a".into()], &done);
+        let spanish = news(&finished, &progress, Language::Spanish);
+        assert_eq!(spanish.as_deref(), Some("Guardado: horse.mp3."));
+        let said = news(&finished, &progress, Language::English);
         assert_eq!(said.as_deref(), Some("Saved: horse.mp3."));
     }
 

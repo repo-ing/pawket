@@ -37,10 +37,17 @@ const letPaste = words => {
   };
 };
 
+/** The size a person chose for text on an iPhone, as only Safari tells it. */
+const letGrow = size => {
+  const look = window.getComputedStyle.bind(window);
+  window.getComputedStyle = element => element.id === 'text-size' ? { getPropertyValue: () => `${size}px` } : look(element);
+};
+
 /** One page with an engine of its own. */
-async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent, clipboard } = {}) {
-  const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height }, colorScheme: light ? 'light' : 'dark', userAgent: agent, isMobile: phone, hasTouch: phone });
+async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent, clipboard, textSize, language } = {}) {
+  const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height }, colorScheme: light ? 'light' : 'dark', userAgent: agent, locale: language, isMobile: phone, hasTouch: phone });
   if (clipboard) await context.addInitScript(letPaste, clipboard);
+  if (textSize) await context.addInitScript(letGrow, textSize);
   const page = await context.newPage();
   const engine = { errors: [], asked: [], posted: [], jobs: [], taken: [], key: phone ? key : token, down: false,
     phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0 };
@@ -272,17 +279,133 @@ async function quickly(browser, base) {
   await page.tap('#save-video');
   await step(page, 'getting');
   assert.match(await text(page, '#step-note'), /tap Download/);
+  await page.waitForFunction(() => document.querySelector('#step-spoken').textContent === '50%');
+  assert.equal(await page.locator('#step-spoken').getAttribute('role'), 'status', 'said aloud');
   finish(engine);
   await step(page, 'find');
   assert.deepEqual(engine.taken, ['a-clip.mp4'], 'once');
   assert.ok(await page.locator('#take').isVisible(), 'and again when it didn’t come');
+  // The shortcut would have saved these steps.
+  assert.equal(await text(page, '#one-tap-title'), 'Skip these steps next time');
+  assert.equal(await page.locator('#earlier').isVisible(), false);
+  await page.tap('#one-tap summary');
+  await page.tap('#get-shortcut');
+  assert.ok(await page.locator('#one-tap li').first().isVisible(), 'the steps stay while they are followed');
   await page.tap('#step-go');
   await step(page, 'paste');
   assert.equal(await mainButton(page), 'Paste');
   assert.ok(await fits(page));
   assert.deepEqual(engine.errors, []);
   await close();
-  return 'the Paste button, a file that comes by itself';
+  return 'the Paste button, a file that comes by itself, the shortcut offered';
+}
+
+/** Text at twice its size, as some people have their phone. */
+async function bigText(browser, base) {
+  for (const [textSize, percent] of [[17, 100], [14, 100], [23, 135], [53, 200]]) {
+    const { page, engine, close } = await open(browser, base, { phone: true, width: 320, height: 568, hash: `#k=${key}`, agent: iPhone, clipboard: LINK, textSize });
+    assert.equal(await page.evaluate(() => document.documentElement.style.fontSize), `${percent}%`);
+    const reachable = async () => {
+      assert.ok(await fits(page), `fits across at ${percent}%`);
+      const cut = await page.evaluate(() => [...document.querySelectorAll('button, a, p, h1, li, summary, label')]
+        .filter(it => it.checkVisibility() && !it.classList.contains('visually-hidden') && !it.classList.contains('skip-link') && it.scrollWidth > it.clientWidth + 1 && getComputedStyle(it).display !== 'inline')
+        .map(it => it.id || it.className || it.textContent));
+      assert.deepEqual(cut, [], `nothing is cut off at ${percent}%`);
+      const outside = await page.evaluate(() => [...document.querySelectorAll('header *, main *')]
+        .filter(it => it.checkVisibility() && !it.closest('.visually-hidden, svg') && it.getBoundingClientRect().right > innerWidth + 1)
+        .map(it => it.id || it.className || it.tagName));
+      assert.deepEqual(outside, [], `nothing runs off the screen at ${percent}%`);
+      const skip = await page.locator('.skip-link').evaluate(it => it.getBoundingClientRect().bottom);
+      assert.ok(skip <= 0, `the link for keyboards stays out of sight at ${percent}%`);
+    };
+    await reachable();
+    await page.tap('#step-go');
+    await step(page, 'choose');
+    await reachable();
+    await page.tap('#save-video');
+    await step(page, 'getting');
+    await reachable();
+    finish(engine);
+    await step(page, 'find');
+    await page.tap('#one-tap summary');
+    await reachable();
+    assert.deepEqual(engine.errors, []);
+    await close();
+  }
+  return 'text up to twice its size';
+}
+
+/** What is on the screen and what a screen reader is told, a line each. */
+const words = page => page.evaluate(() => {
+  const lines = [];
+  const seen = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  while (seen.nextNode()) {
+    const node = seen.currentNode;
+    const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    if (!element.checkVisibility() || element.closest('[translate="no"], #step-subject, script')) continue;
+    if (node === element) lines.push(node.getAttribute('aria-label'), node.placeholder);
+    else lines.push(node.data);
+  }
+  return lines.map(line => (line || '').trim()).filter(line => /[a-z]{2}/i.test(line));
+});
+
+/** Every step in the phone's language: nothing on it is still in English. */
+async function languages(browser, base) {
+  const walk = async language => {
+    const steps = [];
+    const { page, engine, close } = await open(browser, base, { phone: true, width: 320, height: 500, hash: `#k=${key}`, agent: iPhone, clipboard: ' ', language });
+    const look = async () => { assert.ok(await fits(page), `fits across in ${language}`); steps.push(await words(page)); };
+    await look();
+    await page.tap('#step-go');
+    await page.waitForFunction(() => document.querySelector('#status').textContent !== '');
+    await look();
+    engine.refuse = 'No files found at that link.';
+    await paste(page, LINK);
+    await step(page, 'trouble');
+    await look();
+    engine.refuse = null;
+    await page.tap('#step-go');
+    await step(page, 'choose');
+    await look();
+    await page.tap('#save-video');
+    await step(page, 'getting');
+    engine.jobs[0].bytes_total = null;
+    await page.waitForFunction(() => !document.querySelector('#step-progress').textContent.includes('%'));
+    await look();
+    finish(engine);
+    await step(page, 'find');
+    await page.tap('#one-tap summary');
+    await page.evaluate(() => { document.execCommand = () => false; });
+    await page.tap('#copy-phone-key');
+    await look();
+    await page.tap('#step-go');
+    await step(page, 'paste');
+    await page.tap('#earlier summary');
+    await look();
+    engine.items = 3;
+    await paste(page, LINK);
+    await step(page, 'choose');
+    await page.tap('#more-choices summary');
+    await look();
+    await page.tap('#save-song');
+    await step(page, 'many');
+    await look();
+    const lang = await page.getAttribute('html', 'lang');
+    assert.deepEqual(engine.errors, []);
+    await close();
+    return { steps, lang };
+  };
+  const [english, ...others] = await Promise.all(['en-US', 'es-MX', 'es-ES', 'pt-BR', 'pt-PT'].map(walk));
+  assert.equal(english.lang, 'en');
+  assert.deepEqual(others.map(it => it.lang), ['es', 'es-ES', 'pt-BR', 'pt-PT']);
+  // The same in any language: names, and what a file is.
+  const same = /^(Pawket|repo\.ing|MP3.*|\d+ kbps|(Video|Audio)( \d+)?|Downloads|Cancelar?)$/;
+  for (const { steps, lang } of others) {
+    assert.deepEqual(steps.map(lines => lines.length), english.steps.map(lines => lines.length), `${lang}: all of it is there`);
+    const left = steps.flatMap((lines, index) => lines.filter((line, at) => line === english.steps[index][at] && !same.test(line)));
+    assert.deepEqual(left, [], `${lang}: still in English`);
+  }
+  return 'Spanish and Portuguese, on both sides of the ocean';
 }
 
 async function mistakes(browser, base) {
@@ -395,7 +518,7 @@ async function main() {
   try {
     browser = await chromium.launch({ headless: true,
       executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH || undefined });
-    const results = await Promise.allSettled([computer, onPhone, quickly, mistakes, strangers].map(async check => {
+    const results = await Promise.allSettled([computer, onPhone, quickly, bigText, languages, mistakes, strangers].map(async check => {
       try { return await check(browser, base); } catch (error) { error.message = `${check.name}: ${error.message}`; throw error; }
     }));
     for (const result of results) {

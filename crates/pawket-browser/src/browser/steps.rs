@@ -3,7 +3,9 @@
 
 use super::{
     busy, change_job, clear_result, document, element, file_url, hidden, input, inspect,
-    picker_view, sleep_ms, watch_jobs, window, ApiError, Job, Shared, State, Surface,
+    picker_view,
+    say::{say, AS_IT_IS},
+    sleep_ms, watch_jobs, window, ApiError, Job, Shared, State, Surface,
 };
 use crate::{
     guide::{self, Found, Go, Save, Screen, Situation, Step},
@@ -18,6 +20,7 @@ const STORE: &str = "pawket.saves.v1";
 const TAKE: &str = "take";
 const FILES: &str = "step-files";
 const EARLIER: &str = "earlier-files";
+const SUBJECT: &str = "step-subject";
 const EARLIER_SHOWN: usize = 20;
 /// Which file a link or button on the page is about.
 const FILE: &str = "data-file";
@@ -43,6 +46,8 @@ pub(super) struct Steps {
     is_looking: bool,
     is_stranger: bool,
     can_paste: bool,
+    /// As it was when the page opened, so the steps stay while they are read.
+    has_shortcut: bool,
     /// Something was pressed here since the page opened. A phone may not take
     /// a file from a page nobody has touched.
     is_touched: bool,
@@ -63,6 +68,7 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
         let mut state = state.borrow_mut();
         state.steps.is_stranger = state.connection.token.is_empty();
         state.steps.mine = remembered();
+        state.steps.has_shortcut = super::phone::took_shortcut();
     }
     let can_paste = page().is_some_and(|page| page.query_command_supported("paste"));
     state.borrow_mut().steps.can_paste = can_paste;
@@ -71,11 +77,11 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
             root.set_attribute("data-can-paste", "")?;
         }
     }
-    input("url-input")?.set_placeholder(if can_paste {
+    input("url-input")?.set_placeholder(&say(if can_paste {
         "Your link goes here"
     } else {
         "Hold here, then tap Paste"
-    });
+    }));
     super::bind("step-go", "click", {
         let state = state.clone();
         move |_| go(&state)
@@ -351,6 +357,7 @@ fn situation(state: &State) -> Situation {
             .collect(),
         is_iphone: super::phone::is_iphone(),
         can_paste: steps.can_paste,
+        has_shortcut: steps.has_shortcut,
     }
 }
 
@@ -414,13 +421,22 @@ fn hand_over() {
 fn draw(state: &Shared, screen: &Screen) -> Result<(), JsValue> {
     if let Some(page) = document()?.document_element() {
         page.set_attribute("data-step", screen.step.name())?;
+        page.toggle_attribute_with_force("data-offer", screen.is_offering)?;
     }
     for (id, words) in [
         ("step-count", screen.step.count()),
         ("step-title", &screen.title),
         ("step-progress", &screen.progress),
-        ("step-subject", &screen.subject),
+        (SUBJECT, &screen.subject),
         ("step-help", &screen.help),
+        (
+            "one-tap-title",
+            if screen.is_offering {
+                "Skip these steps next time"
+            } else {
+                "Add Pawket to your Share button"
+            },
+        ),
         ("step-note", screen.note),
         ("step-back", screen.back),
         (
@@ -433,14 +449,22 @@ fn draw(state: &Shared, screen: &Screen) -> Result<(), JsValue> {
             },
         ),
     ] {
-        element(id)?.set_text_content(Some(words));
+        // The name of what is saved is nobody's to translate.
+        let said = if id == SUBJECT {
+            words.to_owned()
+        } else {
+            say(words)
+        };
+        element(id)?.set_text_content(Some(&said));
         hidden(id, words.is_empty());
     }
+    // Left in place when it is empty: a screen reader has to know it by then.
+    element("step-spoken")?.set_text_content(Some(&say(&screen.spoken)));
     let places = element("step-places")?;
     places.set_text_content(None);
     for place in &screen.places {
         let line = document()?.create_element("li")?;
-        line.set_text_content(Some(place));
+        line.set_text_content(Some(&say(place)));
         places.append_child(&line)?;
     }
     hidden("step-places", screen.places.is_empty());
@@ -476,7 +500,7 @@ fn show_take(state: &Shared, screen: &Screen) -> Result<(), JsValue> {
     };
     if let Some((id, href, name)) = &file {
         point(&link, id, href, name)?;
-        link.set_text_content(Some(screen.take));
+        link.set_text_content(Some(&say(screen.take)));
     }
     hidden(TAKE, file.is_none());
     Ok(())
@@ -545,7 +569,7 @@ fn draw_files(state: &State, list: &str, rows: &[(&Job, &Save)]) -> Result<(), J
     }
     let drawn = list.children();
     for (index, (job, save)) in rows.iter().enumerate() {
-        let words = if save.is_ready || save.is_active() {
+        let words = say(&if save.is_ready || save.is_active() {
             if save.is_ready {
                 String::new()
             } else {
@@ -553,7 +577,7 @@ fn draw_files(state: &State, list: &str, rows: &[(&Job, &Save)]) -> Result<(), J
             }
         } else {
             save.problem()
-        };
+        });
         if let Some(line) = drawn.item(index as u32).filter(|_| is_same) {
             if let Some(line) = line.query_selector("span")? {
                 line.set_text_content(Some(&words));
@@ -564,12 +588,16 @@ fn draw_files(state: &State, list: &str, rows: &[(&Job, &Save)]) -> Result<(), J
         let row = document.create_element("li")?;
         let title = document.create_element("strong")?;
         title.set_text_content(Some(&save.title));
+        title.set_attribute(AS_IT_IS.0, AS_IT_IS.1)?;
         row.append_child(&title)?;
         if let Some((id, href, name)) = address(state, job) {
             let link = document.create_element("a")?;
             point(&link, &id, &href, &name)?;
-            link.set_text_content(Some(if save.is_taken { "Saved" } else { "Save" }));
-            link.set_attribute("aria-label", &format!("Save to this phone: {}", save.title))?;
+            link.set_text_content(Some(&say(if save.is_taken { "Saved" } else { "Save" })));
+            link.set_attribute(
+                "aria-label",
+                &say(&format!("Save to this phone: {}", save.title)),
+            )?;
             if save.is_taken {
                 link.set_class_name("is-taken");
             }
@@ -579,8 +607,8 @@ fn draw_files(state: &State, list: &str, rows: &[(&Job, &Save)]) -> Result<(), J
                 let again = document.create_element("button")?;
                 again.set_attribute("type", "button")?;
                 again.set_attribute(FILE, &job.id)?;
-                again.set_attribute("aria-label", &format!("Try again: {}", save.title))?;
-                again.set_text_content(Some("Try again"));
+                again.set_attribute("aria-label", &say(&format!("Try again: {}", save.title)))?;
+                again.set_text_content(Some(&say("Try again")));
                 row.append_child(&again)?;
             }
             let line = document.create_element("span")?;

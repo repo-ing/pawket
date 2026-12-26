@@ -97,6 +97,17 @@ impl Save {
         }
     }
 
+    /// The same for the ears: quarters only.
+    fn spoken(&self) -> String {
+        match (self.status.as_str(), self.percent()) {
+            ("running", Some(percent)) if percent < 100 => match percent / 25 * 25 {
+                0 => String::new(),
+                quarter => format!("{quarter}%"),
+            },
+            _ => self.progress(),
+        }
+    }
+
     pub fn problem(&self) -> String {
         self.error
             .clone()
@@ -147,6 +158,8 @@ pub struct Situation {
     pub is_iphone: bool,
     /// The browser lets a button paste.
     pub can_paste: bool,
+    /// The shortcut for the Share button was taken before.
+    pub has_shortcut: bool,
 }
 
 /// One screen. An empty text is not shown.
@@ -158,6 +171,8 @@ pub struct Screen {
     pub subject: String,
     pub help: String,
     pub progress: String,
+    /// Said aloud by a screen reader, now and then rather than at every change.
+    pub spoken: String,
     /// How full the cat is, of 100.
     pub level: u8,
     pub places: Vec<&'static str>,
@@ -166,6 +181,8 @@ pub struct Screen {
     pub go: Option<Go>,
     pub note: &'static str,
     pub back: &'static str,
+    /// Show the way to skip these steps next time.
+    pub is_offering: bool,
 }
 
 impl Screen {
@@ -176,12 +193,14 @@ impl Screen {
             subject: String::new(),
             help: String::new(),
             progress: String::new(),
+            spoken: String::new(),
             level: 0,
             places: Vec::new(),
             take: "",
             go: None,
             note: "",
             back: "",
+            is_offering: false,
         }
     }
 }
@@ -234,7 +253,15 @@ pub fn screen(now: &Situation) -> Screen {
             }
             screen
         }
-        [save] => one(save, now.is_iphone),
+        [save] => {
+            let mut screen = one(save, now.is_iphone);
+            // The shortcut puts these in Photos by itself.
+            screen.is_offering = screen.step == Step::Find
+                && now.is_iphone
+                && !now.has_shortcut
+                && matches!(save.kind(), Kind::Video | Kind::Photo);
+            screen
+        }
         saves => many(saves),
     }
 }
@@ -255,6 +282,7 @@ fn one(save: &Save, is_iphone: bool) -> Screen {
         let mut screen = Screen::new(Step::Getting, "Getting it ready");
         screen.help = "Keep this page open.".to_owned();
         screen.progress = save.progress();
+        screen.spoken = save.spoken();
         screen.level = save.percent().unwrap_or(0);
         if is_iphone {
             screen.note = ASKS;
@@ -320,12 +348,14 @@ fn many(saves: &[Save]) -> Screen {
         screen
     };
     screen.level = (ready * 100 / saves.len()) as u8;
+    screen.spoken = screen.title.clone();
     screen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::Language;
 
     fn running(done: u64, total: Option<u64>) -> Save {
         Save {
@@ -388,6 +418,36 @@ mod tests {
         assert!(screen(&now).go.is_none(), "the box itself is what to press");
         now.can_paste = true;
         assert_eq!(screen(&now).go, Some(Go::Paste));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_quarters() {
+        let said = |done| screen(&with(vec![running(done, Some(100))])).spoken;
+        assert_eq!(
+            [3, 24, 25, 49, 74, 99].map(said),
+            ["", "", "25%", "25%", "50%", "75%"]
+        );
+        assert_eq!(said(100), "Almost done");
+        let saves = vec![ready("a.mp3"), running(3, Some(100))];
+        assert_eq!(screen(&with(saves)).spoken, "1 of 2 ready");
+    }
+
+    #[test]
+    fn offers_the_shortcut_where_it_saves_steps() {
+        let taken = |name| Save {
+            is_taken: true,
+            ..ready(name)
+        };
+        assert!(screen(&with(vec![taken("a.mp4")])).is_offering);
+        assert!(!screen(&with(vec![ready("a.mp4")])).is_offering);
+        // A song goes to Files either way.
+        assert!(!screen(&with(vec![taken("a.mp3")])).is_offering);
+        let mut now = with(vec![taken("a.mp4")]);
+        now.has_shortcut = true;
+        assert!(!screen(&now).is_offering);
+        now.has_shortcut = false;
+        now.is_iphone = false;
+        assert!(!screen(&now).is_offering);
     }
 
     #[test]
@@ -459,5 +519,90 @@ mod tests {
         assert_eq!(running(10, Some(10)).progress(), "Almost done");
         assert_eq!(running(20, Some(10)).progress(), "Almost done");
         assert_eq!(running(3, Some(0)).progress(), "On its way");
+    }
+
+    #[test]
+    fn every_screen_is_known_in_every_language() {
+        let failed = Save {
+            status: "failed".to_owned(),
+            ..running(1, None)
+        };
+        let taken = |name: &str| Save {
+            is_taken: true,
+            ..ready(name)
+        };
+        let found = |buttons, has_video, has_song| Situation {
+            found: Some(Found {
+                buttons,
+                has_video,
+                has_song,
+                ..Found::default()
+            }),
+            ..Situation::default()
+        };
+        let mut all = vec![
+            Situation {
+                is_stranger: true,
+                ..Situation::default()
+            },
+            Situation {
+                trouble: Some((NOT_A_LINK.to_owned(), true)),
+                ..Situation::default()
+            },
+            Situation {
+                trouble: Some((NOT_PASTED.to_owned(), false)),
+                ..Situation::default()
+            },
+            Situation {
+                is_looking: true,
+                ..Situation::default()
+            },
+            Situation {
+                can_paste: true,
+                ..Situation::default()
+            },
+            found(0, false, false),
+            found(1, true, false),
+            found(2, true, true),
+            found(3, true, true),
+            with(vec![running(0, None), ready("a.mp3")]),
+            with(vec![ready("a.mp3"), failed.clone()]),
+            with(vec![taken("a.mp3"), taken("b.mp3")]),
+        ];
+        let saves = [
+            running(0, None),
+            running(3, None),
+            running(10, Some(10)),
+            Save {
+                status: "queued".to_owned(),
+                ..running(0, None)
+            },
+            failed,
+            ready("a.mp4"),
+            taken("a.mp4"),
+            taken("a.jpg"),
+            taken("a.mp3"),
+            taken("a.zip"),
+        ];
+        all.extend(saves.map(|save| with(vec![save])));
+        for now in &all {
+            let screen = screen(now);
+            let words = [
+                screen.step.count(),
+                &screen.title,
+                &screen.help,
+                &screen.progress,
+                &screen.spoken,
+                screen.take,
+                screen.note,
+                screen.back,
+            ];
+            for english in words.into_iter().chain(screen.places.iter().copied()) {
+                for language in [Language::Spanish, Language::Brazil] {
+                    let is_said = english.is_empty() || language.say(english) != english;
+                    assert!(is_said, "{language:?}: {english}");
+                }
+            }
+        }
     }
 }

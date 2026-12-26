@@ -2,14 +2,15 @@
 //! it on and shows the code to scan, and what is different on the phone.
 
 use super::{
-    document, element, hidden, input, request_json, set_button_text, steps, valid_token, window,
-    Connection, Shared, Surface,
+    document, element, hidden, input, request_json,
+    say::{self, follow_phone},
+    set_button_text, steps, valid_token, window, Connection, Shared, Surface,
 };
 use crate::qr;
 use serde::Deserialize;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::HtmlDocument;
+use web_sys::{HtmlDocument, HtmlElement};
 
 const PANEL: &str = "phone";
 const CODE: &str = "phone-qr";
@@ -17,6 +18,8 @@ const SWITCH: &str = "phone-switch";
 const COPY: &str = "phone-copy";
 const FORGET: &str = "phone-forget";
 const NOTE: &str = "phone-status";
+/// Where the phone remembers that it was given the shortcut.
+const SHORTCUT: &str = "pawket.shortcut.v1";
 const SVG: &str = "http://www.w3.org/2000/svg";
 
 pub(super) const UNREACHABLE: &str = "Can’t reach your computer. Check that Pawket is open on it, and that this phone is on the same Wi-Fi.";
@@ -38,6 +41,19 @@ pub(super) struct Link {
 
 pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     if state.borrow().surface == Surface::Phone {
+        follow_phone()?;
+        if is_iphone() {
+            fit_text()?;
+            // It may have been changed while the page was away.
+            let again = Closure::<dyn FnMut()>::new(|| {
+                let _ = fit_text();
+            });
+            document()?.add_event_listener_with_callback(
+                "visibilitychange",
+                again.as_ref().unchecked_ref(),
+            )?;
+            again.forget();
+        }
         steps::bind(state)?;
         return bind_one_tap(state);
     }
@@ -185,9 +201,13 @@ fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
         return Ok(());
     }
     // The tap that gets the shortcut also copies the code it asks for.
-    for id in ["get-shortcut", "copy-phone-key"] {
-        super::bind(id, "click", |_| copy_key())?;
-    }
+    super::bind("copy-phone-key", "click", |_| copy_key())?;
+    super::bind("get-shortcut", "click", |_| {
+        copy_key();
+        if let Some(storage) = storage() {
+            let _ = storage.set_item(SHORTCUT, "taken");
+        }
+    })?;
     let connection = state.borrow().connection.clone();
     spawn_local(async move {
         let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await else {
@@ -222,12 +242,48 @@ fn copy_key() {
     });
     hidden("phone-key-box", is_copied);
     if let Ok(line) = element("one-tap-status") {
-        line.set_text_content(Some(if is_copied {
+        line.set_text_content(Some(&say::say(if is_copied {
             "Your code is copied."
         } else {
             "Press and hold the code to copy it."
-        }));
+        })));
     }
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    window().ok()?.local_storage().ok()?
+}
+
+/// Whether this phone was given the shortcut before.
+pub(super) fn took_shortcut() -> bool {
+    storage().is_some_and(|it| it.get_item(SHORTCUT).ok().flatten().is_some())
+}
+
+/// Make the page's text as big as the person made the phone's. Safari only
+/// tells through a font of its own, which is 17 px high until it is changed.
+fn fit_text() -> Result<(), JsValue> {
+    const USUAL: f64 = 17.0;
+    let page = document()?;
+    let Some(root) = page.document_element() else {
+        return Ok(());
+    };
+    let root: HtmlElement = root.dyn_into()?;
+    let probe: HtmlElement = page.create_element("span")?.dyn_into()?;
+    probe.set_id("text-size");
+    probe.style().set_property("font", "-apple-system-body")?;
+    root.append_child(&probe)?;
+    let size = window()?
+        .get_computed_style(&probe)?
+        .and_then(|style| style.get_property_value("font-size").ok())
+        .and_then(|size| size.trim_end_matches("px").parse::<f64>().ok());
+    probe.remove();
+    // Smaller than usual, Safari would zoom in on the box for the link; more
+    // than double, a button's words no longer fit across.
+    let scale = (size.unwrap_or(USUAL) / USUAL).clamp(1.0, 2.0);
+    // The header has no room for every word then.
+    root.set_attribute("data-text", if scale > 1.3 { "big" } else { "usual" })?;
+    root.style()
+        .set_property("font-size", &format!("{}%", (scale * 100.0).round()))
 }
 
 pub(super) fn is_iphone() -> bool {

@@ -8,6 +8,7 @@ pub mod ask;
 mod browser;
 pub mod guide;
 pub mod intake;
+pub mod languages;
 pub mod notice;
 pub mod picker;
 pub mod qr;

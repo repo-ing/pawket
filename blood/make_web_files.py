@@ -12,6 +12,7 @@ FILES = [
     ("WEB_INDEX", "index.html"),
     ("WEB_STYLE", "style.css"),
     ("WEB_MANIFEST", "manifest.webmanifest"),
+    ("WEB_ICON_180", "icons/pawket-180.png"),
     ("WEB_ICON_192", "icons/pawket-192.png"),
     ("WEB_ICON_512", "icons/pawket-512.png"),
     ("WEB_BOOTSTRAP", "bootstrap.js"),

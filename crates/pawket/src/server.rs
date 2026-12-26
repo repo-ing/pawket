@@ -41,6 +41,7 @@ const STYLE: &str = include_str!("../../../web/style.css");
 /// Lets a browser install the page as an app, which then appears in the
 /// system share sheet (Windows, Android, ChromeOS) and hands links to "/".
 const MANIFEST: &str = include_str!("../../../web/manifest.webmanifest");
+const ICON_180: &[u8] = include_bytes!("../../../web/icons/pawket-180.png");
 const ICON_192: &[u8] = include_bytes!("../../../web/icons/pawket-192.png");
 const ICON_512: &[u8] = include_bytes!("../../../web/icons/pawket-512.png");
 const BOOTSTRAP: &str = include_str!("../../../web/bootstrap.js");
@@ -304,6 +305,11 @@ fn page_files(assets: Option<&FilePath>) -> Router<AppState> {
                     MANIFEST,
                 )
             }),
+        )
+        // For the Home Screen of an iPhone.
+        .route(
+            "/icons/pawket-180.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_180) }),
         )
         .route(
             "/icons/pawket-192.png",

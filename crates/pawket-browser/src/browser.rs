@@ -4,6 +4,7 @@ mod easy;
 mod folders;
 mod phone;
 mod picker_view;
+mod say;
 mod steps;
 
 use std::{cell::RefCell, rc::Rc};
@@ -1063,7 +1064,8 @@ fn show_media(state: &Shared) -> Result<(), JsValue> {
         if let Ok(choices) = element("more-choices") {
             choices.set_attribute("open", "")?;
         }
-        return render_formats(state, &media);
+        render_formats(state, &media)?;
+        return say::translate(&element("formats")?);
     }
     element("media-title")?.set_text_content(Some(&media.title));
     let save = picker_view::render(&element("formats")?, &media, &selection, &checked)?;
@@ -2090,7 +2092,7 @@ fn network_error() -> ApiError {
 
 fn status(message: &str, kind: &str) {
     if let Ok(element) = element("status") {
-        element.set_text_content(Some(message));
+        element.set_text_content(Some(&say::say(message)));
         let _ = element.set_attribute("data-state", kind);
     }
     // Repo Cat reacts to the same states: idle, busy, success, error. On a
@@ -2109,6 +2111,7 @@ fn set_badge(kind: &str, label: &str) {
 }
 
 fn set_button_text(id: &str, label: &str) {
+    let label = &say::say(label);
     if let Ok(element) = element(id) {
         // Preserve an optional SVG icon supplied by the HTML shell.
         if let Ok(Some(text)) = element.query_selector("[data-button-label]") {

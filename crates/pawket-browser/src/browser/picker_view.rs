@@ -6,7 +6,11 @@
 //! screen-reader behaviour come from the browser. Changes reach the page
 //! through one delegated `change` listener on the container.
 
-use super::{document, human_bytes, MediaFormat, MediaInfo};
+use super::{
+    document, human_bytes,
+    say::{say, AS_IT_IS},
+    MediaFormat, MediaInfo,
+};
 use crate::picker::{self, AudioKind, Change, Entry, Mode, Selection};
 use wasm_bindgen::{prelude::*, JsCast};
 use web_sys::{Document, Element, EventTarget, HtmlElement, HtmlInputElement, HtmlSelectElement};
@@ -126,6 +130,7 @@ pub(super) fn render(
             },
         }
     };
+    super::say::translate(container)?;
     restore_focus(container, focused);
     Ok(save)
 }
@@ -375,7 +380,7 @@ fn item_title(media: &MediaInfo, item: u32) -> String {
         Some("audio") => "Audio",
         _ => "Video",
     };
-    format!("{kind} {item}")
+    say(&format!("{kind} {item}"))
 }
 
 fn item_list(
@@ -415,11 +420,9 @@ fn item_list(
             checked.contains(item),
         )?;
         label.append_child(&*text(document, "pk-item-number", &item.to_string())?)?;
-        label.append_child(&*text(
-            document,
-            "pk-item-title",
-            &item_title(media, *item),
-        )?)?;
+        let title = text(document, "pk-item-title", &item_title(media, *item))?;
+        title.set_attribute(AS_IT_IS.0, AS_IT_IS.1)?;
+        label.append_child(&title)?;
         row.append_child(&label)?;
         rows.append_child(&row)?;
     }

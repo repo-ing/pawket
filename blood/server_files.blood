@@ -71,6 +71,8 @@ pub fn web_page() -> Vec<WebFile> {
     [
         WebFile { address: "/style.css", content_type: "text/css; charset=utf-8", bytes: server_bytes(WEB_STYLE) },
         WebFile { address: "/manifest.webmanifest", content_type: "application/manifest+json", bytes: server_bytes(WEB_MANIFEST) },
+        // For the Home Screen of an iPhone.
+        WebFile { address: "/icons/pawket-180.png", content_type: "image/png", bytes: web_unpack(WEB_ICON_180) },
         WebFile { address: "/icons/pawket-192.png", content_type: "image/png", bytes: web_unpack(WEB_ICON_192) },
         WebFile { address: "/icons/pawket-512.png", content_type: "image/png", bytes: web_unpack(WEB_ICON_512) },
         WebFile { address: "/bootstrap.js", content_type: script.clone(), bytes: server_bytes(WEB_BOOTSTRAP) },
@@ -282,13 +284,13 @@ test "only real files inside the folder are opened, never links" {
 test "the page's files inside the program are the ones in the repository" {
     provide { std.sys.Host } {
         let page = web_page()
-        assert page.len() == 8
+        assert page.len() == 9
         for file in page {
             let folder = if file.address == WEB_SHORTCUT_ADDRESS { "../site/iphone" } else { "../web" }
             std.test.assert_msg(std.sys.Fs.read("$folder${file.address}")? == file.bytes, file.address)
         }
         assert std.sys.Fs.read_text("../web/index.html")? == WEB_INDEX
-        assert web_find(page, "/pkg/pawket_browser_bg.wasm") == Option.Some(6u64)
+        assert web_find(page, "/pkg/pawket_browser_bg.wasm") == Option.Some(7u64)
         assert web_find(page, "/other") is .None
     }
 }
