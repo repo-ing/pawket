@@ -27,6 +27,7 @@ pub(super) fn entries(media: &MediaInfo) -> Vec<Entry> {
         .map(|format| Entry {
             choice: format.choice.clone().unwrap_or_default(),
             item: format.item,
+            slow: format.conversion.as_deref() == Some("mp4"),
         })
         .collect()
 }

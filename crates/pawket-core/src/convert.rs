@@ -1,4 +1,6 @@
-use crate::{storage, Conversion, MediaFormat, MediaInfo, MediaKind, PawketError, Result};
+use crate::{
+    storage, tags::Tags, Conversion, MediaFormat, MediaInfo, MediaKind, PawketError, Result,
+};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -43,7 +45,7 @@ impl Conversion {
         }
     }
 
-    fn is_audio(self) -> bool {
+    pub(crate) fn is_audio(self) -> bool {
         self.audio_format().is_some()
     }
 
@@ -261,10 +263,12 @@ async fn run(
         conversion,
         kbps,
         None,
+        &Tags::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_effort(
     executable: &Path,
     input: &Path,
@@ -273,6 +277,7 @@ pub(crate) async fn run_with_effort(
     conversion: Conversion,
     kbps: Option<u32>,
     mp3_effort: Option<u8>,
+    tags: &Tags,
 ) -> Result<(TempPath, u64)> {
     if separate_audio.is_some() && conversion != Conversion::Mp4 {
         return Err(PawketError::FormatUnavailable);
@@ -333,6 +338,8 @@ pub(crate) async fn run_with_effort(
         Stdio::null()
     };
     command.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
+    // Song tags go in as plain words, never as options or file names.
+    command.args(tags.arguments());
     if separate_audio.is_some() {
         command.args(["-map", "0:V:0", "-map", "1:a:0", "-c", "copy"]);
     } else {

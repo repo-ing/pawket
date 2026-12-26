@@ -4,8 +4,9 @@
 /// the original source instead of replaying a saved CDN URL.
 namespace pawket_blood
 
-pub const MAX_JOBS: u64 = 30
-pub const MAX_ACTIVE_JOBS: u64 = 12
+/// Room for a whole playlist (200 items) and what was saved before it.
+pub const MAX_JOBS: u64 = 300
+pub const MAX_ACTIVE_JOBS: u64 = 250
 priv const JOBS_MAX_BYTES: u64 = 1024 * 1024
 
 @derive(std.Json, Eq, Show, Copy)
@@ -24,6 +25,8 @@ pub struct JobSpec {
     pub source_url: str,
     pub selection: Selection,
     pub save_to_folder: bool,
+    /// The folder inside the Pawket folder to save into.
+    @std.Json(omit_empty) pub folder: Option<str> = Option.None,
 }
 
 @derive(std.Json)
@@ -103,6 +106,8 @@ pub struct JobView {
     pub id: str,
     pub title: str,
     pub source_url: str,
+    /// The folder inside the Pawket folder this was saved into.
+    @std.Json(omit_empty) pub folder: Option<str> = Option.None,
     @std.Json(omit_empty) pub label: Option<str> = Option.None,
     pub client: str,
     pub status: JobStatus,
@@ -113,6 +118,8 @@ pub struct JobView {
     @std.Json(omit_empty) pub error: Option<JobError> = Option.None,
     @std.Json(omit_empty) pub note: Option<str> = Option.None,
     pub delivered: bool,
+    /// The finished file is in the person's folder, so it can be played and shown from here.
+    pub openable: bool,
     pub cancellable: bool,
     pub retryable: bool,
 }
@@ -552,6 +559,7 @@ pub fn JobStore.cancel(s: JobStore, id: str) -> JobSignal needs { std.sys.Fs, st
         if !state.records[i].status.active() { fail StoreError.Inactive }
         let .Some(at) = state.runtime_index(id) else { fail StoreError.Inactive }
         let records = state.records.clone()
+        let waiting = records[i].status is .Queued
         records[i].status = JobStatus.Cancelled
         records[i].error = Option.Some(JobError { code: "cancelled", message: "Cancelled. Retry starts a fresh download." })
         records[i].updated_at = server_now_seconds()
@@ -559,6 +567,8 @@ pub fn JobStore.cancel(s: JobStore, id: str) -> JobSignal needs { std.sys.Fs, st
         s.persist(records)?
         state.records = records
         state.runtime.view_linear()[at].progress.cancel()
+        // One still in the queue has no work to wait for. Its turn may be an hour away.
+        if waiting { state.runtime.view_linear()[at].stopped.set() }
         state.runtime.view_linear()[at].stopped.share()
     }
 }
@@ -596,6 +606,15 @@ pub fn JobStore.claim_delivery(s: JobStore, id: str) -> bool needs { std.sys.Fs 
         s.persist(records)?
         state.records = records
         true
+    }
+}
+
+/// Where a finished job's file went in the person's folder.
+pub fn JobStore.saved_path(s: JobStore, id: str) -> str fails { StoreError } {
+    s.state.with_try { state =>
+        let .Some(i) = state.find(id) else { fail StoreError.Missing }
+        if !(state.records[i].status is .Done) { fail StoreError.Inactive }
+        state.records[i].local_path.clone() ?? fail StoreError.Inactive
     }
 }
 
@@ -639,6 +658,7 @@ priv fn JobsState.view_of_job(state: JobsState, job: JobRecord) -> JobView {
         id: job.id.clone(),
         title: job.title.clone(),
         source_url: job.spec.source_url.clone(),
+        folder: job.spec.folder.clone(),
         label: job.label.clone(),
         client: job.client.clone(),
         status: job.status,
@@ -647,6 +667,7 @@ priv fn JobsState.view_of_job(state: JobsState, job: JobRecord) -> JobView {
         error: job.error.clone(),
         note: job.note.clone(),
         delivered: job.delivered,
+        openable: job.status is .Done && job.local_path is .Some(_),
         cancellable: active && !state.shutting_down,
         retryable: job.status.retryable() && !state.shutting_down,
     }
@@ -911,7 +932,7 @@ test "requests at the same time never pass the queue's limit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
-            for n in 0u64..32 { tasks.push_linear(fork { jobs_test_race(store, gate, n) }) }
+            for n in 0u64..MAX_ACTIVE_JOBS + 20 { tasks.push_linear(fork { jobs_test_race(store, gate, n) }) }
             gate.notify_all()
             for t in move tasks { accepted += std.tasks.Task.join_ok(move t) }
         }
@@ -952,6 +973,27 @@ test "cancel stops work and keeps late results and calls out" {
         assert jobs_test_retry(store, "nobody") == "missing"
         assert jobs_test_cancel(store, "cancel") == "ok"
         assert jobs_test_cancel(store, "cancel") == "inactive"
+    }
+}
+
+test "a waiting download stops at once and can start again" {
+    provide { std.sys.Host } {
+        let store = JobStore.memory()
+        defer JobStore.close(move store)
+        let spec = jobs_test_spec()
+        spec.save_to_folder = true
+        spec.folder = Option.Some("gym")
+        let run = store.enqueue("waits", "Clip", Option.None, "web", spec)?
+        defer JobRun.release(move run)
+        assert store.list()[0].folder == Option.Some("gym")
+        let signal = store.cancel("waits")?
+        defer JobSignal.release(move signal)
+        assert signal.wait(0) && store.list()[0].retryable
+        let (next, again) = store.retry("waits")?
+        defer JobRun.release(move next)
+        assert again.folder == Option.Some("gym")
+        // When its old turn comes, only the new attempt may work.
+        assert !store.start(run)? && store.start(next)?
     }
 }
 
@@ -1015,6 +1057,7 @@ test "a cleanup failure stays visible when its journal write fails" {
         defer JobStore.close(move store)
         let run = jobs_test_add(store, "cleanup")?
         defer JobRun.release(move run)
+        assert store.start(run)?
         assert jobs_test_cancel(store, "cleanup") == "ok"
         jobs_test_break_journal(dir.path())?
         let kind = try { let _ = store.cleanup_failed(run, "access denied")?; "ok" } catch { e => jobs_test_kind(e) }
@@ -1161,7 +1204,7 @@ test "what clients see is written like the Rust version" {
         let store = JobStore.memory()
         defer JobStore.close(move store)
         JobRun.release(store.enqueue("one", "Clip", Option.None, "web", jobs_test_spec())?)
-        assert std.json.encode(store.list()) == "[{\"id\":\"one\",\"title\":\"Clip\",\"source_url\":\"https://example.com/watch\",\"client\":\"web\",\"status\":\"queued\",\"bytes_done\":0,\"bytes_total\":null,\"delivered\":false,\"cancellable\":true,\"retryable\":false}]"
+        assert std.json.encode(store.list()) == "[{\"id\":\"one\",\"title\":\"Clip\",\"source_url\":\"https://example.com/watch\",\"client\":\"web\",\"status\":\"queued\",\"bytes_done\":0,\"bytes_total\":null,\"delivered\":false,\"openable\":false,\"cancellable\":true,\"retryable\":false}]"
         let disk = store.state.with { state => std.json.encode(state.records) }
         assert disk.contains("\"label\":null,\"client\":\"web\",\"status\":\"queued\",\"spec\":{\"source_url\":")
         assert disk.contains(",\"save_to_folder\":false},\"attempt\":1,\"filename\":null,\"local_path\":null,\"error\":null,\"delivered\":false,\"updated_at\":")

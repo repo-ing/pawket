@@ -120,14 +120,18 @@ priv fn forget_checks(checks: Option<YtdlpChecks>, engine: Engine) needs { std.s
     }
 }
 
-priv fn run_command(c: Cli, ready: Ready, progress: Progress) needs { Machine, std.sys.Stdio } fails { PawketError } {
+priv fn run_command(c: Cli, ready: Ready, progress: Progress) needs { Machine, std.sys.Stdio, std.sys.Env } fails { PawketError } {
     match c.command {
         Command.Inspect { url } => {
             let info = ytdlp_update_with_newer_if_needed(ready.engine, ready.updater, progress) { try ready.engine.inspect(url, progress) }?
             print_pretty(std.json.encode(info.public()))?
         },
-        Command.Get { url, output, format } => {
-            let saved = ytdlp_update_with_newer_if_needed(ready.engine, ready.updater, progress) { try ready.engine.download(url, output, format, progress) }?
+        Command.Get { url, output, folder, format } => {
+            let place = output.clone()
+            if folder is .Some(name) {
+                place = try { folder_named_in(folder_usual()?, name)? } catch { FolderProblem { message } => fail PawketError.Storage { why: message } }
+            }
+            let saved = ytdlp_update_with_newer_if_needed(ready.engine, ready.updater, progress) { try ready.engine.download(url, place, format, progress) }?
             print_pretty(std.json.encode(saved))?
         },
         _ => print_pretty(server_capabilities(ready.engine).encode())?,

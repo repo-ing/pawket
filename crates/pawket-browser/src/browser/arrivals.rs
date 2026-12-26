@@ -2,7 +2,7 @@
 //! on it, or handed over by a share sheet or the desktop app.
 
 use super::{clear_result, document, input, inspect, status, Shared};
-use crate::intake;
+use crate::{ask, intake};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{ClipboardEvent, DragEvent, HtmlElement};
@@ -55,8 +55,10 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     let paste = Closure::<dyn FnMut(ClipboardEvent)>::new({
         let state = state.clone();
         move |event: ClipboardEvent| {
-            // Typing fields keep their own paste, including the link box.
-            if is_editable(event.target()) {
+            let target = event.target();
+            let in_link_box = is_link_box(target.clone());
+            // Other typing fields keep their own paste.
+            if is_editable(target) && !in_link_box {
                 return;
             }
             let Some(text) = event
@@ -65,6 +67,18 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
             else {
                 return;
             };
+            if in_link_box {
+                // A link pasted into words being typed belongs to them.
+                let typing = input("url-input").is_ok_and(|field| {
+                    let typed = field.value();
+                    let typed = typed.trim();
+                    !typed.is_empty() && only_a_link(typed).is_none()
+                });
+                if !typing && take_pasted(&state, &text) {
+                    event.prevent_default();
+                }
+                return;
+            }
             if intake::link_in(&text).is_some() {
                 event.prevent_default();
                 take(&state, &text);
@@ -84,6 +98,22 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
     drop.forget();
     paste.forget();
     Ok(())
+}
+
+/// Look a pasted link up at once. False when `text` says more than a link,
+/// such as which folder: then it goes in the box for the person to send.
+pub(super) fn take_pasted(state: &Shared, text: &str) -> bool {
+    let link = only_a_link(text);
+    if let Some(link) = &link {
+        take(state, link);
+    }
+    link.is_some()
+}
+
+/// The link in `text`, if the words around it ask for nothing.
+fn only_a_link(text: &str) -> Option<String> {
+    let asked = ask::read(text)?;
+    (asked.folder.is_none() && asked.kind.is_none() && !asked.go).then_some(asked.link)
 }
 
 /// Put the link from `text` in the box and look it up, as Find would.

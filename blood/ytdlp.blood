@@ -379,7 +379,7 @@ priv fn ytdlp_save(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, prog
             let ffmpeg = job.ffmpeg.clone() ?? fail PawketError.ConverterUnavailable
             progress.set_total(Option.None)
             let effort: Option<u8> = if job.format.id == "ytdlp-quick-mp3" { Option.Some(7u8) } else { Option.None }
-            let (converted, size) = convert_run_with_effort(ffmpeg, file.path, Option.None, work, post.conversion, post.kbps, effort, progress)?
+            let (converted, size) = convert_run_with_effort(ffmpeg, file.path, Option.None, work, post.conversion, post.kbps, effort, tags_read("$work/$YTDLP_DETAILS"), progress)?
             made = converted
             bytes = size
             extension = post.conversion.extension()
@@ -391,6 +391,9 @@ priv fn ytdlp_save(backend: YtdlpBackend, job: YtdlpJob, route: YtdlpRoute, prog
     let path = commit_temporary(made, job.directory, title, extension)?
     DownloadResult { filename: std.path.file_name(path) ?? "", path, bytes, source_url: job.info.source_url.clone() }
 }
+
+/// Where yt-dlp writes down a song's names, in the work folder.
+priv const YTDLP_DETAILS: str = "details/song.json"
 
 /// Saves into `helper` in the work folder, so partial files stay apart when the helper gives up or
 /// declines a source.
@@ -417,6 +420,13 @@ priv fn ytdlp_save_with_run(backend: YtdlpBackend, job: YtdlpJob, plan: YtdlpPla
     if job.ffmpeg is .Some(ffmpeg) {
         args.push("--ffmpeg-location")
         args.push(ffmpeg.clone())
+    }
+    if plan.post is .Some(post) && post.conversion.is_audio() {
+        // In a folder of its own, so it is never taken for the saved file.
+        try { std.sys.Fs.make_dir_all("$work/details")? } catch { e => fail storage_error(e) }
+        args.push("--print-to-file")
+        args.push(TAGS_TEMPLATE.clone())
+        args.push(tags_template_path("$work/$YTDLP_DETAILS"))
     }
     // yt-dlp leaves out pieces it can't fetch and calls the save a success; an error beats a file
     // with a hole in it.

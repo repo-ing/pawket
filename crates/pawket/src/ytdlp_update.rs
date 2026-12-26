@@ -664,10 +664,21 @@ async fn try_run(executable: &Path) -> Result<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(TRY_RUN_TIMEOUT, command.output())
-        .await
-        .map_err(|_| UpdateError::DidNotRun)?
-        .map_err(|_| UpdateError::DidNotRun)?;
+    // A program Pawket started at the same moment can hold the new file open
+    // for a blink, and Linux won't run a file that is open for writing.
+    let mut tries = 0;
+    let output = loop {
+        let output = tokio::time::timeout(TRY_RUN_TIMEOUT, command.output())
+            .await
+            .map_err(|_| UpdateError::DidNotRun)?;
+        match output {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            output => break output.map_err(|_| UpdateError::DidNotRun)?,
+        }
+    };
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || parse_version(&version).is_none() {
         return Err(UpdateError::DidNotRun);

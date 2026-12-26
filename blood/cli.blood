@@ -38,6 +38,8 @@ pub enum Command {
     Get {
         @cli.Command(positional: true) url: str,
         @cli.Command(short: "o") output: str = "downloads",
+        @cli.Command(value_name: "NAME", help: "Save into this folder inside Downloads/Pawket instead, such as \"ipod music\". Made when it's missing")
+        folder: Option<str>,
         @cli.Command(help: "A format ID from `inspect` (such as ytdlp-1080p), or `mp3` for a quick 128 kbps MP3. Without it, the first format inspect lists")
         format: Option<str>,
     },
@@ -130,7 +132,7 @@ test "options may follow the command" {
 test "the command line reads as the Rust one does" {
     let c = cli.parse<Cli>(cli_globals_first(["get", "https://a.b/c", "--format", "mp3", "--yt-dlp", "/y", "-o", "out"]))?
     assert c.ytdlp == Option.Some("/y") && !c.no_detect
-    assert c.command is .Get { url: "https://a.b/c", output: "out", format: .Some("mp3") }
+    assert c.command is .Get { url: "https://a.b/c", output: "out", folder: .None, format: .Some("mp3") }
     let s = cli.parse<Cli>(["serve", "--port", "0", "--open"])?
     assert s.command is .Serve { host: "127.0.0.1", port: 0, output: ".local/transfers", assets: .None, open: true }
     let m = cli.parse<Cli>(["mcp", "--allow-site", "a.com", "--allow-site", "b.com", "--read-only"])?

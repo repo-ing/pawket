@@ -11,7 +11,7 @@ use url::Url;
 
 pub(crate) const PROVIDER: &str = "ytdlp";
 /// Playlist entries listed per inspection.
-pub(crate) const MAX_ENTRIES: usize = 50;
+pub(crate) const MAX_ENTRIES: usize = 200;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 200;
 
@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn playlists_become_numbered_items_and_skip_unsafe_links() {
-        let json = r#"{"_type":"playlist","title":"Set","playlist_count":60,"entries":[
+        let json = r#"{"_type":"playlist","title":"Set","playlist_count":260,"entries":[
             {"url":"https://www.youtube.com/watch?v=MMxFDaIOHsE","title":"First","duration":775},
             null,
             {"url":"http://insecure.example.org/v","title":"Plain HTTP"},
@@ -702,7 +702,7 @@ mod tests {
                 .iter()
                 .filter(|f| f.item == Some(2))
                 .count(),
-            9
+            10
         );
     }
 

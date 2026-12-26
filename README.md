@@ -218,16 +218,16 @@ If you used the command-line installer, quit Pawket and run it again with the sa
 ## Save your first file
 
 1. Copy a public video link and paste it into Pawket.
-2. Click **Save MP3** for audio. For video, click **Find**, then **Save**.
-3. Click **Open** to find your file.
+2. Press **Save video** or **Save song**.
+3. Press **Play** to open it, or **Show me** to see where it is.
 
-To keep the source audio track in its existing format, click **Find**, then choose **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
+To keep the source audio track in its existing format, open **More choices**, then pick **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
 
 ![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
 
 ## Common questions
 
-**Where did my file go?** In Pawket, click **Open**. Files go to **Downloads/Pawket** by default. Click the folder’s name to change it. Choose a folder your cloud drive already syncs to see your saves on your other devices.
+**Where did my file go?** Press **Show me** next to it. Files go to **Downloads/Pawket** by default. To change that, open **More** at the bottom of the page and press **Change**. Choose a folder your cloud drive already syncs to see your saves on your other devices.
 
 **Why did my computer show a security prompt?** These builds are unsigned on Windows and not notarized on Mac. Check that your download came from this repository’s [official releases](https://github.com/repo-ing/pawket/releases). On a Mac, see [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
 

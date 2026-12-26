@@ -348,7 +348,7 @@ priv fn save_file(e: Engine, info: MediaInfo, format: MediaFormat, source: std.u
     let kbps: Option<u32> = match format.bitrate { .Some(bits) => Option.Some((bits / 1000).to_u32()), .None => Option.None }
     let effort: Option<u8> = if format.id == "quick-mp3" { Option.Some(7u8) } else { Option.None }
     let ffmpeg = e.ffmpeg ?? fail PawketError.ConverterUnavailable
-    let (converted, bytes) = convert_run_with_effort(ffmpeg, saved.path, audio_path, directory, conversion, kbps, effort, progress)?
+    let (converted, bytes) = convert_run_with_effort(ffmpeg, saved.path, audio_path, directory, conversion, kbps, effort, Tags {}, progress)?
     defer std.sys.Fs.remove(converted) ?? ()
     named_result(commit_temporary(converted, directory, info.title, conversion.extension())?, bytes, info.source_url)
 }

@@ -5,7 +5,7 @@ namespace pawket_blood
 
 pub const YTDLP_PROVIDER: str = "ytdlp"
 /// Playlist entries listed per inspection.
-pub const YTDLP_MAX_ENTRIES: u64 = 50
+pub const YTDLP_MAX_ENTRIES: u64 = 200
 /// Said when a link is a live stream or one that hasn't started.
 pub const YTDLP_LIVE: str = "This is a live or upcoming stream. Pawket can save it once it has ended."
 const YTDLP_MAX_TITLE_CHARS: u64 = 200
@@ -673,7 +673,7 @@ test "refuses live and upcoming streams" {
     assert ytdlp_test_code(r#"{"live_status":"is_upcoming"}"#) == "source_unavailable"
 }
 
-const YTDLP_TEST_PLAYLIST: str = r#"{"_type":"playlist","title":"Set","playlist_count":60,"entries":[
+const YTDLP_TEST_PLAYLIST: str = r#"{"_type":"playlist","title":"Set","playlist_count":260,"entries":[
     {"url":"https://www.youtube.com/watch?v=MMxFDaIOHsE","title":"First","duration":775},
     null,
     {"url":"http://insecure.example.org/v","title":"Plain HTTP"},
@@ -690,7 +690,7 @@ test "playlists become numbered items and skip unsafe links" {
     assert media.unsupported[1].kind == "playlist"
     let second = 0u64
     for f in ytdlp_test_media(YTDLP_TEST_PLAYLIST, YTDLP_BOTH)?.formats { if f.item == Option.Some(2) { second += 1 } }
-    assert second == 9
+    assert second == 10
 }
 
 test "an empty playlist is unsupported" {

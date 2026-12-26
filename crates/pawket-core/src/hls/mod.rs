@@ -702,6 +702,7 @@ async fn finish(
                 conversion,
                 kbps,
                 effort,
+                &crate::tags::Tags::default(),
             )
             .await?;
             (file, bytes, conversion.extension())

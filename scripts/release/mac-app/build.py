@@ -31,6 +31,7 @@ def info_plist(version):
         CFBundleIdentifier="app.repoing.pawket.launcher", CFBundlePackageType="APPL",
         CFBundleIconFile="Pawket", CFBundleShortVersionString=version, CFBundleVersion="1",
         LSMinimumSystemVersion="15.0", NSHighResolutionCapable=True,
+        NSAppleEventsUsageDescription="Pawket adds songs to Apple Music when you press Add to Apple Music.",
         CFBundleURLTypes=[dict(CFBundleURLName="Pawket link", CFBundleURLSchemes=["pawket"])],
         NSServices=[dict(
             NSMenuItem=dict(default="Save with Pawket"),

@@ -329,6 +329,23 @@ mod end_to_end {
         assert!(updater(dir.path(), url).due(DAILY));
     }
 
+    /// Linux refuses to run a file while anything has it open for writing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn waits_for_a_new_copy_that_is_still_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("yt-dlp");
+        std::fs::write(&copy, script("2026.12.12")).unwrap();
+        make_executable(&copy).unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(held);
+        });
+        assert_eq!(try_run(&copy).await.unwrap(), "2026.12.12");
+        release.await.unwrap();
+    }
+
     #[tokio::test]
     async fn one_pawket_checks_at_a_time() {
         let (server, url) = start().await;

@@ -21,8 +21,9 @@ use std::{
 };
 use tokio::sync::watch;
 
-pub const MAX_JOBS: usize = 30;
-pub const MAX_ACTIVE_JOBS: usize = 12;
+/// Room for a whole playlist (200 items) and what was saved before it.
+pub const MAX_JOBS: usize = 300;
+pub const MAX_ACTIVE_JOBS: usize = 250;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,9 @@ pub struct JobSpec {
     pub source_url: String,
     pub selection: Selection,
     pub save_to_folder: bool,
+    /// The folder inside the Pawket folder to save into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +134,9 @@ pub struct JobView {
     pub id: String,
     pub title: String,
     pub source_url: String,
+    /// The folder inside the Pawket folder this was saved into.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub client: String,
@@ -145,6 +152,9 @@ pub struct JobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub delivered: bool,
+    /// The finished file is in the person's folder, so it can be played and
+    /// shown from here.
+    pub openable: bool,
     pub cancellable: bool,
     pub retryable: bool,
 }
@@ -576,6 +586,20 @@ impl JobStore {
         Ok(true)
     }
 
+    /// Where a finished job's file went in the person's folder.
+    pub fn saved_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        let state = self.lock();
+        let job = state
+            .records
+            .iter()
+            .find(|job| job.id == id)
+            .ok_or(StoreError::Missing)?;
+        job.local_path
+            .clone()
+            .filter(|_| job.status == JobStatus::Done)
+            .ok_or(StoreError::Inactive)
+    }
+
     pub fn expire_prepared(&self, ids: &[String]) -> io::Result<()> {
         let mut state = self.lock();
         let mut records = state.records.clone();
@@ -622,6 +646,7 @@ impl JobStore {
                     id: job.id.clone(),
                     title: job.title.clone(),
                     source_url: job.spec.source_url.clone(),
+                    folder: job.spec.folder.clone(),
                     label: job.label.clone(),
                     client: job.client.clone(),
                     status: job.status,
@@ -638,6 +663,7 @@ impl JobStore {
                     error: job.error.clone(),
                     note: job.note.clone(),
                     delivered: job.delivered,
+                    openable: job.status == JobStatus::Done && job.local_path.is_some(),
                     cancellable: job.status.active() && !state.shutting_down,
                     retryable: job.status.retryable()
                         && !state.shutting_down
@@ -789,6 +815,7 @@ mod tests {
             source_url: "https://example.com/watch".into(),
             selection: Selection::capture(Some("plan_ephemeral_0"), &info, &format),
             save_to_folder: false,
+            folder: None,
         }
     }
 
@@ -923,8 +950,9 @@ mod tests {
     #[test]
     fn concurrent_admission_never_exceeds_the_queue_cap() {
         let store = Arc::new(JobStore::memory());
-        let barrier = Arc::new(std::sync::Barrier::new(32));
-        let handles: Vec<_> = (0..32)
+        const ASKING: usize = MAX_ACTIVE_JOBS + 20;
+        let barrier = Arc::new(std::sync::Barrier::new(ASKING));
+        let handles: Vec<_> = (0..ASKING)
             .map(|index| {
                 let store = store.clone();
                 let barrier = barrier.clone();

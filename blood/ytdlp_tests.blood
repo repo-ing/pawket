@@ -401,7 +401,7 @@ test "every kind of run gets exactly its arguments" {
         let (info, generic) = ytdlp_inspect(backend, source, YtdlpAbilities {}, progress)?
         assert info.title == "T"
         assert !generic
-        assert ytdlp_seen_args(dir)? == "$YTDLP_TEST_START --cookies-from-browser safari -J --flat-playlist --playlist-end 50 -- ${source.text}"
+        assert ytdlp_seen_args(dir)? == "$YTDLP_TEST_START --cookies-from-browser safari -J --flat-playlist --playlist-end 200 -- ${source.text}"
 
         let subs = ytdlp_check_executable(ytdlp_fake(dir, "2", "${YTDLP_SAVES}echo \"$$work\" > \"$$dir/work\"; echo WEBVTT > \"$$work/captions.en-GB.vtt\"")?)?
         defer YtdlpBackend.release(move subs)
@@ -422,6 +422,24 @@ test "every kind of run gets exactly its arguments" {
         assert ytdlp_seen_args(dir)? == "$start -f ba[ext=m4a]/ba/b[ext=m4a] -- ${source.text}"
         let _ = ytdlp_try_save(dir, save, "ytdlp-quick-original", "T", into, false)?
         assert ytdlp_seen_args(dir)? == "$start --match-filter $YTDLP_NOT_LIVE -f ba -- ${source.text}"
+    }
+}
+
+test "a song keeps its names, and a video is saved without them" {
+    provide { std.sys.Host, YtdlpTestLookup, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("ytdlp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        ytdlp_write_new("$dir/copy-ffmpeg", "#!/bin/sh\nprintf '%s|' \"$$@\" >> '$dir/converted'\nexec cat\n", 0o700)?
+        let details = "echo '{\"title\":\"Video\",\"track\":\"-i Song\",\"artist\":\"Band\",\"album\":null}' > \"$$work/details/song.json\""
+        let save = "${YTDLP_SAVES}printf '....ftypisom' > \"$$work/a.m4a\""
+        let _ = ytdlp_try_save(dir, "$save; $details", "ytdlp-mp3", "T", "$dir/out", false)?
+        let asked = std.sys.Fs.read_text("$dir/args")?
+        assert asked.contains("--print-to-file $TAGS_TEMPLATE ") && asked.contains("/details/song.json ")
+        let converted = std.sys.Fs.read_text("$dir/converted")?
+        std.test.assert_msg(converted.contains("|-metadata|title=-i Song|-metadata|artist=Band|") && !converted.contains("album="), converted)
+        let _ = ytdlp_try_save(dir, save, "ytdlp-360p", "T", "$dir/out", false)?
+        assert !std.sys.Fs.read_text("$dir/args")?.contains("--print-to-file")
     }
 }
 

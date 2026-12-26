@@ -212,6 +212,8 @@ pub fn ytdlp_playlist_item(item: u32, entry: YtdlpEntry, abilities: YtdlpAbiliti
     let formats: Vec<MediaFormat> = []
     formats.push(ytdlp_video(base, "${prefix}best", label, "mp4", Choice.video(Option.None, true, false)))
     if !abilities.merge { return formats }
+    // A list doesn't say what each video comes in, so yt-dlp looks for H.264 when it gets there.
+    formats.push(ytdlp_video(base, "${prefix}everywhere", label, "mp4", Choice.video(Option.None, true, true)))
     formats.push(ytdlp_muted(ytdlp_video(base, "${prefix}mute", label, "mp4", Choice.video(Option.None, false, false))))
     let audio = base.clone()
     audio.id = "${prefix}audio"
@@ -234,6 +236,8 @@ pub fn ytdlp_playlist_item(item: u32, entry: YtdlpEntry, abilities: YtdlpAbiliti
 /// Prefer H.264 video and AAC audio at the highest resolution allowed.
 const YTDLP_SORT_COMPATIBLE: str = "res,vcodec:h264,acodec:aac"
 const YTDLP_MAX_HEIGHT: u32 = 10000
+/// The best H.264 and AAC a video comes in, or its best of anything when it has none.
+const YTDLP_EVERYWHERE: str = "bv*[vcodec~='^(avc|h264)']+ba[acodec~='^(mp4a|aac)']/bv*[vcodec~='^(avc|h264)']+ba/b[vcodec~='^(avc|h264)']/bv*+ba/b"
 
 @derive(Eq, Show)
 pub struct YtdlpPlan {
@@ -302,6 +306,10 @@ pub fn ytdlp_plan(id: str, can_merge: bool) -> Option<YtdlpPlan> {
         "quick-mp3" => return ytdlp_audio_then(Conversion.Mp3, Option.Some(128), can_merge),
         // A save with no format chosen: yt-dlp finds the video and its best format in the same run.
         "best" | "quick-video" => return Option.Some(YtdlpPlan { args: ytdlp_joined("", can_merge, "mp4") }),
+        "everywhere" => {
+            if !can_merge { return Option.None }
+            return Option.Some(YtdlpPlan { args: ["-f", YTDLP_EVERYWHERE, "-S", YTDLP_SORT_COMPATIBLE, "--merge-output-format", "mp4"] })
+        },
         "best-mute" | "mute" => return ytdlp_mute_plan("", can_merge),
         "audio" => return Option.Some(YtdlpPlan { args: ["-f", "ba/b"] }),
         "mp3" => return ytdlp_audio_then(Conversion.Mp3, Option.Some(YTDLP_DEFAULT_MP3_KBPS), can_merge),
@@ -434,7 +442,7 @@ test "sources without heights get best and best without sound" {
 test "playlist entries offer video, mute and every audio format" {
     let entry = YtdlpEntry { url: "https://www.youtube.com/watch?v=MMxFDaIOHsE", title: "First", duration_ms: Option.Some(1000) }
     let formats = ytdlp_playlist_item(3, entry, YTDLP_BOTH)
-    assert ytdlp_ids(formats) == "ytdlp-item-3-best ytdlp-item-3-mute ytdlp-item-3-audio ytdlp-item-3-mp3-320 ytdlp-item-3-mp3 ytdlp-item-3-mp3-128 ytdlp-item-3-wav ytdlp-item-3-flac ytdlp-item-3-opus"
+    assert ytdlp_ids(formats) == "ytdlp-item-3-best ytdlp-item-3-everywhere ytdlp-item-3-mute ytdlp-item-3-audio ytdlp-item-3-mp3-320 ytdlp-item-3-mp3 ytdlp-item-3-mp3-128 ytdlp-item-3-wav ytdlp-item-3-flac ytdlp-item-3-opus"
     for f in formats {
         assert f.item == Option.Some(3) && f.url == entry.url
         assert f.label == Option.Some("3. First")
@@ -475,6 +483,14 @@ test "video choices join, strip or re-encode" {
     assert ytdlp_args_of("ytdlp-2160p-h264", true).ends_with("--merge-output-format mkv")
     assert ytdlp_post_of("ytdlp-2160p-h264") == Option.Some(YtdlpPost { conversion: Conversion.Mp4 })
     assert ytdlp_args_of("ytdlp-360p", false) == "-f b[height<=360]"
+}
+
+test "everywhere wants H.264 and AAC and settles for what there is" {
+    let asked = ytdlp_args_of("ytdlp-item-2-everywhere", true)
+    assert asked.starts_with("-f bv*[vcodec~='^(avc|h264)']+ba[acodec~='^(mp4a|aac)']/bv*")
+    assert asked.ends_with("/bv*+ba/b -S res,vcodec:h264,acodec:aac --merge-output-format mp4")
+    assert ytdlp_post_of("ytdlp-item-2-everywhere") is .None
+    assert ytdlp_args_of("ytdlp-item-2-everywhere", false) == "refused"
 }
 
 test "audio choices download best audio then convert" {

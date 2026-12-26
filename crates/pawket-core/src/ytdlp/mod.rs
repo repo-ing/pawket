@@ -21,7 +21,7 @@ pub(crate) use select::{is_item, plan};
 
 use crate::captions::MAX_CAPTION_BYTES;
 use crate::{
-    convert, network, storage, DownloadResult, MediaFormat, MediaInfo, PawketError, Progress,
+    convert, network, storage, tags, DownloadResult, MediaFormat, MediaInfo, PawketError, Progress,
     Result,
 };
 use process::{read_capped, Run};
@@ -539,6 +539,9 @@ async fn save(
     } else {
         false
     };
+    // Lives in the worker's folder, so it is never taken for the saved file.
+    let details = worker_dir.path().join("details.json");
+    let wants_tags = matches!(plan.post, Some((conversion, _)) if conversion.is_audio());
     if !used_worker {
         let proxy = GuardProxy::start().await?;
 
@@ -564,6 +567,10 @@ async fn save(
             .args(&route_args);
         if let Some(ffmpeg) = ffmpeg {
             command.arg("--ffmpeg-location").arg(ffmpeg);
+        }
+        if wants_tags {
+            command.args(["--print-to-file", tags::TEMPLATE]);
+            command.arg(tags::template_path(&details.to_string_lossy()));
         }
         if info.provider == crate::hls::PROVIDER {
             // yt-dlp leaves out pieces it can't fetch and calls the save a
@@ -650,6 +657,7 @@ async fn save(
                 conversion,
                 kbps,
                 (format.id == "ytdlp-quick-mp3").then_some(7),
+                &read_tags(&details).await,
             )
             .await?;
             let path = converted.to_path_buf();
@@ -691,6 +699,17 @@ async fn watch_progress(stdout: tokio::process::ChildStdout, progress: &Progress
         progress.set_total(if tally.finished == 0 { total } else { None });
     }
     Ok(())
+}
+
+/// The song's names yt-dlp wrote down, if it did.
+async fn read_tags(details: &Path) -> tags::Tags {
+    match tokio::fs::metadata(details).await {
+        Ok(file) if file.len() <= tags::MAX_BYTES => tokio::fs::read_to_string(details)
+            .await
+            .map(|text| tags::Tags::from_details(&text))
+            .unwrap_or_default(),
+        _ => tags::Tags::default(),
+    }
 }
 
 /// The one finished file yt-dlp left in its work directory.

@@ -1,0 +1,199 @@
+/// Putting a folder of saved songs into Apple Music, only when asked: the Music app adds the files
+/// to a playlist named after the folder.
+namespace pawket_blood
+
+/// What Apple Music plays, by file extension.
+priv const MUSIC_PLAYABLE: [str; 6] = ["mp3", "m4a", "aac", "wav", "aif", "aiff"]
+/// Most folders remembered as added.
+priv const MUSIC_MAX_REMEMBERED: u64 = 500
+priv const MUSIC_TIMEOUT_MS: u64 = 1_800_000
+
+/// Answers whether the playlist named by the first argument exists.
+priv const MUSIC_HAS_PLAYLIST: str = r#"on run argv
+  set playlistName to item 1 of argv
+  tell application "Music" to return exists user playlist playlistName
+end run"#
+
+/// Adds the files after the first argument to the playlist it names, and answers with the position
+/// of each one Music took. File names arrive as arguments, so nothing in one can change the script.
+priv const MUSIC_ADD: str = r#"on run argv
+  set playlistName to item 1 of argv
+  set taken to ""
+  set lastItem to count of argv
+  with timeout of 1800 seconds
+    tell application "Music"
+      if not (exists user playlist playlistName) then make new user playlist with properties {name:playlistName}
+      set target to user playlist playlistName
+    end tell
+    repeat with i from 2 to lastItem
+      try
+        set songFile to (POSIX file (item i of argv)) as alias
+        tell application "Music" to set addedTrack to add songFile to target
+        if addedTrack is not missing value then set taken to taken & (i - 1) & linefeed
+      end try
+    end repeat
+  end timeout
+  return taken
+end run"#
+
+/// How adding a folder went.
+@derive(std.Json, Eq)
+pub struct MusicAdded {
+    /// Songs added now.
+    pub added: u64,
+    /// Songs added by an earlier press.
+    pub already: u64,
+    /// Files Apple Music can't play, such as FLAC or video.
+    pub unplayable: u64,
+    /// Songs Apple Music didn't take.
+    pub refused: u64,
+}
+
+/// The files of one folder that were added, so pressing the button again adds only what is new.
+@derive(std.Json)
+priv struct MusicFolder { name: str, songs: Vec<str> }
+
+@derive(std.Json)
+priv struct MusicRemembered { folders: Vec<MusicFolder> }
+
+pub struct Music {
+    priv ledger: str,
+    /// The program that talks to the Music app, replaced in tests.
+    priv osascript: str,
+    priv busy: std.sync.Semaphore,
+}
+
+pub fn Music.new(output: str) -> Music {
+    Music { ledger: std.path.join(output, "apple-music.json"), osascript: "/usr/bin/osascript", busy: std.sync.Semaphore.new(1) }
+}
+
+/// Whether this computer has an Apple Music to add songs to.
+pub fn Music.available() -> bool { std.os.target() is .MacOs }
+
+priv fn music_plays(name: str) -> bool {
+    let extension = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    for known in MUSIC_PLAYABLE { if extension == known { return true } }
+    false
+}
+
+/// Adds the songs in `folder` that weren't added before.
+pub fn Music.add(m: Music, folder: str, progress: Progress) -> MusicAdded needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    if !m.busy.try_acquire_one() { fail FolderProblem { message: "Apple Music is still adding songs. Wait a moment." } }
+    defer m.busy.release(1)
+    let name = std.path.file_name(folder) ?? fail FolderProblem { message: "That folder can’t be added." }
+    let files = folder_files(folder)?
+    let songs: Vec<(str, str)> = []
+    for file in files { if music_plays(file.name) { songs.push((file.path.clone(), "${file.name}:${file.bytes}")) } }
+    if songs.len() == 0 { fail FolderProblem { message: "There are no songs in that folder that Apple Music can play." } }
+    // A playlist that was deleted starts over.
+    let kept: Vec<str> = []
+    let others: Vec<MusicFolder> = []
+    let still_there = std.text.trim(m.script(MUSIC_HAS_PLAYLIST, name, [], progress)?) == "true"
+    for f in m.read().folders {
+        if f.name != name { others.push(MusicFolder { name: f.name.clone(), songs: f.songs.clone() }) }
+        else if still_there { kept = f.songs.clone() }
+    }
+    let paths: Vec<str> = []
+    let marks: Vec<str> = []
+    for (path, mark) in songs {
+        if !kept.contains(mark) {
+            paths.push(path.clone())
+            marks.push(mark.clone())
+        }
+    }
+    let result = MusicAdded { added: 0, already: songs.len() - paths.len(), unplayable: files.len() - songs.len(), refused: 0 }
+    if paths.len() == 0 { return result }
+    let answer = m.script(MUSIC_ADD, name, paths, progress)?
+    let taken: Vec<u64> = []
+    for line in std.text.lines(answer) {
+        let n = std.text.parse_u64(std.text.trim(line)) ?? continue
+        if n >= 1 && n <= paths.len() && !taken.contains(n - 1) { taken.push(n - 1) }
+    }
+    for i in taken { kept.push(marks[i].clone()) }
+    result.added = taken.len()
+    result.refused = paths.len() - taken.len()
+    others.push(MusicFolder { name, songs: kept })
+    while others.len() > MUSIC_MAX_REMEMBERED { let _ = others.try_remove(0) }
+    try { server_write_private(m.ledger, server_bytes(std.json.encode(MusicRemembered { folders: others })))? } catch { e => fail folder_problem(e) }
+    if result.added == 0 { fail FolderProblem { message: "Apple Music didn’t take those songs. Open it once, then try again." } }
+    result
+}
+
+/// An unreadable list starts over: the worst that happens is a song being added twice.
+priv fn Music.read(m: Music) -> MusicRemembered needs { std.sys.Fs } {
+    let empty = MusicRemembered { folders: [] }
+    let bytes = std.sys.Fs.read(m.ledger) ?? return empty
+    std.json.decode_bytes<MusicRemembered>(bytes) ?? empty
+}
+
+priv fn Music.script(m: Music, script: str, name: str, files: Vec<str>, progress: Progress) -> str needs { std.sys.Process, std.sys.Clock } fails { FolderProblem } {
+    let args: Vec<str> = ["-e", script.clone(), "--", name.clone()]
+    for f in files { args.push(f.clone()) }
+    let done = try { run_tool(ToolRun { program: m.osascript.clone(), args, timeout_ms: MUSIC_TIMEOUT_MS }, progress)? } catch {
+        ToolError.DidNotStart => fail FolderProblem { message: "Apple Music isn’t on this computer." },
+        _ => fail FolderProblem { message: "Apple Music didn’t answer. Open the Music app once, then try again." },
+    }
+    if done.ok { return std.text.from_utf8_lossy(done.out) }
+    fail FolderProblem { message: if std.text.from_utf8_lossy(done.err).contains("-1743") {
+        "Pawket isn’t allowed to use Music yet. Open System Settings › Privacy & Security › Automation and turn on Music."
+    } else { "Apple Music didn’t answer. Open the Music app once, then try again." } }
+}
+
+/// Stands in for the Music app: playlists are text files of songs.
+priv const MUSIC_TEST_APP: str = r#"#!/bin/sh
+[ -e "$(dirname "$0")/denied" ] && { echo "Not authorized (-1743)" >&2; exit 1; }
+script="$2"; list="$(dirname "$0")/$4.playlist"; shift 4
+case "$script" in *"set taken"*) ;; *) [ -e "$list" ] && echo true || echo false; exit;; esac
+n=0
+for song in "$@"; do
+  n=$((n + 1))
+  case "$song" in *broken*) continue;; esac
+  echo "$song" >> "$list"; echo "$n"
+done
+"#
+
+priv fn music_test_app(folder: str) -> Music needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$folder/osascript"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)?
+    let wrote = try std.sys.Fs.write_all(fd, MUSIC_TEST_APP)
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail e.clone() }
+    let music = Music.new(folder)
+    music.osascript = path
+    music
+}
+
+priv fn music_test_add(m: Music, folder: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let progress = Progress.new()
+    defer Progress.release(move progress)
+    try {
+        let r = m.add(folder, progress)?
+        "${r.added} ${r.already} ${r.unplayable} ${r.refused}"
+    } catch { FolderProblem { message } => message }
+}
+
+test "only new songs are added until the playlist is deleted" {
+    provide { std.sys.Host } {
+        let config = std.r#test.TempDir.with_prefix("pawket-config")?
+        defer std.r#test.TempDir.close_quiet(move config)
+        let library = std.r#test.TempDir.with_prefix("pawket-library")?
+        defer std.r#test.TempDir.close_quiet(move library)
+        let folder = library.join("ipod music")?
+        std.sys.Fs.make_dir_all(folder)?
+        let music = music_test_app(config.path())?
+        std.sys.Fs.write("$folder/notes.flac", b"1")?
+        assert music_test_add(music, folder) == "There are no songs in that folder that Apple Music can play."
+        for name in ["one.mp3", "it's \"two\".M4A", "broken.mp3"] { std.sys.Fs.write("$folder/$name", server_bytes(name))? }
+        assert music_test_add(music, folder) == "2 0 1 1"
+        std.sys.Fs.remove("$folder/broken.mp3")?
+        std.sys.Fs.write("$folder/three.mp3", b"3")?
+        assert music_test_add(music, folder) == "1 2 1 0"
+        assert music_test_add(music, folder) == "0 3 1 0"
+        let list = config.join("ipod music.playlist")?
+        assert std.text.lines(std.sys.Fs.read_text(list)?).len() == 3
+        std.sys.Fs.remove(list)?
+        assert music_test_add(music, folder) == "3 0 1 0"
+        std.sys.Fs.write(config.join("denied")?, b"")?
+        assert music_test_add(music, folder).contains("Automation")
+    }
+}

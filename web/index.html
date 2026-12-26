@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08090a">
+  <meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
   <meta name="description" content="Paste a link and Pawket saves the video, photo or audio in it. It runs on your own computer.">
   <meta name="pawket-token" content="__SESSION_TOKEN__"><meta name="pawket-surface" content="web">
   <title>Pawket</title>
@@ -12,6 +14,7 @@
   <script type="module" src="/bootstrap.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#url-input">Skip to the link box</a>
   <svg class="sprite" aria-hidden="true" focusable="false"><symbol id="repocat" viewBox="0 0 96 96"><circle cx="48" cy="48" r="47" fill="#4bf8be" stroke="none"/><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></symbol></svg>
   <header class="site-header">
     <div class="header-inner">
@@ -19,16 +22,13 @@
         <span class="brand-mark pawket-logo" aria-hidden="true"></span>
         <span>Pawket</span><span class="brand-by">by <span class="repoing-wordmark" role="img" aria-label="repo.ing"></span></span>
       </a>
-      <nav aria-label="Main navigation"><a href="#surfaces">Product</a><a href="#chrome">Extension</a><a href="#agents">AI agents</a><a href="#support">What works</a></nav>
-      <button class="engine-button" id="connection-toggle" aria-expanded="false" aria-controls="connection-panel"><span class="status-dot"></span><span id="engine-badge">Checking…</span></button>
     </div>
   </header>
 
   <main>
     <section class="hero" aria-labelledby="headline">
-      <a class="release-pill" href="#support"><span class="release-tag">New</span>Pick quality, MP3, WAV or FLAC</a>
       <h1 id="headline">Paste a link. Keep the file.</h1>
-      <p class="lede">Drop in a link to a video, a song, a playlist or a post. Pawket finds the files and saves exactly what you pick.</p>
+      <p class="lede">Copy the link to a video or a song, then press Paste.</p>
 
       <div class="console" id="download" aria-label="Download media">
         <div class="mascot" id="repo-cat" data-mood="idle" aria-hidden="true"><svg class="mascot-svg" viewBox="0 0 96 96" focusable="false"><g class="mascot-head"><path fill="#000" stroke="none" d="M36.9 28.5L26.6 18.6Q24.2 15.9 22 18.6C19.6 24 17.6 31 16.6 37.5C15 40 12.9 44.5 12.9 50C12.9 58 17 65.4 25.4 72.8L22.4 80.2C28 85 38 87 48 87C58 87 68 85 73.6 80.2L70.6 72.8C79 65.4 83.1 58 83.1 50C83.1 44.5 81 40 79.4 37.5C78.4 31 76.4 24 74 18.6Q71.8 15.9 69.4 18.6L59.1 28.5Q48 29.6 36.9 28.5Z"/><g fill="none" stroke="#fff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" class="mascot-eyes"><path d="M23.8 54.4A9 9 0 0 1 39.8 54.4"/><path d="M56.2 54.4A9 9 0 0 1 72.2 54.4"/></g><path class="mascot-mouth" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M42.4 60.4Q43.2 62.8 45.4 62.4Q47.2 62 48 60Q48.8 62 50.6 62.4Q52.8 62.8 53.6 60.4"/></g></svg></div>
@@ -36,33 +36,44 @@
           <label class="visually-hidden" for="url-input">Link to save</label>
           <div class="input-shell">
             <svg class="link-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2"/></svg>
-            <input id="url-input" type="url" placeholder="Paste a link" autocomplete="off" spellcheck="false" required aria-describedby="supported-note">
-            <button id="paste-button" type="button" class="ghost-button" title="Paste link from clipboard">Paste</button>
-            <button id="quick-mp3" type="button" class="ghost-button" title="Save the sound straight away, at 128 kbps">Save MP3</button>
+            <input id="url-input" type="text" placeholder="Paste a link" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" required aria-describedby="supported-note">
+            <button id="paste-button" type="button" class="ghost-button">Paste</button>
             <button id="inspect-button" class="primary-button" type="submit"><span data-button-label>Find</span></button>
           </div>
         </form>
         <div id="status" class="status-message" role="status" aria-live="polite"></div>
-        <section id="jobs" class="jobs" hidden aria-labelledby="jobs-title">
-          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><div class="jobs-actions"><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button" title="Clear finished downloads">Clear</button></div></div>
-          <ul id="jobs-list" class="jobs-list" aria-live="polite"></ul>
-        </section>
+        <p id="jobs-news" class="visually-hidden" role="status" aria-live="polite"></p>
         <div id="results" class="results" hidden>
-          <h2 id="media-title"></h2>
-          <div id="formats" class="formats" role="radiogroup" aria-label="Available files"></div>
-        </div>
-        <div class="console-foot">
-          <div class="save-folder">
-            <button class="ghost-button" type="button" id="choose-folder" title="Change folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="visually-hidden">Change folder: </span><span id="folder-name">Pawket</span></button>
-            <button class="ghost-button" type="button" id="open-folder" aria-label="Open folder">Open</button>
-            <span id="folder-status" role="status"></span>
+          <h2 id="media-title" tabindex="-1"></h2>
+          <div id="easy" class="easy">
+            <button id="save-video" class="easy-button" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10.5 9 4.5 3-4.5 3z"/></svg><span data-button-label>Save video</span></button>
+            <button id="save-song" class="easy-button" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span data-button-label>Save song</span></button>
+            <button id="save-photo" class="easy-button" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m5 18 5-5 3 3 3-4 4 5"/></svg><span data-button-label>Save photo</span></button>
           </div>
-          <p id="save-summary" class="save-summary" aria-live="polite" hidden></p>
-          <button id="save-all-button" class="secondary-button" type="button" hidden><span data-button-label>Save all</span></button>
-          <button id="save-button" class="primary-button" type="button" hidden><span data-button-label>Save</span></button>
+          <p id="save-where" class="save-where" hidden></p>
+          <details id="more-choices" class="more-choices">
+            <summary><span>More choices</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+            <div id="formats" class="formats" role="radiogroup" aria-label="Available files"></div>
+            <div class="choices-foot">
+              <label class="into-folder"><span>Put it in a folder</span><input id="into-folder" type="text" list="folder-names" placeholder="Like gym" autocomplete="off" spellcheck="false" maxlength="80"></label><datalist id="folder-names"></datalist>
+              <p id="save-summary" class="save-summary" aria-live="polite" hidden></p>
+              <button id="save-all-button" class="secondary-button" type="button" hidden><span data-button-label>Save all</span></button>
+              <button id="save-button" class="secondary-button" type="button" hidden><span data-button-label>Save</span></button>
+            </div>
+          </details>
         </div>
+        <section id="jobs" class="jobs" hidden aria-labelledby="jobs-title">
+          <div class="jobs-head"><h2 id="jobs-title">Downloads</h2><span id="jobs-count" class="jobs-count"></span><div class="jobs-actions"><button id="cancel-jobs" type="button" class="ghost-button" hidden>Cancel all</button><button id="notify-button" type="button" class="ghost-button" aria-pressed="false" title="Notify me when saves finish" hidden>Notify me</button><button id="clear-jobs" type="button" class="ghost-button" title="Clear finished downloads">Clear</button></div></div>
+          <ul id="jobs-list" class="jobs-list" tabindex="-1" aria-labelledby="jobs-title"></ul>
+        </section>
       </div>
-      <p id="supported-note" class="supported-note">Works with YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages. <a href="#support">See what works</a></p>
+      <p id="supported-note" class="supported-note">YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages.<br>You can also write it out: “save this playlist example.com/mix to my gym folder”.</p>
+    </section>
+
+    <section id="folders" class="history" hidden aria-labelledby="folders-title">
+      <div class="history-head"><h2 id="folders-title">Folders</h2></div>
+      <ul id="folders-list" class="history-list"></ul>
+      <p id="folders-status" class="folders-status" role="status"></p>
     </section>
 
     <section id="history" class="history" hidden aria-labelledby="history-title">
@@ -70,6 +81,22 @@
       <ul id="history-list" class="history-list"></ul>
     </section>
 
+    <details id="more" class="more">
+      <summary><span>More</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+
+      <section class="where" aria-labelledby="where-title">
+        <h2 id="where-title">Where your saves go</h2>
+        <div class="save-folder">
+          <span id="folder-name" class="folder-path">Pawket</span>
+          <button class="secondary-button" type="button" id="open-folder" aria-label="Open the folder your saves go in">Open</button>
+          <button class="secondary-button" type="button" id="choose-folder" aria-label="Change the folder your saves go in">Change</button>
+        </div>
+        <p id="folder-status" class="folder-status" role="status"></p>
+      </section>
+
+    <section class="help-section" aria-labelledby="setup-title">
+      <h2 id="setup-title">Good to know</h2>
+      <details id="chrome"><summary><span>Chrome extension</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><ol><li>Open <code>chrome://extensions</code> and turn on Developer mode.</li><li>Choose <strong>Load unpacked</strong> and select Pawket’s <code>extension</code> folder.</li><li>Press <strong>Show pairing code</strong> below and copy the code.</li><li>Open the extension, open <strong>Connection</strong>, and paste the code.</li></ol><p>After that, right-click any link, video or image and choose <strong>Save with Pawket</strong>.</p><p class="fine-print">The extension comes with Pawket. It isn’t in the Chrome Web Store.</p><button class="secondary-button" id="connection-toggle" type="button" aria-expanded="false" aria-controls="connection-panel">Show pairing code</button>
     <section id="connection-panel" class="connection-panel" hidden aria-labelledby="connection-title">
       <h2 id="connection-title">Connect the Chrome extension</h2>
       <p>The extension needs a pairing code so it can talk to Pawket on this computer.</p>
@@ -78,40 +105,7 @@
       <p class="fine-print">Paste it into the extension, under Connection. You’ll get a new code each time Pawket restarts.</p>
       <div class="advanced-connection"><label for="api-base">Engine address</label><input id="api-base" value="http://127.0.0.1:3987" type="url"><label for="api-token">Pairing code</label><input id="api-token" type="password" autocomplete="off"><button id="save-connection" type="button" class="secondary-button">Save connection</button></div>
     </section>
-
-    <section class="surfaces" id="surfaces" aria-labelledby="surfaces-title">
-      <h2 id="surfaces-title">Use it wherever you are</h2>
-      <p class="section-lede">Here, in Chrome, in your terminal or with an AI agent. It’s the same Pawket in each place.</p>
-      <div class="surface-grid">
-        <article class="surface">
-          <div class="surface-demo demo-browser" aria-hidden="true"><span class="demo-tab"><span class="demo-dot"></span>x.com/nasa/status/…</span><span class="demo-button">Save file</span></div>
-          <h3>Browser</h3>
-          <p>Click the Pawket icon, or right-click anything and choose Save with Pawket.</p>
-          <a href="#chrome">Set up the extension</a>
-        </article>
-        <article class="surface">
-          <div class="surface-demo" aria-hidden="true"><code><span class="prompt">$</span> pawket get &lt;link&gt;</code></div>
-          <h3>Terminal</h3>
-          <p>One command saves the file. Handy for scripts.</p>
-          <a href="#support">See what works</a>
-        </article>
-        <article class="surface">
-          <div class="surface-demo" aria-hidden="true"><code>pawket_inspect<br>pawket_download</code></div>
-          <h3>AI agents</h3>
-          <p>Let your AI agent look up a link and save a file for you.</p>
-          <a href="#agents">Connect an agent</a>
-        </article>
-      </div>
-      <ul class="promises">
-        <li>Runs on your computer</li>
-        <li>No account, ads or tracking</li>
-        <li>Files are saved just as they were posted</li>
-      </ul>
-    </section>
-
-    <section class="help-section" aria-labelledby="setup-title">
-      <h2 id="setup-title">Good to know</h2>
-      <details id="chrome"><summary><span>Chrome extension</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><ol><li>Open <code>chrome://extensions</code> and turn on Developer mode.</li><li>Choose <strong>Load unpacked</strong> and select Pawket’s <code>extension</code> folder.</li><li>Click the <strong>Ready</strong> button at the top right of this page and copy the pairing code.</li><li>Open the extension, open <strong>Connection</strong>, and paste the code.</li></ol><p>After that, right-click any link, video or image and choose <strong>Save with Pawket</strong>.</p><p class="fine-print">The extension comes with Pawket. It isn’t in the Chrome Web Store.</p></div></details>
+      </div></details>
       <details id="agents"><summary><span>AI agents</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Add Pawket to any AI app that supports MCP. Point it at the Pawket program on your computer, like this:</p><pre><code>{
   "mcpServers": {
     "pawket": {
@@ -120,11 +114,12 @@
     }
   }
 }</code></pre><p>Your agent can then look up a link and save one of the files it finds.</p></div></details>
-      <details id="support"><summary><span>What works</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Save public X videos, GIFs and photos, direct media links, and media exposed by ordinary web pages.</p><p>Pick Video or Audio, then the quality. Video comes with or without sound, and “Plays everywhere” converts it to H.264 so any player opens it. Audio comes as the original track, MP3 (320, 192 or 128 kbps), WAV, FLAC or Opus. These choices need FFmpeg, and so do SoundCloud tracks and HLS links (.m3u8); with yt-dlp configured, YouTube, TikTok, Vimeo, playlists and many more sites work too.</p></div></details>
+      <details id="support"><summary><span>What works</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="details-content"><p>Save public X videos, GIFs and photos, direct media links, and media exposed by ordinary web pages.</p><p><strong>Save video</strong> picks one that plays on any device. <strong>Save song</strong> makes an MP3. For anything else, open <strong>More choices</strong>: video comes with or without sound, and “Plays everywhere” means H.264, which any player opens. Audio comes as the original track, MP3 (320, 192 or 128 kbps), WAV, FLAC or Opus. These choices need FFmpeg, and so do SoundCloud tracks and HLS links (.m3u8); with yt-dlp configured, YouTube, TikTok, Vimeo, playlists and many more sites work too.</p></div></details>
     </section>
+    </details>
   </main>
 
-  <footer><div class="footer-inner"><a class="brand" href="/"><span class="brand-mark pawket-logo" aria-hidden="true"></span><span>Pawket</span></a><a class="made-by" href="https://repo.ing" target="_blank" rel="noopener"><span>Runs on your computer. Made by</span><svg class="made-by-mark" viewBox="0 0 96 96" aria-hidden="true" focusable="false"><use href="#repocat"/></svg><span class="repoing-wordmark" role="img" aria-label="repo.ing"></span></a></div></footer>
+  <footer><div class="footer-inner"><a class="made-by" href="https://repo.ing" target="_blank" rel="noopener"><span>Runs on your computer. Made by</span><svg class="made-by-mark" viewBox="0 0 96 96" aria-hidden="true" focusable="false"><use href="#repocat"/></svg><span class="repoing-wordmark" role="img" aria-label="repo.ing"></span></a></div></footer>
   <noscript><div class="noscript">This page needs JavaScript turned on to work.</div></noscript>
 </body>
 </html>

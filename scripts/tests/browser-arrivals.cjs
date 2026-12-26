@@ -74,6 +74,7 @@ async function main() {
       if (pathname === '/health') return reply({ status: 'ok' });
       if (request.headers()['x-pawket-token'] !== token) wrongTokens.push(pathname);
       if (pathname === '/v1/history') return reply({ entries: [] });
+      if (pathname === '/v1/folders') return reply({ path: '/Downloads/Pawket', folders: [], apple_music: false });
       if (pathname === '/v1/folder/status') return reply({ path: '/Downloads/Pawket' });
       if (pathname === '/v1/jobs') return reply({ jobs });
       if (pathname === '/v1/inspect') {
@@ -111,7 +112,7 @@ async function main() {
     assert.equal(inspected[1], POST);
 
     // Pasting anywhere outside a typing field takes a link; words are ignored;
-    // the link box keeps its own paste.
+    // the link box takes a link on its own and leaves sentences to the person.
     const pastes = await page.evaluate(horse => {
       const paste = (target, text) => {
         const data = new DataTransfer();
@@ -124,14 +125,14 @@ async function main() {
       return {
         link: paste(document.body, `see ${horse}`),
         words: paste(document.body, 'just words'),
-        field: paste(document.querySelector('#url-input'), horse),
+        sentence: paste(document.querySelector('#url-input'), `save ${horse} to my gym folder`),
       };
     }, HORSE);
-    assert.deepEqual(pastes, { link: true, words: false, field: false });
+    assert.deepEqual(pastes, { link: true, words: false, sentence: false });
     await waitFor(() => inspected.length === 3, 'pasted link looked up');
     await idle(page);
     await page.waitForTimeout(300);
-    assert.equal(inspected.length, 3, 'words and the link box did not trigger lookups');
+    assert.equal(inspected.length, 3, 'words and a sentence did not trigger lookups');
 
     // Drops that aren't links, and drops on other fields, behave as usual.
     const drops = await page.evaluate(horse => {

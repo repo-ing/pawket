@@ -77,5 +77,5 @@ assembler refuses. Windows compiles but needs Microsoft's libraries to link, and
   open through it. Without it they don't open, and in the Rust version they do.
 - macOS 15 or newer: Blood builds nothing for earlier versions.
 - Two certificate authorities are left out: TUBITAK (limited to .tr names) and e-Szigno 2023 (P-521 key).
-- Not tried: transcribing with a real Whisper model, signed-in sites, the Chrome extension, the folder
+- Not tried: transcribing with a real Whisper model, signed-in sites, the folder
   picker, saving to exFAT disks, and a system proxy for streams.
