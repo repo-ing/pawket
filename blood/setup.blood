@@ -1,7 +1,7 @@
 /// Finding and checking the programs Pawket works with: FFmpeg, yt-dlp and Whisper.
 ///
-/// A path given on the command line must work. A program found on PATH is used only if it passes
-/// the same checks; otherwise Pawket carries on without it.
+/// A path given on the command line must work. A program found on PATH, or else in one of the usual
+/// places, is used only if it passes the same checks; otherwise Pawket carries on without it.
 namespace pawket_blood
 
 /// The variables Pawket reads, in one place: only `main` may look at the environment.
@@ -86,10 +86,9 @@ pub fn setup(c: Cli, around: Surroundings) -> Ready needs { Machine } fails { Pa
 priv fn setup_programs(mut e: Engine, c: Cli, around: Surroundings, using: CheckUse, mut lines: Vec<str>, mut updater: Option<Updater>, dir: Option<str>)
     needs { Machine }
     fails { PawketError } {
-    let path: Option<str> = if c.no_detect { Option.None } else { around.path.clone() }
     match c.ffmpeg {
         .Some(given) => use_ffmpeg(mut e, given, using)?,
-        .None => if tools_find(path, "ffmpeg") is .Some(found) {
+        .None => if setup_find(c, around, "ffmpeg") is .Some(found) {
             try {
                 use_ffmpeg(mut e, found, using)?
                 lines.push("FFmpeg: $found")
@@ -100,7 +99,7 @@ priv fn setup_programs(mut e: Engine, c: Cli, around: Surroundings, using: Check
         // Used as given, and never replaced.
         use_ytdlp(e, given, using)?
     } else {
-        let found = tools_find(path, "yt-dlp")
+        let found = setup_find(c, around, "yt-dlp")
         let kept: Option<Updater> = if c.no_detect || c.no_ytdlp_update { Option.None } else { setup_updater(c, around.arch, dir) }
         let updated: Option<(str, str)> = setup_installed(kept)
         if choose_ytdlp(e, found, updated, using, mut lines) is .Some(broken) {
@@ -111,8 +110,16 @@ priv fn setup_programs(mut e: Engine, c: Cli, around: Surroundings, using: Check
         match move kept { .Some(u) => if wanted { setup_drop(std.mem.replace(mut updater, Option.Some(u))) } else { Updater.release(move u) }, .None => () }
     }
     if c.cookies_from_browser is .Some(browser) { e.set_cookies(CookieSource.browser(browser)?)? } else if c.cookies is .Some(file) { e.set_cookies(CookieSource.file(file)?)? }
-    let whisper: Option<str> = match c.whisper { .Some(w) => Option.Some(w.clone()), .None => tools_find(path, "whisper-cli") }
+    let whisper: Option<str> = match c.whisper { .Some(w) => Option.Some(w.clone()), .None => setup_find(c, around, "whisper-cli") }
     e.set_whisper(whisper, c.whisper_model)?
+}
+
+/// The helper called `name`: on PATH, or else in one of the usual places.
+priv fn setup_find(c: Cli, around: Surroundings, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if c.no_detect { return Option.None }
+    if tools_find(around.path, name) is .Some(found) { return Option.Some(found) }
+    let program: Option<str> = try { Option.Some(std.sys.Process.self_path()?) } catch { _ => Option.None }
+    tools_find_in(tools_usual_places(program, around.home), name)
 }
 
 priv fn setup_discard(updater: Option<Updater>, version: str) needs { std.sys.Fs } {

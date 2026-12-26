@@ -363,14 +363,15 @@ test "yt-dlp gets no Python variables, and the rest of the environment" {
         defer std.test.TempDir.close_quiet(move t)
         // An = in the path must not be taken for a variable.
         let path = "${t.path()}/a=b $$HOME"
-        ytdlp_write_new(path, "#!/bin/sh\necho \"$$KEEP|$$PYTHONPATH$$PYTHONHOME$$PYTHONSTARTUP$$PYTHONUSERBASE$$PYTHONINSPECT|$$PYTHONDONTWRITEBYTECODE|$$*\"\n", 0o755)?
+        ytdlp_write_new(path, "#!/bin/sh\necho \"$$KEEP|$$PYTHONPATH$$PYTHONHOME$$PYTHONSTARTUP$$PYTHONUSERBASE$$PYTHONINSPECT|$$PYTHONDONTWRITEBYTECODE|$$*\"\necho \"$$PATH\"\n", 0o755)?
         let env: Vec<str> = ["PATH=/bin:/usr/bin", "KEEP=yes", "PYTHONPATH=1", "PYTHONHOME=2", "PYTHONSTARTUP=3", "PYTHONUSERBASE=4", "PYTHONINSPECT=5"]
+        let path_after = "/bin:/usr/bin:${t.path()}:/opt/homebrew/bin:/usr/local/bin\n"
         let progress = Progress.new()
         defer Progress.release(move progress)
         let plain = run_tool(ToolRun { program: "/bin/sh", args: ytdlp_base_args(YTDLP_START, path), env: Option.Some(env.clone()) }, progress)?
-        assert std.text.from_utf8_lossy(plain.out) == "yes|||--ignore-config --no-plugin-dirs\n"
+        assert std.text.from_utf8_lossy(plain.out) == "yes|||--ignore-config --no-plugin-dirs\n$path_after"
         let helper = run_tool(ToolRun { program: "/bin/sh", args: ytdlp_base_args(YTDLP_START_HELPER, path), env: Option.Some(env.clone()) }, progress)?
-        assert std.text.from_utf8_lossy(helper.out) == "yes||1|--ignore-config --no-plugin-dirs\n"
+        assert std.text.from_utf8_lossy(helper.out) == "yes||1|--ignore-config --no-plugin-dirs\n$path_after"
     }
 }
 

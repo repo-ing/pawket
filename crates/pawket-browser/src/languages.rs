@@ -233,6 +233,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("That’s too big for Pawket. The limit here is {} MB.", "Es demasiado grande para Pawket. El límite es de {} MB.", "É grande demais para o Pawket. O limite é de {} MB."),
     ("That file is no longer listed. Find the link’s files again and pick one.", "Ese archivo ya no está en la lista. Busca el enlace otra vez y elige uno.", "Esse arquivo não está mais na lista. Busque o link de novo e escolha um."),
     ("Couldn’t convert this file. Check that the source has the required tracks and try saving the original.", "No se pudo convertir este archivo. Prueba a guardar el original.", "Não foi possível converter este arquivo. Tente salvar o original."),
+    ("{} links need yt-dlp, which isn’t on this computer. Run “{}” in a terminal, then start Pawket again.", "Los enlaces de {} necesitan yt-dlp, que no está en tu computadora. Ejecuta “{}” en una terminal y vuelve a abrir Pawket.", "Os links de {} precisam do yt-dlp, que não está no seu computador. Execute “{}” em um terminal e abra o Pawket de novo."),
+    ("{} links need yt-dlp, which isn’t on this computer. Install FFmpeg with your package manager and run “{}”, then start Pawket again.", "Los enlaces de {} necesitan yt-dlp, que no está en tu computadora. Instala FFmpeg con tu gestor de paquetes, ejecuta “{}” y vuelve a abrir Pawket.", "Os links de {} precisam do yt-dlp, que não está no seu computador. Instale o FFmpeg com o seu gerenciador de pacotes, execute “{}” e abra o Pawket de novo."),
+    ("This needs FFmpeg, which isn’t on this computer or didn’t work. Run “{}” in a terminal, then start Pawket again.", "Esto necesita FFmpeg, que no está en tu computadora o no funcionó. Ejecuta “{}” en una terminal y vuelve a abrir Pawket.", "Isto precisa do FFmpeg, que não está no seu computador ou não funcionou. Execute “{}” em um terminal e abra o Pawket de novo."),
+    ("This needs FFmpeg, which isn’t on this computer or didn’t work. Install it with your package manager, then start Pawket again.", "Esto necesita FFmpeg, que no está en tu computadora o no funcionó. Instálalo con tu gestor de paquetes y vuelve a abrir Pawket.", "Isto precisa do FFmpeg, que não está no seu computador ou não funcionou. Instale com o seu gerenciador de pacotes e abra o Pawket de novo."),
     ("{} links don’t work with Pawket yet. X posts, direct file links and ordinary web pages do.", "Los enlaces de {} todavía no funcionan con Pawket.", "Os links de {} ainda não funcionam com o Pawket."),
     ("That site is asking us to slow down. Wait a minute and try again.", "Ese sitio pide ir más despacio. Espera un minuto e inténtalo de nuevo.", "Esse site pede para ir mais devagar. Espere um minuto e tente de novo."),
     ("Couldn’t save the file: {}", "No se pudo guardar el archivo: {}", "Não foi possível salvar o arquivo: {}"),
@@ -420,6 +424,10 @@ mod tests {
         assert_eq!(
             es.say("Couldn’t read that link: Private video"),
             "No se pudo leer ese enlace: Private video"
+        );
+        assert_eq!(
+            es.say("YouTube links need yt-dlp, which isn’t on this computer. Run “brew install yt-dlp” in a terminal, then start Pawket again."),
+            "Los enlaces de YouTube necesitan yt-dlp, que no está en tu computadora. Ejecuta “brew install yt-dlp” en una terminal y vuelve a abrir Pawket."
         );
         // A title inside a sentence isn't changed, in Spain either.
         assert_eq!(

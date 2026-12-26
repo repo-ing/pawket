@@ -174,7 +174,13 @@ pub fn Engine.mp3_selection(e: Engine, input: str, progress: Progress) -> (Media
 pub fn Engine.audio_selection(e: Engine, input: str, original: bool, progress: Progress) -> (MediaInfo, MediaFormat)
     needs { Machine }
     fails { PawketError } {
-    if !original && !e.can_convert() { fail PawketError.ConverterUnavailable }
+    if !original && !e.can_convert() {
+        // A site that also needs yt-dlp says so now, rather than after FFmpeg is installed.
+        if !e.has_ytdlp() && !e.youtube_preview {
+            if providers_needs_ytdlp(LinkPolicy.check(input)?) is .Some(name) { fail PawketError.UnsupportedProvider { name: name.clone() } }
+        }
+        fail PawketError.ConverterUnavailable
+    }
     let source = LinkPolicy.check(input)?
     if e.has_ytdlp() && youtube_video_id(source) is .Some(_) {
         let format = if original {

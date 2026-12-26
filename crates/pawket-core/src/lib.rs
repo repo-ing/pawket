@@ -207,11 +207,11 @@ pub enum PawketError {
     TooLarge { limit: u64 },
     #[error("That link didn’t return a video, audio or image file.")]
     NotMedia,
-    #[error("This format needs a configured FFmpeg executable with fd protocol support.")]
+    #[error("This needs FFmpeg, which isn’t on this computer or didn’t work. {}, then start Pawket again.", providers::GET_FFMPEG)]
     ConverterUnavailable,
     #[error("Couldn’t convert this file. Check that the source has the required tracks and try saving the original.")]
     ConversionFailed,
-    #[error("{0} links don’t work with Pawket yet. X posts, direct file links and ordinary web pages do.")]
+    #[error("{}", providers::unsupported_words(.0))]
     UnsupportedProvider(&'static str),
     #[error("That site is asking us to slow down. Wait a minute and try again.")]
     RateLimited,
@@ -444,10 +444,17 @@ impl Engine {
         input: &str,
         original: bool,
     ) -> Result<(MediaInfo, MediaFormat)> {
-        if !original && !self.can_convert() {
-            return Err(PawketError::ConverterUnavailable);
-        }
         let source = network::validate_url(input)?;
+        if !original && !self.can_convert() {
+            // A site that also needs yt-dlp says so now, rather than after
+            // FFmpeg is installed.
+            let site = providers::needs_ytdlp(&source)
+                .filter(|_| self.ytdlp.get().is_none() && !self.youtube_preview);
+            return Err(site.map_or(
+                PawketError::ConverterUnavailable,
+                PawketError::UnsupportedProvider,
+            ));
+        }
         if self.ytdlp.get().is_some() && youtube::video_id(&source).is_some() {
             let base = MediaFormat {
                 url: source.to_string(),
