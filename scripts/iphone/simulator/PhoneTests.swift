@@ -94,18 +94,6 @@ final class PhoneTests: XCTestCase {
 
     /// Get the shortcut as the page says, then share a link to it.
     func testShortcut() throws {
-        let add = shortcuts.buttons["Add Shortcut"]
-        try fetchFile()
-        try tapFile()
-        whatsNew()
-        try need(add, "Shortcuts asking to add it", 40, in: shortcuts)
-        sleep(1)
-        shot("add")
-        add.tap()
-        sleep(4)
-        shot("added")
-        shortcuts.terminate()
-
         try open()
         let fold = any(safari, "Add Pawket to your Share button")
         try reveal(fold, in: safari)
@@ -119,8 +107,15 @@ final class PhoneTests: XCTestCase {
         try reveal(get, in: safari)
         shot("get")
         get.tap()
-        sleep(8)
-        clear()
+        letOpen()
+        whatsNew()
+        let add = shortcuts.buttons["Add Shortcut"]
+        try need(add, "Add Shortcut", 40, in: shortcuts)
+        sleep(1)
+        shot("add")
+        add.tap()
+        sleep(4)
+        shot("added")
 
         safari.activate()
         let connect = safari.webViews.links["Connect"]
@@ -148,103 +143,6 @@ final class PhoneTests: XCTestCase {
         try lookInPhotos()
     }
 
-    /// An iCloud link on a phone that has never opened Shortcuts.
-    func testFirstLink() throws {
-        XCUIDevice.shared.system.open(URL(string: "https://www.icloud.com/shortcuts/85f6b11f2827451da6d1f5b82b11816a")!)
-        sleep(12)
-        shot("first")
-        note("first: \(words())")
-        whatsNew()
-        sleep(3)
-        shot("then")
-        note("then: \(words())")
-        try need(shortcuts.buttons["Add Shortcut"], "Add Shortcut", 20, in: shortcuts)
-    }
-
-    /// The same file, on a phone where Shortcuts has been open before.
-    func testFileLater() throws {
-        shortcuts.launch()
-        sleep(6)
-        clear()
-        shot("used-before")
-        shortcuts.terminate()
-        try tryFile("closed")
-        shortcuts.activate()
-        sleep(3)
-        try tryFile("still open")
-        let copy = "https://raw.githubusercontent.com/repo-ing/pawket/iphone-test/assets/iphone/Pawket.shortcut"
-        XCUIDevice.shared.system.open(URL(string: "shortcuts://import-shortcut?name=Pawket&url=\(encoded(copy))")!)
-        sleep(8)
-        clear()
-        try tryFile("after a refusal")
-    }
-
-    /// What Safari does with a link from iCloud, and with the file by other names.
-    func testOtherLinks() throws {
-        let cloud = "https://www.icloud.com/shortcuts/85f6b11f2827451da6d1f5b82b11816a"
-        for (name, link) in [("icloud", cloud), ("icloud import", "shortcuts://import-shortcut?url=\(encoded(cloud))")] {
-            XCUIDevice.shared.system.open(URL(string: link)!)
-            sleep(15)
-            shot(name.replacingOccurrences(of: " ", with: "-"))
-            note("\(name): \(words())")
-            shortcuts.terminate()
-            safari.terminate()
-        }
-        for type in ["application/x-apple-shortcut", "application/vnd.apple.shortcut", "application/x-plist"] {
-            XCUIDevice.shared.system.open(URL(string: "\(setting("PROBE"))?type=\(type)")!)
-            sleep(10)
-            shot("type-" + type.replacingOccurrences(of: "/", with: "-"))
-            note("as \(type): \(words())")
-            safari.terminate()
-        }
-    }
-
-    private func tryFile(_ when: String) throws {
-        try tapFile()
-        let add = shortcuts.buttons.matching(NSPredicate(format: "label CONTAINS 'Add Shortcut' OR label CONTAINS 'Replace'")).firstMatch
-        let works = add.waitForExistence(timeout: 25)
-        shot("file-" + when.replacingOccurrences(of: " ", with: "-"))
-        note("Shortcuts \(when): \(works ? "asks to add it" : "nothing: " + words())")
-        shortcuts.terminate()
-    }
-
-    private func encoded(_ link: String) -> String {
-        link.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
-    }
-
-    private func clear() {
-        for _ in 0 ..< 4 {
-            guard let button = read().first(where: { ["OK", "Continue"].contains($0.word) }) else { return }
-            shot("clear")
-            tap(button.place)
-            sleep(2)
-        }
-    }
-
-    private func fetchFile() throws {
-        let page = URL(string: setting("LINK"))!
-        XCUIDevice.shared.system.open(URL(string: "http://\(page.host!):\(page.port!)/Pawket.shortcut")!)
-        try welcome()
-        try need(safari.buttons["Download"], "the question", 60)
-        shot("file-ask")
-        safari.buttons["Download"].tap()
-        sleep(4)
-    }
-
-    private func tapFile() throws {
-        files.launch()
-        sleep(4)
-        for place in ["Browse", "On My iPhone", "Downloads"] {
-            let row = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@ AND elementType != %d", place, XCUIElement.ElementType.image.rawValue)).firstMatch
-            guard row.waitForExistence(timeout: 4) else { continue }
-            row.tap()
-            sleep(2)
-        }
-        let file = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Pawket'")).firstMatch
-        try need(file, "the shortcut in Files", 10, in: files)
-        file.tap()
-    }
-
     /// With the shortcut there, the page puts a video straight in Photos.
     func testToPhotos() throws {
         try open()
@@ -264,6 +162,35 @@ final class PhoneTests: XCTestCase {
         try need(any(safari, "Look in your Photos"), "where to look", 20)
         shot("look")
         try lookInPhotos()
+    }
+
+    /// Which taps open the section at the bottom of the page.
+    func testFold() throws {
+        try open()
+        let fold = any(safari, "Add Pawket to your Share button")
+        try need(fold, "the section", 60)
+        still(fold)
+        let isOpen = { self.read().contains { $0.word.contains("Get the shortcut") } }
+        func attempt(_ what: String, _ act: () -> Void) {
+            let before = isOpen()
+            act()
+            sleep(2)
+            note("\(what): \(before) then \(isOpen())")
+            shot("fold-\(what)")
+        }
+        note("where: \(fold.frame), can be tapped: \(fold.isHittable), window: \(safari.frame)")
+        let words = read().first { $0.word.contains("Add Pawket") }?.place
+        attempt("element") { fold.tap() }
+        attempt("element again") { fold.tap() }
+        if let words {
+            attempt("words") { tap(words) }
+            attempt("above the words") { tap(CGPoint(x: words.x, y: words.y - 16)) }
+            attempt("arrow") { tap(CGPoint(x: 370, y: words.y)) }
+        }
+        attempt("press") { fold.press(forDuration: 0.15) }
+        attempt("swipe") { safari.swipeUp(velocity: .slow) }
+        attempt("after a swipe") { fold.tap() }
+        attempt("after a swipe again") { fold.tap() }
     }
 
     private func lookInPhotos() throws {
