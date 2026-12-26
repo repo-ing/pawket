@@ -95,6 +95,8 @@ When a site has captions for a video, Pawket puts them inside the file. The pict
 
 ### On your phone
 
+This is for an iPhone or an Android phone, with Pawket on a computer. The [Android app](../android/README.md) needs no computer.
+
 Your phone can save through your computer. On the Pawket page, open **More**, and under **Use it on your phone** press **Turn on**. Point the phone's camera at the code and tap the link that shows up.
 
 - **Paste a link** on the phone and press **Save video** or **Save song**. The file comes to the phone when it’s ready. The page shows one step at a time and says where the file went. It is always dark. The computer must be on, with Pawket open, and on the same Wi-Fi.
