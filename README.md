@@ -13,7 +13,7 @@ Paste a link, get the file: MP3, MP4 up to 1080p and beyond, WAV or FLAC, saved 
 
 **[Download for Windows](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-Setup.exe)** · **[Download for Apple silicon Mac](https://github.com/repo-ing/pawket/releases/latest/download/Pawket-for-Mac.zip)** · [All downloads](https://github.com/repo-ing/pawket/releases/latest)
 
-**Next, in 0.7.0:** a simpler page, folders, captions, a new way to save on your phone, and an Android app. The old iPhone shortcut has shut down. [What’s coming](#coming-in-070)
+[Use it on your phone](https://repo-ing.github.io/pawket/iphone/): scan a code on your computer’s Pawket page, and the phone saves through your computer.
 
 ## Install
 
@@ -220,16 +220,14 @@ If you used the command-line installer, quit Pawket and run it again with the sa
 ## Save your first file
 
 1. Copy a public video link and paste it into Pawket.
-2. Click **Save MP3** for audio. For video, click **Find**, then **Save**.
-3. Click **Open** to find your file.
+2. Press **Save video** or **Save song**.
+3. Press **Play** to open it, or **Show me** to see where it is.
 
-To keep the source audio track in its existing format, click **Find**, then choose **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
+To keep the source audio track in its existing format, open **More choices**, then pick **Audio** and **Original**. [Installation guide](https://repo-ing.github.io/pawket/)
 
 ![Pawket finding a video and saving the selected format](docs/pawket-demo.gif)
 
-## Coming in 0.7.0
-
-This is in `main` now, but not in the downloads above, which are 0.6.0. To try it, [build it from source](docs/GUIDE.md#build-from-source).
+## New in 0.7.0
 
 - **A simpler page.** Paste a link and press **Save video** or **Save song**. When it’s done, press **Play** or **Show me**. It follows your computer’s light or dark setting and works with the keyboard alone.
 - **Folders.** Save into a folder by name, or write it out: “save this playlist example.com/mix to my gym folder”. On a Mac or Windows PC, **Add to Apple Music** adds a folder’s songs to your library. [How folders work](docs/GUIDE.md#everyday-shortcuts)
@@ -239,7 +237,7 @@ This is in `main` now, but not in the downloads above, which are 0.6.0. To try i
 
 ## Common questions
 
-**Where did my file go?** In Pawket, click **Open**. Files go to **Downloads/Pawket** by default. Click the folder’s name to change it. Choose a folder your cloud drive already syncs to see your saves on your other devices.
+**Where did my file go?** Press **Show me** next to it. Files go to **Downloads/Pawket** by default. To change that, open **More** at the bottom of the page and press **Change**. Choose a folder your cloud drive already syncs to see your saves on your other devices.
 
 **Why did my computer show a security prompt?** These builds are unsigned on Windows and not notarized on Mac. Check that your download came from this repository’s [official releases](https://github.com/repo-ing/pawket/releases). On a Mac, see [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
 

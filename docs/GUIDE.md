@@ -1,7 +1,5 @@
 # Pawket guide
 
-This guide describes the code in `main`. The simpler page, [folders and Apple Music](#everyday-shortcuts), [captions inside videos](#captions-inside-videos) and [saving on your phone](#on-your-phone) come with 0.7.0. The downloads are still 0.6.0, where you press **Find**, choose a format, and press **Save**.
-
 For the Windows installer or Apple silicon Mac app, see [Download Pawket](../README.md#download-pawket). The instructions below cover the portable ZIPs and developer tools.
 
 ## Install

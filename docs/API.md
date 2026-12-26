@@ -1,7 +1,5 @@
 # Local HTTP API
 
-This describes the code in `main`. Folders, `play` and `show`, and the phone link come with 0.7.0; the downloads are still 0.6.0.
-
 Base URL: `http://127.0.0.1:3987` by default. The server refuses a non-loopback bind address. A phone reaches it only through the [phone link](#the-phone-link), which is off until you turn it on.
 
 ## Authentication and transport
