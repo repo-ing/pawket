@@ -10,7 +10,7 @@ import json
 import re
 import unittest
 
-from make_shortcut import SLOT, pawket
+from make_shortcut import KEPT, SLOT, pawket
 
 CODE = "http://my-mac.local:3988/#k=0123456789abcdef0123456789abcdef"
 KEY = CODE.split("=")[1]
@@ -21,15 +21,15 @@ class Exit(Exception):
 
 
 class Phone:
-    """`computer(method, url, headers, body)` answers with JSON or bytes."""
+    """`computer(method, url, headers, body)` answers with JSON or bytes.
 
-    def __init__(self, computer, choice="Video", shared="https://example.com/clip", code=CODE, wait=lambda: None):
+    `kept` is the code from last time, `agrees` the answer to a question.
+    """
+
+    def __init__(self, computer, choice="Video", shared="https://example.com/clip", kept=CODE, agrees=True, wait=lambda: None):
         self.shortcut, self.computer = pawket(), computer
-        self.choice, self.shared, self.wait = choice, shared, wait
-        self.said, self.photos, self.files, self.out = [], [], [], {}
-        question = self.shortcut["WFWorkflowImportQuestions"][0]
-        first = self.shortcut["WFWorkflowActions"][question["ActionIndex"]]
-        first["WFWorkflowActionParameters"][question["ParameterKey"]] = code
+        self.choice, self.shared, self.kept, self.agrees, self.wait = choice, shared, kept, agrees, wait
+        self.said, self.asked, self.photos, self.files, self.out, self.variables = [], [], [], [], {}, {}
 
     def get(self, value):
         """A parameter with its references filled in."""
@@ -54,6 +54,8 @@ class Phone:
         raise AssertionError(value)
 
     def reference(self, value):
+        if value["Type"] == "Variable":
+            return self.variables[value["VariableName"]]
         return self.shared if value["Type"] == "ExtensionInput" else self.out[value["OutputUUID"]]
 
     def run(self):
@@ -73,8 +75,9 @@ class Phone:
                 marks = [i for i in range(at, len(actions)) if actions[i]["WFWorkflowActionParameters"].get("GroupingIdentifier") == group]
                 bodies = {i: actions[i + 1:j] for i, j in zip(marks, marks[1:])}
                 if name == "conditional":
-                    left, right = self.get(p["WFInput"]), p.get("WFConditionalActionString")
-                    holds = {4: left == right, 101: left is None, 999: right is not None and right not in str(left)}[p["WFCondition"]]
+                    left, right = self.get(p["WFInput"]), self.get(p.get("WFConditionalActionString"))
+                    holds = {4: left == right, 5: left != right, 99: right is not None and right in str(left),
+                             100: left is not None, 101: left is None}[p["WFCondition"]]
                     if holds:
                         last = self.steps(bodies[at])
                     elif len(marks) == 3:
@@ -97,14 +100,34 @@ class Phone:
         return last
 
     def gettext(self, p): return self.get(p["WFTextActionText"])
-    def text_split(self, p): return self.get(p["text"]).split(p["WFTextCustomSeparator"])
+    def text_split(self, p): return self.get(p["text"]).split({"New Lines": "\n"}.get(p["WFTextSeparator"]) or p["WFTextCustomSeparator"])
+    def setvariable(self, p): self.variables[p["WFVariableName"]] = self.get(p["WFInput"])
+    def detect_text(self, p): return self.get(p["WFInput"])
     def getitemfromlist(self, p): return self.get(p["WFInput"])[{"First Item": 0, "Last Item": -1}[p["WFItemSpecifier"]]]
     def delay(self, p): self.wait()
     def exit(self, p): raise Exit
-    def alert(self, p): self.said.append(self.get(p["WFAlertActionMessage"]))
+
+    def alert(self, p):
+        if not p["WFAlertActionCancelButtonShown"]:
+            self.said.append(self.get(p["WFAlertActionMessage"]))
+            return
+        self.asked.append(self.get(p["WFAlertActionMessage"]))
+        if not self.agrees:
+            raise Exit
+
+    def documentpicker_open(self, p):
+        assert (p["WFGetFilePath"], p["WFShowFilePicker"], p["WFFileErrorIfNotFound"]) == (KEPT, False, False)
+        return self.kept
+
+    def documentpicker_save(self, p):
+        if p["WFAskWhereToSave"]:
+            self.files.append(self.get(p["WFInput"]))
+            return
+        assert (p["WFFileDestinationPath"], p["WFSaveFileOverwrite"]) == (KEPT, True)
+        self.kept = self.get(p["WFInput"])
+
     def notification(self, p): self.said.append(self.get(p["WFNotificationActionBody"]))
     def savetocameraroll(self, p): self.photos.append(self.get(p["WFInput"]))
-    def documentpicker_save(self, p): self.files.append(self.get(p["WFInput"]))
 
     def getvalueforkey(self, p):
         value = self.get(p["WFInput"])
@@ -118,12 +141,14 @@ class Phone:
 
 
 class Computer:
+    home = "http://my-mac.local:3988"
+
     def __init__(self, kind="video", looks=3, end=None, refuse=None):
         self.kind, self.looks, self.end, self.refuse, self.asked = kind, looks, end, refuse, []
 
     def __call__(self, method, url, headers, body):
-        assert url.startswith("http://my-mac.local:3988/v1/"), url
-        path = url.removeprefix("http://my-mac.local:3988")
+        assert url.startswith(f"{self.home}/v1/"), url
+        path = url.removeprefix(self.home)
         self.asked.append((method, path, body))
         if path.startswith("/v1/files/"):
             return b"the file"
@@ -159,9 +184,33 @@ class Tests(unittest.TestCase):
         phone = Phone(Computer(end={"state": "failed", "message": "That video is private."})).run()
         self.assertEqual((phone.said, phone.photos), (["That video is private."], []))
 
-    def test_asks_for_the_code(self):
+    def test_the_page_connects_it(self):
         computer = Computer()
-        phone = Phone(computer, code="").run()
+        phone = Phone(computer, shared=CODE, kept=None).run()
+        self.assertEqual((phone.kept, phone.said, phone.asked, computer.asked), (CODE, ["Pawket is connected."], [], []))
+
+    def test_the_page_puts_a_video_in_photos(self):
+        for kept in (None, CODE, CODE + "\n"):
+            computer = Computer()
+            phone = Phone(computer, shared=f"{CODE}\n/v1/files/j1?ticket=t", kept=kept).run()
+            self.assertEqual((phone.photos, phone.said, phone.asked), ([b"the file"], ["Saved to Photos."], []))
+            self.assertEqual((phone.kept, computer.asked), (CODE, [("GET", "/v1/files/j1?ticket=t", None)]))
+
+    def test_another_computer_needs_a_yes(self):
+        other = CODE.replace("my-mac", "other")
+        for agrees, kept in ((True, other), (False, CODE)):
+            phone = Phone(Computer(), shared=other, agrees=agrees).run()
+            self.assertEqual((phone.asked, phone.kept), (["http://other.local:3988"], kept))
+
+    def test_a_piece_of_the_code_is_not_the_code(self):
+        for shared in (CODE[:-1], "http:\n/#k=\n/v1/files/\n//example.com/clip.mp4"):
+            computer = Computer()
+            phone = Phone(computer, shared=shared, agrees=False).run()
+            self.assertEqual((len(phone.asked), phone.kept, computer.asked, phone.photos), (1, CODE, [], []))
+
+    def test_asks_to_connect_first(self):
+        computer = Computer()
+        phone = Phone(computer, kept=None).run()
         self.assertEqual((len(phone.said), computer.asked), (1, []))
 
     def test_gives_up_in_the_end(self):

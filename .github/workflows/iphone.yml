@@ -4,7 +4,8 @@ name: iPhone
 on:
   workflow_dispatch:
   push:
-    branches: ['**']
+    # It takes a Mac for half an hour, so once per change, before it reaches main.
+    branches: ['**', '!main']
     paths: ['web/**', 'crates/pawket-browser/**', 'assets/iphone/**', 'scripts/iphone/**', '.github/workflows/iphone.yml']
 
 permissions:

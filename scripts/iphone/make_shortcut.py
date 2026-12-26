@@ -79,7 +79,7 @@ class Shortcut:
         return [self.add("getitemfromlist", WFInput=attach(parts), WFItemSpecifier=which) for which in ("First Item", "Last Item")]
 
 
-IS, CONTAINS, HAS_VALUE, HAS_NO_VALUE, DOES_NOT_CONTAIN = 4, 99, 100, 101, 999
+IS, IS_NOT, CONTAINS, HAS_VALUE, HAS_NO_VALUE = 4, 5, 99, 100, 101
 CODE = "/#k="
 FILE = "\n/v1/files/"
 KEPT = "Pawket.txt"
@@ -118,9 +118,9 @@ def pawket():
 
     otherwise, end = s.when(given, CONTAINS, CODE)
     new, wanted = s.lines(given, "\n")
-    # Any web page can start a shortcut, so another computer needs a yes.
+    # Any web page can start a shortcut, so all but the very same code needs a yes.
     _, end_known = s.when(kept, HAS_VALUE)
-    _, end_other = s.when(kept, DOES_NOT_CONTAIN, text(new))
+    _, end_other = s.when(s.lines(kept, "\n")[0], IS_NOT, text(new))
     s.add("alert", WFAlertActionTitle="Use Pawket on another computer?", WFAlertActionMessage=text(s.lines(new, CODE)[0]),
           WFAlertActionCancelButtonShown=True)
     end_other()
