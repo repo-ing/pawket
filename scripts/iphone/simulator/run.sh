@@ -21,15 +21,11 @@ address=$(ipconfig getifaddr en0 || ipconfig getifaddr en1) || { echo "This Mac 
 PAWKET_PHONE_ADDRESS=$address "$pawket" serve --port $port --output "$out/pawket" > "$out/pawket.log" 2>&1 &
 server=$!
 sim=
-probe=
 finish() {
   kill -INT $server 2>/dev/null
-  [ -z "$probe" ] || kill $probe 2>/dev/null
   [ -z "$sim" ] || xcrun simctl shutdown "$sim" 2>/dev/null
 }
 trap finish EXIT
-python3 "$here/probe.py" 4352 > "$out/probe.log" 2>&1 &
-probe=$!
 for _ in $(seq 50); do curl -fs -o /dev/null http://127.0.0.1:$port/health && break; sleep 0.2; done
 token=$(curl -fs http://127.0.0.1:$port/ | sed -n 's/.*pawket-token" content="\([a-z0-9]*\)".*/\1/p')
 link=$(curl -fs -H "x-pawket-token: $token" -H 'content-type: application/json' -d '{}' http://127.0.0.1:$port/v1/phone/on | jq -r '.link // empty')
@@ -59,7 +55,7 @@ for test in "${tests[@]}"; do
   start=$SECONDS
   # While the page is open, for the test that watches it change.
   [ "$test" != TextChanges ] || (sleep 60; xcrun simctl ui "$sim" content_size accessibility-extra-extra-extra-large) &
-  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots TEST_RUNNER_PAWKET_PROBE=http://$address:4352/probe.html \
+  TEST_RUNNER_PAWKET_LINK=$link TEST_RUNNER_PAWKET_CLIP=$clip TEST_RUNNER_PAWKET_SHOTS=$out/shots \
     xcodebuild test-without-building -project "$here/Phone.xcodeproj" -scheme PhoneTests \
     -destination "id=$sim" -derivedDataPath "$out/build" -only-testing "PhoneTests/PhoneTests/test$test" \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 600 > "$out/$test.log" 2>&1

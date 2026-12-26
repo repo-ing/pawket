@@ -44,12 +44,7 @@ final class PhoneTests: XCTestCase {
         sleep(8)
         shot("back")
         note("back on the page: \(Int(paste.frame.height)) high")
-        let height = paste.frame.height
-        XCUIDevice.shared.system.open(URL(string: setting("PROBE"))!)
-        let line = safari.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS '5s html='")).firstMatch
-        if line.waitForExistence(timeout: 60) { note(line.label) }
-        shot("probe")
-        XCTAssertGreaterThan(height, 70, "the button grew with the text")
+        XCTAssertGreaterThan(paste.frame.height, 70, "the button grew with the text")
     }
 
     /// Run with the phone's text at its largest.
@@ -183,50 +178,6 @@ final class PhoneTests: XCTestCase {
             return
         }
         note("Safari didn't ask: \(words())")
-    }
-
-    /// Shorter ways to the shortcut: which of them does an iPhone take?
-    func testImportLinks() throws {
-        for name in ["add near", "add far", "callback near", "callback far"] {
-            try follow(name)
-            sleep(12)
-            shot(name.replacingOccurrences(of: " ", with: "-"))
-            note("\(name): \(words())")
-            shortcuts.terminate()
-            safari.terminate()
-        }
-        let file = setting("PROBE").replacingOccurrences(of: "probe.html", with: "Pawket.shortcut")
-        for type in ["application/x-apple-shortcut", "application/octet-stream", "application/x-plist"] {
-            XCUIDevice.shared.system.open(URL(string: file + "?type=" + type)!)
-            sleep(12)
-            shot("inline-" + type.replacingOccurrences(of: "/", with: "-"))
-            note("inline \(type): \(words())")
-            safari.terminate()
-        }
-    }
-
-    /// The shortcut, started by a link on a page instead of the Share button.
-    func testRunLink() throws {
-        try follow("run it")
-        answer("run")
-        shot("run-end")
-        photos.launch()
-        sleep(6)
-        shot("run-photos")
-    }
-
-    /// Tap a link of the probe page, and Open if Safari asks.
-    private func follow(_ name: String) throws {
-        let clip = setting("CLIP").addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
-        XCUIDevice.shared.system.open(URL(string: setting("PROBE") + "?clip=" + clip)!)
-        try welcome()
-        let link = safari.webViews.links[name]
-        try need(link, name, 60)
-        link.tap()
-        sleep(3)
-        shot("asks")
-        note("after tapping \(name): \(words())")
-        if let open = read().last(where: { $0.word == "Open" }) { tap(open.place) }
     }
 
     private func words() -> String {
