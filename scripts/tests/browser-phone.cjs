@@ -243,16 +243,17 @@ async function onPhone(browser, base) {
   // Pawket in the Share menu: the code is the one that lasts.
   await page.waitForSelector('#one-tap:not([hidden])');
   await page.tap('#one-tap summary');
-  assert.equal(await page.inputValue('#phone-key'), `http://my-mac.local:3988/#k=${key}`);
-  assert.equal(await page.locator('#phone-key').isVisible(), false, 'no code to look at');
-  const shortcut = page.waitForEvent('download');
+  assert.equal(await asked(page, '#get-shortcut'), `import-shortcut?name=Pawket&url=${base}/Pawket.shortcut`);
+  assert.equal(await page.locator('#connect-shortcut').isVisible(), false, 'one thing at a time');
   await page.tap('#get-shortcut');
-  assert.equal((await shortcut).suggestedFilename(), 'Pawket.shortcut');
-  assert.equal(new URL((await shortcut).url()).origin, base, 'from the computer itself');
-  assert.equal(await text(page, '#one-tap-status'), 'Your code is copied.');
-  await page.evaluate(() => { document.execCommand = () => false; });
-  await page.tap('#copy-phone-key');
-  assert.ok(await page.locator('#phone-key').isVisible(), 'it can be copied by hand');
+  assert.ok(await page.locator('#one-tap li').first().isVisible(), 'the steps stay while they are followed');
+  await comeBack(page);
+  assert.equal(await page.locator('#get-shortcut').isVisible(), false);
+  assert.equal(await asked(page, '#connect-shortcut'), `run-shortcut?name=Pawket&input=text&text=http://my-mac.local:3988/#k=${key}`);
+  await page.tap('#connect-shortcut');
+  await page.waitForSelector('.shortcut-used', { state: 'visible' });
+  await page.tap('#shortcut-again');
+  await page.waitForSelector('#get-shortcut', { state: 'visible' });
   assert.ok(await fits(page));
 
   // A new code from the computer replaces the old one.
@@ -265,6 +266,16 @@ async function onPhone(browser, base) {
   await close();
   return 'paste, choose, save, lock and come back, take the file, new code';
 }
+
+/** What a link asks of the Shortcuts app. */
+const asked = async (page, link) => {
+  const href = await page.getAttribute(link, 'href');
+  assert.ok(href.startsWith('shortcuts://'), href);
+  return decodeURIComponent(href.slice('shortcuts://'.length));
+};
+
+/** Another app was open, and now the page is again. */
+const comeBack = page => page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); });
 
 /** One tap for the link, one for what to save, and the file comes by itself. */
 async function quickly(browser, base) {
@@ -290,14 +301,34 @@ async function quickly(browser, base) {
   assert.equal(await page.locator('#earlier').isVisible(), false);
   await page.tap('#one-tap summary');
   await page.tap('#get-shortcut');
-  assert.ok(await page.locator('#one-tap li').first().isVisible(), 'the steps stay while they are followed');
+  assert.equal(await title(page), 'Put it in your Photos', 'nothing moves before they are back');
+  await comeBack(page);
+
+  // The same video, now straight into Photos.
+  await step(page, 'ready');
+  assert.equal(await mainButton(page), 'Save to Photos');
+  assert.match(await text(page, '#step-note'), /tap Open/);
+  assert.equal(await page.getAttribute('#take', 'download'), null);
+  const file = engine.jobs[0].url;
+  assert.equal(await asked(page, '#take'), `run-shortcut?name=Pawket&input=text&text=http://my-mac.local:3988/#k=${key}\n${file}`);
+  await page.tap('#take');
+  await step(page, 'find');
+  assert.equal(await title(page), 'Look in your Photos');
+  assert.deepEqual(engine.taken, ['a-clip.mp4'], 'not to Files as well');
+
+  // It wasn't there: the file itself, and the shortcut is offered again.
+  assert.equal(await page.getAttribute('#take', 'download'), 'a-clip.mp4');
+  await page.tap('#take');
+  await page.waitForFunction(() => document.querySelector('#step-title').textContent === 'Put it in your Photos');
+  assert.deepEqual(engine.taken, ['a-clip.mp4', 'a-clip.mp4']);
+  assert.equal(await text(page, '#one-tap-title'), 'Skip these steps next time');
   await page.tap('#step-go');
   await step(page, 'paste');
   assert.equal(await mainButton(page), 'Paste');
   assert.ok(await fits(page));
   assert.deepEqual(engine.errors, []);
   await close();
-  return 'the Paste button, a file that comes by itself, the shortcut offered';
+  return 'the Paste button, a file that comes by itself, the shortcut to Photos';
 }
 
 /** Text at twice its size, as some people have their phone. */
@@ -379,8 +410,13 @@ async function languages(browser, base) {
     finish(engine);
     await step(page, 'find');
     await page.tap('#one-tap summary');
-    await page.evaluate(() => { document.execCommand = () => false; });
-    await page.tap('#copy-phone-key');
+    await look();
+    await page.tap('#get-shortcut');
+    await comeBack(page);
+    await step(page, 'ready');
+    await look();
+    await page.tap('#take');
+    await step(page, 'find');
     await look();
     await page.tap('#step-go');
     await step(page, 'paste');

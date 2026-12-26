@@ -404,8 +404,6 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .phone-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
 .phone .fine-print { color: var(--muted); font-size: 0.8125rem; }
 .one-tap strong { color: var(--text); font-weight: 550; }
-.one-tap-code { margin-top: 16px; }
-.one-tap-code input { display: block; width: 100%; margin-top: 6px; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }
 
 /* The phone's page: one step at a time, its button at the bottom by the thumb.
    crates/pawket-browser/src/guide.rs decides the step and its words. */
@@ -506,4 +504,6 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .one-tap .easy-button { margin-top: 16px; }
 .one-tap .step-places { margin-top: 20px; font-size: 1rem; line-height: 1.55; }
 .one-tap .step-back { width: 100%; margin-top: 8px; }
-.one-tap .phone-status { margin: 0 0 16px; text-align: center; }
+.one-tap .shortcut-used { padding-bottom: 8px; }
+/* Only what is left to do */
+.one-tap:not([data-shortcut="none"]) .shortcut-none, .one-tap:not([data-shortcut="taken"]) .shortcut-taken, .one-tap:not([data-shortcut="used"]) .shortcut-used, .one-tap[data-shortcut="none"] #shortcut-again { display: none; }

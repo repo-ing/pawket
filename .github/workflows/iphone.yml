@@ -18,7 +18,7 @@ jobs:
   simulator:
     name: Simulated iPhone
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
@@ -30,7 +30,7 @@ jobs:
           blood pkg fetch
           blood build --lto=full -o .blood/pawket
       - name: Use it on an iPhone
-        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone" ImportLinks Shortcut RunLink
+        run: scripts/iphone/simulator/run.sh blood/.blood/pawket "$RUNNER_TEMP/iphone"
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4

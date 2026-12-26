@@ -8,7 +8,7 @@ use super::{
     sleep_ms, watch_jobs, window, ApiError, Job, Shared, State, Surface,
 };
 use crate::{
-    guide::{self, Found, Go, Save, Screen, Situation, Step},
+    guide::{self, Found, Go, Save, Screen, Shortcut, Situation, Step},
     picker::{self, Mode},
 };
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,9 @@ pub(super) struct Steps {
     is_looking: bool,
     is_stranger: bool,
     can_paste: bool,
-    /// As it was when the page opened, so the steps stay while they are read.
-    has_shortcut: bool,
+    shortcut: Shortcut,
+    /// This phone's address and key, which the shortcut has to know.
+    code: Option<String>,
     /// Something was pressed here since the page opened. A phone may not take
     /// a file from a page nobody has touched.
     is_touched: bool,
@@ -68,7 +69,7 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
         let mut state = state.borrow_mut();
         state.steps.is_stranger = state.connection.token.is_empty();
         state.steps.mine = remembered();
-        state.steps.has_shortcut = super::phone::took_shortcut();
+        state.steps.shortcut = super::phone::shortcut();
     }
     let can_paste = page().is_some_and(|page| page.query_command_supported("paste"));
     state.borrow_mut().steps.can_paste = can_paste;
@@ -252,6 +253,29 @@ fn page() -> Option<HtmlDocument> {
     document().ok()?.dyn_into().ok()
 }
 
+/// The phone's own address came from the computer.
+pub(super) fn knows_code(state: &Shared, code: String) {
+    state.borrow_mut().steps.code = Some(code);
+    show(state);
+}
+
+/// What became of the shortcut. The page can't look into Shortcuts.
+pub(super) fn has_shortcut(state: &Shared, shortcut: Shortcut) {
+    super::phone::remember_shortcut(shortcut);
+    {
+        let steps = &mut state.borrow_mut().steps;
+        steps.shortcut = shortcut;
+        // The video that led here can go to Photos now.
+        if shortcut == Shortcut::Taken {
+            if let [mine] = steps.mine.as_mut_slice() {
+                mine.is_taken = false;
+            }
+            remember(&steps.mine);
+        }
+    }
+    show(state);
+}
+
 /// Back to an empty box. Whatever is still being saved stops.
 fn start_over(state: &Shared) {
     let running: Vec<String> = {
@@ -298,8 +322,21 @@ fn pressed(state: &Shared, event: &web_sys::Event) {
     if target.tag_name().eq_ignore_ascii_case("button") {
         return spawn_local(change_job(state, id, "retry".to_owned()));
     }
+    let shortcut = {
+        let now = state.borrow();
+        let shown = now.steps.shown.as_ref().filter(|_| target.id() == TAKE);
+        match shown {
+            Some(screen) if screen.is_for_photos => Some(Shortcut::Used),
+            // "Not there?": it didn't work, so start again without it.
+            Some(screen) if screen.step == Step::Find => Some(Shortcut::None),
+            _ => None,
+        }
+    };
     spawn_local(async move {
         sleep_ms(HAND_OVER_MS).await;
+        if let Some(shortcut) = shortcut {
+            has_shortcut(&state, shortcut);
+        }
         {
             let mut now = state.borrow_mut();
             for mine in now.steps.mine.iter_mut().filter(|mine| mine.id == id) {
@@ -357,7 +394,11 @@ fn situation(state: &State) -> Situation {
             .collect(),
         is_iphone: super::phone::is_iphone(),
         can_paste: steps.can_paste,
-        has_shortcut: steps.has_shortcut,
+        // Without the code it couldn't reach the computer.
+        shortcut: match steps.code {
+            Some(_) => steps.shortcut,
+            None => Shortcut::None,
+        },
     }
 }
 
@@ -393,6 +434,7 @@ pub(super) fn show(state: &Shared) {
     if step_before == Some(Step::Getting)
         && screen.step == Step::Ready
         && state.borrow().steps.is_touched
+        && !screen.is_for_photos
     {
         hand_over();
     }
@@ -496,10 +538,17 @@ fn show_take(state: &Shared, screen: &Screen) -> Result<(), JsValue> {
         let now = state.borrow();
         let mine = now.steps.mine.first().filter(|_| !screen.take.is_empty());
         mine.and_then(|mine| now.steps.jobs.iter().find(|job| job.id == mine.id))
-            .and_then(|job| address(&now, job))
+            .and_then(|job| {
+                let (id, href, name) = address(&now, job)?;
+                if !screen.is_for_photos {
+                    return Some((id, href, Some(name)));
+                }
+                let code = now.steps.code.as_deref()?;
+                Some((id, Shortcut::run(code, job.url.as_deref()), None))
+            })
     };
     if let Some((id, href, name)) = &file {
-        point(&link, id, href, name)?;
+        point(&link, id, href, name.as_deref())?;
         link.set_text_content(Some(&say(screen.take)));
     }
     hidden(TAKE, file.is_none());
@@ -512,10 +561,14 @@ fn address(state: &State, job: &Job) -> Option<(String, String, String)> {
     Some((job.id.clone(), href, job.filename.clone()?))
 }
 
-fn point(link: &Element, id: &str, href: &str, name: &str) -> Result<(), JsValue> {
+/// Without a name, the link opens another app instead of saving a file.
+fn point(link: &Element, id: &str, href: &str, name: Option<&str>) -> Result<(), JsValue> {
     link.set_attribute(FILE, id)?;
     link.set_attribute("href", href)?;
-    link.set_attribute("download", name)?;
+    match name {
+        Some(name) => link.set_attribute("download", name)?,
+        None => link.remove_attribute("download")?,
+    }
     link.set_attribute("rel", "noopener noreferrer")
 }
 
@@ -592,7 +645,7 @@ fn draw_files(state: &State, list: &str, rows: &[(&Job, &Save)]) -> Result<(), J
         row.append_child(&title)?;
         if let Some((id, href, name)) = address(state, job) {
             let link = document.create_element("a")?;
-            point(&link, &id, &href, &name)?;
+            point(&link, &id, &href, Some(&name))?;
             link.set_text_content(Some(&say(if save.is_taken { "Saved" } else { "Save" })));
             link.set_attribute(
                 "aria-label",

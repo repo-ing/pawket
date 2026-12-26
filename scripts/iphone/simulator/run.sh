@@ -11,7 +11,7 @@ mkdir -p "$2/shots" "$2/pawket"
 out=$(cd "$2" && pwd)
 shift 2
 tests=("$@")
-[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon ImportLinks Shortcut RunLink TextChanges BigText)
+[ ${#tests[@]} -gt 0 ] || tests=(SaveVideo SaveSong HomeScreenIcon Shortcut ToPhotos TextChanges BigText)
 clip=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
 port=4351
 

@@ -4,6 +4,15 @@
 It asks the computer over the phone link (docs/API.md, "The phone link"), so
 nothing but Pawket and Apple's Shortcuts app is involved.
 
+It is the same for everyone and asks for nothing when it is added. Pawket's
+page starts it with this phone's code, and a file to put in Photos if there is
+one, each on its own line:
+
+    http://my-mac.local:3988/#k=0123…
+    /v1/files/…
+
+It keeps the code in its own folder, for the Share button.
+
     python3 scripts/iphone/make_shortcut.py Pawket.shortcut
 
 iPhones only add signed shortcuts. Signing needs a Mac signed in to iCloud:
@@ -52,8 +61,28 @@ class Shortcut:
         self.add("alert", WFAlertActionTitle="Pawket", WFAlertActionMessage=message, WFAlertActionCancelButtonShown=False)
         self.add("exit")
 
+    def tell(self, message):
+        self.add("notification", WFNotificationActionTitle="Pawket", WFNotificationActionBody=message, WFNotificationActionSound=False)
 
-IS, HAS_NO_VALUE, DOES_NOT_CONTAIN = 4, 101, 999
+    def photos(self, file):
+        self.add("savetocameraroll", WFInput=attach(file))
+        self.tell("Saved to Photos.")
+
+    def keep(self, reference):
+        self.add("setvariable", WFVariableName="code", WFInput=attach(reference))
+
+    def lines(self, of, separator):
+        """The first and the last part of a text."""
+        how = {"WFTextSeparator": "New Lines"} if separator == "\n" else {
+            "WFTextSeparator": "Custom", "WFTextCustomSeparator": separator}
+        parts = self.add("text.split", text=attach(of), **how)
+        return [self.add("getitemfromlist", WFInput=attach(parts), WFItemSpecifier=which) for which in ("First Item", "Last Item")]
+
+
+IS, CONTAINS, HAS_VALUE, HAS_NO_VALUE, DOES_NOT_CONTAIN = 4, 99, 100, 101, 999
+CODE = "/#k="
+FILE = "\n/v1/files/"
+KEPT = "Pawket.txt"
 
 
 def attach(reference):
@@ -80,14 +109,43 @@ def fields(**items):
 
 def pawket():
     s = Shortcut()
-    # The import question fills this in: http://my-mac.local:3988/#k=…
-    code = s.add("gettext", WFTextActionText="")
-    _, end = s.when(code, DOES_NOT_CONTAIN, "/#k=")
-    s.say("Edit this shortcut and paste your code in the first box. It’s on the Pawket page you opened with your phone.")
+    shared = {"Type": "ExtensionInput", "Aggrandizements": [
+        {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFStringContentItem"}]}
+    given = s.add("gettext", WFTextActionText=text(shared))
+    kept = s.add("detect.text", WFInput=attach(s.add(
+        "documentpicker.open", WFShowFilePicker=False, WFGetFilePath=KEPT, WFFileErrorIfNotFound=False)))
+    s.keep(kept)
+
+    otherwise, end = s.when(given, CONTAINS, CODE)
+    new, wanted = s.lines(given, "\n")
+    # Any web page can start a shortcut, so another computer needs a yes.
+    _, end_known = s.when(kept, HAS_VALUE)
+    _, end_other = s.when(kept, DOES_NOT_CONTAIN, text(new))
+    s.add("alert", WFAlertActionTitle="Use Pawket on another computer?", WFAlertActionMessage=text(s.lines(new, CODE)[0]),
+          WFAlertActionCancelButtonShown=True)
+    end_other()
+    end_known()
+    s.keep(new)
+    otherwise()
+    _, end_known = s.when(kept, HAS_NO_VALUE)
+    s.say("Open the Pawket page on this phone and tap Connect.")
+    end_known()
     end()
-    parts = s.add("text.split", text=attach(code), WFTextSeparator="Custom", WFTextCustomSeparator="/#k=")
-    home = s.add("getitemfromlist", WFInput=attach(parts), WFItemSpecifier="First Item")
-    key = s.add("getitemfromlist", WFInput=attach(parts), WFItemSpecifier="Last Item")
+    code = {"Type": "Variable", "VariableName": "code"}
+    home, key = s.lines(code, CODE)
+
+    _, end = s.when(given, CONTAINS, FILE)
+    s.photos(s.add("downloadurl", WFURL=text(home, wanted), WFHTTPMethod="GET"))
+    end()
+    s.add("documentpicker.save", WFInput=attach(s.add("gettext", WFTextActionText=text(code))), WFAskWhereToSave=False,
+          WFFileDestinationPath=KEPT, WFSaveFileOverwrite=True)
+    _, end = s.when(given, CONTAINS, FILE)
+    s.add("exit")
+    end()
+    _, end = s.when(given, CONTAINS, CODE)
+    s.tell("Pawket is connected.")
+    s.add("exit")
+    end()
 
     choose, end = s.block("choosefrommenu", WFMenuPrompt="Save this as", WFMenuItems=["Video", "Song"])
     choose(WFMenuItemTitle="Video")
@@ -97,10 +155,8 @@ def pawket():
     want = end()
 
     headers = fields(X_Pawket_Token=key)
-    shared = {"Type": "ExtensionInput", "Aggrandizements": [
-        {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFStringContentItem"}]}
     answer = s.add("downloadurl", WFURL=text(home, "/v1/share"), WFHTTPMethod="POST", ShowHeaders=True,
-                   WFHTTPHeaders=headers, WFHTTPBodyType="JSON", WFJSONValues=fields(url=shared, want=want))
+                   WFHTTPHeaders=headers, WFHTTPBodyType="JSON", WFJSONValues=fields(url=given, want=want))
     job = s.value("id", answer)
     _, end = s.when(job, HAS_NO_VALUE)
     s.say(text(s.value("error.message", answer)))
@@ -115,8 +171,7 @@ def pawket():
     # Shortcuts can't add songs to the Music app.
     s.add("documentpicker.save", WFInput=attach(file), WFAskWhereToSave=True)
     otherwise()
-    s.add("savetocameraroll", WFInput=attach(file))
-    s.add("notification", WFNotificationActionTitle="Pawket", WFNotificationActionBody="Saved to Photos.", WFNotificationActionSound=False)
+    s.photos(file)
     end_kind()
     s.add("exit")
     end()
@@ -141,10 +196,7 @@ def pawket():
         "WFWorkflowHasOutputFallback": False,
         # Started from the Home Screen, it takes the link you copied.
         "WFWorkflowNoInputBehavior": {"Name": "WFWorkflowNoInputBehaviorGetClipboard", "Parameters": {}},
-        "WFWorkflowImportQuestions": [{
-            "ActionIndex": 0, "Category": "Parameter", "ParameterKey": "WFTextActionText", "DefaultValue": "",
-            "Text": "Paste your code from the Pawket page",
-        }],
+        "WFWorkflowImportQuestions": [],
     }
 
 

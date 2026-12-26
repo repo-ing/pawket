@@ -6,8 +6,9 @@ use super::{
     say::{self, follow_phone},
     set_button_text, steps, valid_token, window, Connection, Shared, Surface,
 };
-use crate::qr;
+use crate::{guide::Shortcut, qr};
 use serde::Deserialize;
+use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{HtmlDocument, HtmlElement};
@@ -18,8 +19,12 @@ const SWITCH: &str = "phone-switch";
 const COPY: &str = "phone-copy";
 const FORGET: &str = "phone-forget";
 const NOTE: &str = "phone-status";
-/// Where the phone remembers that it was given the shortcut.
-const SHORTCUT: &str = "pawket.shortcut.v1";
+const ONE_TAP: &str = "one-tap";
+const GET: &str = "get-shortcut";
+const CONNECT: &str = "connect-shortcut";
+const AGAIN: &str = "shortcut-again";
+/// Where the phone remembers what became of the shortcut.
+const SHORTCUT: &str = "pawket.shortcut.v2";
 const SVG: &str = "http://www.w3.org/2000/svg";
 
 pub(super) const UNREACHABLE: &str = "Can’t reach your computer. Check that Pawket is open on it, and that this phone is on the same Wi-Fi.";
@@ -194,69 +199,78 @@ pub(super) fn scanned(origin: &str) -> Option<Connection> {
     })
 }
 
-/// iPhones can have Pawket in the Share menu, through a shortcut that asks
-/// for this phone's code once.
+/// iPhones can have Pawket in the Share menu, and videos straight in Photos,
+/// through a shortcut. It learns this phone's code when the page starts it.
 fn bind_one_tap(state: &Shared) -> Result<(), JsValue> {
     if !is_iphone() || state.borrow().connection.token.is_empty() {
         return Ok(());
     }
-    // The tap that gets the shortcut also copies the code it asks for.
-    super::bind("copy-phone-key", "click", |_| copy_key())?;
-    super::bind("get-shortcut", "click", |_| {
-        copy_key();
-        if let Some(storage) = storage() {
-            let _ = storage.set_item(SHORTCUT, "taken");
-        }
+    let origin = window()?.location().origin()?;
+    element(GET)?.set_attribute("href", &Shortcut::add(&origin))?;
+    // The steps stay on the page until the person comes back from Shortcuts.
+    let is_out = Rc::new(Cell::new(false));
+    super::bind(GET, "click", {
+        let is_out = is_out.clone();
+        move |_| is_out.set(true)
     })?;
+    let back = Closure::<dyn FnMut()>::new({
+        let state = state.clone();
+        move || {
+            if document().is_ok_and(|page| !page.hidden()) && is_out.replace(false) {
+                steps::has_shortcut(&state, Shortcut::Taken);
+            }
+        }
+    });
+    document()?
+        .add_event_listener_with_callback("visibilitychange", back.as_ref().unchecked_ref())?;
+    back.forget();
+    for (id, shortcut) in [(CONNECT, Shortcut::Used), (AGAIN, Shortcut::None)] {
+        super::bind(id, "click", {
+            let state = state.clone();
+            move |_| {
+                let state = state.clone();
+                // Long enough for the phone to follow the link first.
+                spawn_local(async move {
+                    super::sleep_ms(500).await;
+                    steps::has_shortcut(&state, shortcut);
+                });
+            }
+        })?;
+    }
+    remember_shortcut(shortcut());
     let connection = state.borrow().connection.clone();
+    let state = state.clone();
     spawn_local(async move {
         let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await else {
             return;
         };
         let link: Link = serde_json::from_value(value).unwrap_or_default();
-        if let (Some(code), Ok(field)) = (link.lasting.or(link.link), input("phone-key")) {
-            field.set_value(&code);
-            hidden("one-tap", false);
+        if let (Some(code), Ok(connect)) = (link.lasting.or(link.link), element(CONNECT)) {
+            let _ = connect.set_attribute("href", &Shortcut::run(&code, None));
+            hidden(ONE_TAP, false);
+            steps::knows_code(&state, code);
         }
     });
     Ok(())
-}
-
-/// The code itself only shows when the phone won't copy it.
-fn copy_key() {
-    hidden("phone-key-box", false);
-    let is_copied = input("phone-key").is_ok_and(|field| {
-        let _ = field.focus();
-        field.select();
-        // Some iPhones select nothing in a box that can't be changed.
-        let _ = field.set_selection_range(0, field.value().encode_utf16().count() as u32);
-        // The newer clipboard needs https, which a home network has not.
-        let is_copied = document()
-            .ok()
-            .and_then(|page| page.dyn_into::<HtmlDocument>().ok())
-            .is_some_and(|page| page.exec_command("copy").unwrap_or(false));
-        if is_copied {
-            let _ = field.blur();
-        }
-        is_copied
-    });
-    hidden("phone-key-box", is_copied);
-    if let Ok(line) = element("one-tap-status") {
-        line.set_text_content(Some(&say::say(if is_copied {
-            "Your code is copied."
-        } else {
-            "Press and hold the code to copy it."
-        })));
-    }
 }
 
 fn storage() -> Option<web_sys::Storage> {
     window().ok()?.local_storage().ok()?
 }
 
-/// Whether this phone was given the shortcut before.
-pub(super) fn took_shortcut() -> bool {
-    storage().is_some_and(|it| it.get_item(SHORTCUT).ok().flatten().is_some())
+pub(super) fn shortcut() -> Shortcut {
+    let kept = storage().and_then(|it| it.get_item(SHORTCUT).ok().flatten());
+    Shortcut::named(&kept.unwrap_or_default())
+}
+
+/// Keeps it for next time, and shows what is left to do.
+pub(super) fn remember_shortcut(shortcut: Shortcut) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(SHORTCUT, shortcut.name());
+    }
+    if let Ok(fold) = element(ONE_TAP) {
+        let _ = fold.set_attribute("data-shortcut", shortcut.name());
+    }
 }
 
 /// Make the page's text as big as the person made the phone's. Safari only

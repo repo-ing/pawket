@@ -114,6 +114,10 @@ impl Save {
             .unwrap_or_else(|| "The save stopped before it was done.".to_owned())
     }
 
+    fn is_for_photos(&self) -> bool {
+        matches!(self.kind(), Kind::Video | Kind::Photo)
+    }
+
     fn kind(&self) -> Kind {
         let name = self.filename.as_deref().unwrap_or_default();
         let end = name.rsplit_once('.').map_or("", |(_, end)| end);
@@ -146,6 +150,63 @@ pub struct Found {
     pub note: String,
 }
 
+/// The shortcut that saves to Photos. A page can't look for it, so this is what
+/// the person did here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shortcut {
+    #[default]
+    None,
+    /// Shortcuts was asked to add it.
+    Taken,
+    /// It was started from here, and knows this phone's code.
+    Used,
+}
+
+impl Shortcut {
+    pub fn name(self) -> &'static str {
+        match self {
+            Shortcut::None => "none",
+            Shortcut::Taken => "taken",
+            Shortcut::Used => "used",
+        }
+    }
+
+    pub fn named(name: &str) -> Self {
+        [Shortcut::Taken, Shortcut::Used]
+            .into_iter()
+            .find(|it| it.name() == name)
+            .unwrap_or_default()
+    }
+
+    /// Opens Shortcuts with the shortcut to add.
+    pub fn add(origin: &str) -> String {
+        let file = encoded(&format!("{origin}/Pawket.shortcut"));
+        format!("shortcuts://import-shortcut?name=Pawket&url={file}")
+    }
+
+    /// Starts it, with this phone's code and the file for Photos, if any:
+    /// scripts/iphone/make_shortcut.py.
+    pub fn run(code: &str, file: Option<&str>) -> String {
+        let input = match file {
+            Some(file) => format!("{code}\n{file}"),
+            None => code.to_owned(),
+        };
+        let input = encoded(&input);
+        format!("shortcuts://run-shortcut?name=Pawket&input=text&text={input}")
+    }
+}
+
+fn encoded(text: &str) -> String {
+    text.bytes().fold(String::new(), |mut all, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            all.push(char::from(byte));
+        } else {
+            all.push_str(&format!("%{byte:02X}"));
+        }
+        all
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Situation {
     /// The phone has no code, or one that no longer works.
@@ -158,8 +219,7 @@ pub struct Situation {
     pub is_iphone: bool,
     /// The browser lets a button paste.
     pub can_paste: bool,
-    /// The shortcut for the Share button was taken before.
-    pub has_shortcut: bool,
+    pub shortcut: Shortcut,
 }
 
 /// One screen. An empty text is not shown.
@@ -178,6 +238,8 @@ pub struct Screen {
     pub places: Vec<&'static str>,
     /// The words on the link to the file.
     pub take: &'static str,
+    /// That link starts the shortcut, which puts the file in Photos.
+    pub is_for_photos: bool,
     pub go: Option<Go>,
     pub note: &'static str,
     pub back: &'static str,
@@ -197,6 +259,7 @@ impl Screen {
             level: 0,
             places: Vec::new(),
             take: "",
+            is_for_photos: false,
             go: None,
             note: "",
             back: "",
@@ -254,26 +317,41 @@ pub fn screen(now: &Situation) -> Screen {
             screen
         }
         [save] => {
-            let mut screen = one(save, now.is_iphone);
+            let mut screen = one(save, now);
             // The shortcut puts these in Photos by itself.
             screen.is_offering = screen.step == Step::Find
                 && now.is_iphone
-                && !now.has_shortcut
-                && matches!(save.kind(), Kind::Video | Kind::Photo);
+                && now.shortcut == Shortcut::None
+                && save.is_for_photos();
             screen
         }
         saves => many(saves),
     }
 }
 
-fn one(save: &Save, is_iphone: bool) -> Screen {
-    let mut screen = if save.is_taken {
+fn one(save: &Save, now: &Situation) -> Screen {
+    let is_iphone = now.is_iphone;
+    let is_for_photos = is_iphone && now.shortcut != Shortcut::None && save.is_for_photos();
+    let mut screen = if save.is_taken && is_for_photos {
+        let mut screen = Screen::new(Step::Find, "Look in your Photos");
+        screen.level = 100;
+        screen.go = Some(Go::Another);
+        screen.take = "Not there? Save it to Files";
+        screen
+    } else if save.is_taken {
         find(save.kind(), is_iphone)
     } else if save.is_ready {
         let mut screen = Screen::new(Step::Ready, "It’s ready");
         screen.level = 100;
-        screen.take = "Save to this phone";
-        if is_iphone {
+        screen.is_for_photos = is_for_photos;
+        screen.take = if is_for_photos {
+            "Save to Photos"
+        } else {
+            "Save to this phone"
+        };
+        if is_for_photos {
+            screen.note = "When your iPhone asks, tap Open.";
+        } else if is_iphone {
             screen.note = ASKS;
         }
         screen.back = "Skip this one";
@@ -284,7 +362,8 @@ fn one(save: &Save, is_iphone: bool) -> Screen {
         screen.progress = save.progress();
         screen.spoken = save.spoken();
         screen.level = save.percent().unwrap_or(0);
-        if is_iphone {
+        // With the shortcut, a video asks something else.
+        if is_iphone && now.shortcut == Shortcut::None {
             screen.note = ASKS;
         }
         screen.back = "Cancel";
@@ -305,7 +384,7 @@ fn one(save: &Save, is_iphone: bool) -> Screen {
 /// A web page can't see where the phone put the file, or whether the person
 /// said yes. It can say where to look.
 fn find(kind: Kind, is_iphone: bool) -> Screen {
-    const FILES: &str = "Open the Files app, then Downloads.";
+    const FILES: &str = "Open the Files app, tap Browse, then Downloads.";
     let (title, places) = match (is_iphone, kind) {
         (true, Kind::Video) => (
             "Put it in your Photos",
@@ -443,11 +522,54 @@ mod tests {
         // A song goes to Files either way.
         assert!(!screen(&with(vec![taken("a.mp3")])).is_offering);
         let mut now = with(vec![taken("a.mp4")]);
-        now.has_shortcut = true;
+        now.shortcut = Shortcut::Taken;
         assert!(!screen(&now).is_offering);
-        now.has_shortcut = false;
+        now.shortcut = Shortcut::None;
         now.is_iphone = false;
         assert!(!screen(&now).is_offering);
+    }
+
+    #[test]
+    fn puts_videos_in_photos_once_the_shortcut_is_there() {
+        let mut now = with(vec![ready("a.mp4")]);
+        assert!(!screen(&now).is_for_photos);
+        now.shortcut = Shortcut::Taken;
+        let getting = screen(&Situation {
+            saves: vec![running(1, None)],
+            ..now.clone()
+        });
+        assert_eq!(getting.note, "", "it won’t ask to download");
+        let video = screen(&now);
+        assert!(video.is_for_photos);
+        assert_eq!(video.take, "Save to Photos");
+        now.saves[0].is_taken = true;
+        let after = screen(&now);
+        assert_eq!(after.title, "Look in your Photos");
+        assert!(!after.is_for_photos, "the second way is the file itself");
+        // Shortcuts can't add songs to the Music app.
+        now.saves = vec![ready("a.mp3")];
+        assert!(!screen(&now).is_for_photos);
+        now.saves = vec![ready("a.mp4")];
+        now.is_iphone = false;
+        assert!(!screen(&now).is_for_photos);
+    }
+
+    #[test]
+    fn hands_shortcuts_what_it_needs() {
+        assert_eq!(
+            Shortcut::add("http://192.168.1.20:3988"),
+            "shortcuts://import-shortcut?name=Pawket&url=http%3A%2F%2F192.168.1.20%3A3988%2FPawket.shortcut"
+        );
+        let code = "http://my-mac.local:3988/#k=0f";
+        let start = "shortcuts://run-shortcut?name=Pawket&input=text&text=http%3A%2F%2Fmy-mac.local%3A3988%2F%23k%3D0f";
+        assert_eq!(Shortcut::run(code, None), start);
+        assert_eq!(
+            Shortcut::run(code, Some("/v1/files/1?ticket=2")),
+            format!("{start}%0A%2Fv1%2Ffiles%2F1%3Fticket%3D2")
+        );
+        for it in [Shortcut::None, Shortcut::Taken, Shortcut::Used] {
+            assert_eq!(Shortcut::named(it.name()), it);
+        }
     }
 
     #[test]

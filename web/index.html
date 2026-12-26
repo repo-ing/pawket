@@ -83,19 +83,23 @@
       </div>
       <div class="step-folds only-on-phone">
         <details id="earlier" hidden><summary><span>Earlier saves</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><ul id="earlier-files" class="step-files"></ul></details>
-        <details id="one-tap" class="one-tap" hidden>
+        <details id="one-tap" class="one-tap" data-shortcut="none" hidden>
           <summary><span id="one-tap-title">Add Pawket to your Share button</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
-          <p>Save from any app, with videos straight in your Photos. You do this once.</p>
-          <a id="get-shortcut" class="easy-button" href="/Pawket.shortcut" download="Pawket.shortcut">Get the shortcut</a>
-          <ol class="step-places">
-            <li>When your iPhone asks, tap <strong>Download</strong>.</li>
-            <li>Open the <strong>Files</strong> app, then <strong>Downloads</strong>, and tap <strong>Pawket</strong>.</li>
-            <li>When it asks for your code, hold the box and tap <strong>Paste</strong>. It’s already copied.</li>
-            <li>From now on, in any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</li>
-          </ol>
-          <div id="phone-key-box" class="one-tap-code" hidden><label for="phone-key">Your code</label><input id="phone-key" type="text" readonly autocomplete="off"></div>
-          <button id="copy-phone-key" type="button" class="step-back">Copy the code again</button>
-          <p id="one-tap-status" class="phone-status" role="status"></p>
+          <div class="shortcut-none">
+            <p>Save from any app, with videos straight in your Photos. You do this once.</p>
+            <a id="get-shortcut" class="easy-button">Get the shortcut</a>
+            <ol class="step-places">
+              <li>When your iPhone asks, tap <strong>Open</strong>.</li>
+              <li>Tap <strong>Add Shortcut</strong>.</li>
+              <li>Come back here.</li>
+            </ol>
+          </div>
+          <div class="shortcut-taken">
+            <p>One more tap, so it knows your computer.</p>
+            <a id="connect-shortcut" class="easy-button">Connect</a>
+          </div>
+          <p class="shortcut-used">In any app, tap <strong>Share</strong>, then <strong>Pawket</strong>.</p>
+          <button id="shortcut-again" type="button" class="step-back">Get the shortcut again</button>
         </details>
       </div>
       <p id="supported-note" class="supported-note not-on-phone">YouTube, TikTok, X, SoundCloud, Vimeo, playlists and most web pages.<span class="not-on-phone"><br>You can also write it out: “save this playlist example.com/mix to my gym folder”.</span></p>

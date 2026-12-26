@@ -105,58 +105,29 @@ final class PhoneTests: XCTestCase {
         fold.tap()
         let get = safari.webViews.links["Get the shortcut"]
         try reveal(get, in: safari)
-        shot("shortcut-get")
+        shot("get")
         get.tap()
-        try need(safari.buttons["Download"], "the question")
-        shot("shortcut-ask")
-        safari.buttons["Download"].tap()
-        sleep(4)
-
-        files.launch()
-        sleep(4)
-        shot("shortcut-files")
-        for place in ["Browse", "On My iPhone", "Downloads"] {
-            let row = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@ AND elementType != %d", place, XCUIElement.ElementType.image.rawValue)).firstMatch
-            guard row.waitForExistence(timeout: 4) else { continue }
-            row.tap()
-            sleep(2)
-            shot("shortcut-files-\(place.lowercased().replacingOccurrences(of: " ", with: "-"))")
-        }
-        let file = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Pawket'")).firstMatch
-        try need(file, "the shortcut in Files", 10, in: files)
-        shot("shortcut-downloads")
-        file.tap()
-        sleep(6)
-        shot("shortcut-opened")
-        try need(any(shortcuts, "Set Up Shortcut", "Add Shortcut"), "Shortcuts asking to add it", 20, in: shortcuts)
-        any(shortcuts, "Set Up Shortcut", "Add Shortcut").tap()
-        sleep(2)
-        shot("shortcut-code")
-        let code = shortcuts.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@", [XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue])).firstMatch
-        try need(code, "the box for the code", 10, in: shortcuts)
-        code.tap()
-        code.press(forDuration: 1.2)
-        try need(menu(shortcuts, "Paste"), "Paste", 6, in: shortcuts)
-        menu(shortcuts, "Paste").tap()
+        letOpen()
+        let add = shortcuts.buttons["Add Shortcut"]
+        try need(add, "Shortcuts asking to add it", 40, in: shortcuts)
         sleep(1)
-        shot("shortcut-pasted")
-        tree(shortcuts, "keyboard")
-        note("Add Shortcut can be pressed with the keyboard up: \(shortcuts.buttons["Add Shortcut"].isHittable)")
-        let keys = shortcuts.keyboards.firstMatch.frame
-        let corner = CGPoint(x: keys.maxX - 40, y: keys.minY - 84)
-        if let close = shortcuts.buttons.allElementsBoundByIndex.first(where: { $0.frame.contains(corner) }) {
-            note("closed the keyboard with '\(close.label)'")
-            close.tap()
-        } else {
-            tap(corner)
-        }
+        shot("add")
+        add.tap()
+        sleep(4)
+        shot("added")
+
+        safari.activate()
+        let connect = safari.webViews.links["Connect"]
+        try need(connect, "Connect", 20)
+        try reveal(connect, in: safari)
+        shot("connect")
+        connect.tap()
+        letOpen()
+        answer("connect", until: "Pawket is connected")
+        shot("connected")
+        safari.activate()
         sleep(2)
-        shot("shortcut-closed")
-        try need(shortcuts.buttons["Add Shortcut"], "Add Shortcut", 5, in: shortcuts)
-        shortcuts.buttons["Add Shortcut"].tap()
-        sleep(5)
-        shot("shortcut-added")
-        tree(shortcuts, "added")
+        shot("back")
 
         // Any page with a link will do; this one is the video itself.
         XCUIDevice.shared.system.open(URL(string: setting("CLIP"))!)
@@ -166,11 +137,52 @@ final class PhoneTests: XCTestCase {
         try reveal(pawket, in: safari)
         shot("share-pawket")
         pawket.tap()
-        answer("share")
+        answer("share", until: "Saved to Photos")
         shot("share-end")
+        try lookInPhotos()
+    }
+
+    /// With the shortcut there, the page puts a video straight in Photos.
+    func testToPhotos() throws {
+        try open()
+        shot("paste")
+        try pasteLink()
+        let button = safari.webViews.buttons["Save video"]
+        try need(button, "Save video", 30)
+        button.tap()
+        let take = safari.webViews.links["Save to Photos"]
+        try need(take, "Save to Photos", 60)
+        shot("ready")
+        take.tap()
+        letOpen()
+        answer("photos", until: "Saved to Photos")
+        shot("end")
+        safari.activate()
+        try need(any(safari, "Look in your Photos"), "where to look", 20)
+        shot("look")
+        try lookInPhotos()
+    }
+
+    private func lookInPhotos() throws {
         photos.launch()
-        sleep(5)
-        shot("photos")
+        for _ in 0 ..< 3 {
+            guard photos.buttons["Continue"].waitForExistence(timeout: 4) else { break }
+            photos.buttons["Continue"].tap()
+        }
+        sleep(4)
+        shot("in-photos")
+    }
+
+    /// Safari asks before it opens another app.
+    private func letOpen() {
+        for _ in 0 ..< 5 {
+            sleep(1)
+            guard let open = read().last(where: { $0.word == "Open" }) else { continue }
+            shot("asks")
+            tap(open.place)
+            return
+        }
+        note("Safari didn't ask: \(words())")
     }
 
     /// Shorter ways to the shortcut: which of them does an iPhone take?
@@ -222,12 +234,12 @@ final class PhoneTests: XCTestCase {
     }
 
     /// Say yes to whatever the shortcut asks, until it says it is done.
-    private func answer(_ name: String) {
+    private func answer(_ name: String, until done: String = "Saved to Photos") {
         var pressed: [String] = []
         for turn in 0 ..< 45 {
             sleep(1)
             let words = read()
-            if words.contains(where: { $0.word.contains("Saved to Photos") }) { pressed.append("saved"); break }
+            if words.contains(where: { $0.word.contains(done) }) { pressed.append("done"); break }
             let answers = ["Video", "Always Allow", "Allow", "Allow Once", "Allow Full Access", "Allow Access to All Photos", "OK"]
             guard let answer = answers.lazy.compactMap({ answer in words.first { $0.word == answer } }).first else {
                 if turn % 15 == 14 { shot("\(name)-wait") }
@@ -237,7 +249,7 @@ final class PhoneTests: XCTestCase {
             shot("\(name)-\(answer.word.lowercased().replacingOccurrences(of: " ", with: "-"))")
             tap(answer.place)
         }
-        note("answered: \(pressed.joined(separator: ", "))")
+        note("\(name), answered: \(pressed.joined(separator: ", "))")
     }
 
     // MARK: - The page

@@ -106,6 +106,7 @@ const IN_SPAIN: &[(&str, &str)] = &[
     ("tu computadora", "tu ordenador"),
     ("video", "vídeo"),
     ("Video", "Vídeo"),
+    ("Agregar", "Añadir"),
     ("Agrega", "Añade"),
 ];
 
@@ -188,7 +189,11 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("Put it in your Photos", "Ponlo en Fotos", "Coloque no app Fotos"),
     ("Play your song", "Escucha tu canción", "Ouça a sua música"),
     ("Where to find it", "Dónde encontrarlo", "Onde encontrar"),
-    ("Open the Files app, then Downloads.", "Abre la app Archivos y luego Descargas.", "Abra o app Arquivos e depois Downloads."),
+    ("Open the Files app, tap Browse, then Downloads.", "Abre la app Archivos, toca Explorar y luego Descargas.", "Abra o app Arquivos, toque em Explorar e depois em Downloads."),
+    ("Save to Photos", "Guardar en Fotos", "Salvar no Fotos"),
+    ("When your iPhone asks, tap Open.", "Cuando tu iPhone pregunte, toca Abrir.", "Quando o iPhone perguntar, toque em Abrir."),
+    ("Look in your Photos", "Mira en Fotos", "Veja no app Fotos"),
+    ("Not there? Save it to Files", "¿No está? Guárdalo en Archivos", "Não está lá? Salve em Arquivos"),
     ("Tap your video.", "Toca tu video.", "Toque no seu vídeo."),
     ("Tap Share, then Save Video.", "Toca Compartir y luego Guardar video.", "Toque em Compartilhar e depois em Salvar Vídeo."),
     ("Tap your photo.", "Toca tu foto.", "Toque na sua foto."),
@@ -329,21 +334,16 @@ const WORDS: &[(&str, &str, &str)] = &[
      "Salve de qualquer app, com os vídeos direto no Fotos. É só fazer uma vez."),
     ("Get the shortcut", "Obtener el atajo", "Obter o atalho"),
     ("When your iPhone asks, tap", "Cuando tu iPhone pregunte, toca", "Quando o iPhone perguntar, toque em"),
-    ("Download", "Descargar", "Baixar"),
-    ("Open the", "Abre la app", "Abra o app"),
-    ("Files", "Archivos", "Arquivos"),
-    ("app, then", ", luego", ", depois"),
-    ("Downloads", "Descargas", "Downloads"),
-    (", and tap", "y toca", "e toque em"),
-    ("When it asks for your code, hold the box and tap", "Cuando pida tu código, mantén pulsada la casilla y toca", "Quando pedir o código, segure a caixa e toque em"),
-    (". It’s already copied.", ". Ya está copiado.", ". Ele já está copiado."),
-    ("From now on, in any app, tap", "Desde ahora, en cualquier app, toca", "A partir de agora, em qualquer app, toque em"),
+    ("Open", "Abrir", "Abrir"),
+    ("Tap", "Toca", "Toque em"),
+    ("Add Shortcut", "Agregar atajo", "Adicionar Atalho"),
+    ("Come back here.", "Vuelve aquí.", "Volte para cá."),
+    ("One more tap, so it knows your computer.", "Un toque más, para que conozca tu computadora.", "Só mais um toque, para ele conhecer o seu computador."),
+    ("Connect", "Conectar", "Conectar"),
+    ("In any app, tap", "En cualquier app, toca", "Em qualquer app, toque em"),
     ("Share", "Compartir", "Compartilhar"),
     (", then", "y luego", "e depois em"),
-    ("Your code", "Tu código", "O código"),
-    ("Copy the code again", "Copiar el código otra vez", "Copiar o código de novo"),
-    ("Your code is copied.", "Tu código está copiado.", "O código foi copiado."),
-    ("Press and hold the code to copy it.", "Mantén pulsado el código para copiarlo.", "Segure o código para copiar."),
+    ("Get the shortcut again", "Obtener el atajo otra vez", "Obter o atalho de novo"),
 ];
 
 /// A piece of a sentence that is written around a word in bold, with the
@@ -410,8 +410,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            Language::Portugal.say("Open the Files app, then Downloads."),
-            "Abra a app Ficheiros e depois Descargas."
+            Language::Portugal.say("Open the Files app, tap Browse, then Downloads."),
+            "Abra a app Ficheiros, toque em Explorar e depois em Descargas."
         );
         assert_eq!(Language::English.say(steps), steps);
     }
@@ -457,27 +457,19 @@ mod tests {
 
     #[test]
     fn sentences_around_a_bold_word_stay_whole() {
-        let line = [
-            "Open the ",
-            "Files",
-            " app, then ",
-            "Downloads",
-            ", and tap ",
-            "Pawket",
-            ".",
-        ];
+        let line = ["In any app, tap ", "Share", ", then ", "Pawket", "."];
         let said = |language| line.map(|part| piece(language, part)).concat();
         assert_eq!(
             said(Language::Spanish),
-            "Abre la app Archivos, luego Descargas y toca Pawket."
+            "En cualquier app, toca Compartir y luego Pawket."
         );
         assert_eq!(
             said(Language::Brazil),
-            "Abra o app Arquivos, depois Downloads e toque em Pawket."
+            "Em qualquer app, toque em Compartilhar e depois em Pawket."
         );
         assert_eq!(
             said(Language::Portugal),
-            "Abra a app Ficheiros, depois Descargas e toque em Pawket."
+            "Em qualquer app, toque em Partilhar e depois em Pawket."
         );
         assert_eq!(said(Language::English), line.concat());
         assert_eq!(piece(Language::Spanish, "\n  "), "\n  ");
