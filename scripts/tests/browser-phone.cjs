@@ -44,13 +44,13 @@ const letGrow = size => {
 };
 
 /** One page with an engine of its own. */
-async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent, clipboard, textSize, language } = {}) {
+async function open(browser, base, { phone = false, hash = '', on = false, light = false, width, height = 844, agent, clipboard, textSize, language, always = { can: true, on: false } } = {}) {
   const context = await browser.newContext({ viewport: { width: width ?? (phone ? 390 : 1100), height }, colorScheme: light ? 'light' : 'dark', userAgent: agent, locale: language, isMobile: phone, hasTouch: phone });
   if (clipboard) await context.addInitScript(letPaste, clipboard);
   if (textSize) await context.addInitScript(letGrow, textSize);
   const page = await context.newPage();
   const engine = { errors: [], asked: [], posted: [], jobs: [], taken: [], key: phone ? key : token, down: false,
-    phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0 };
+    phone: on ? { on, link: `http://192.168.1.20:3988/#k=${key}` } : { on }, problem: null, made: 0, always: { ...always }, stuck: null };
   page.setDefaultTimeout(10_000);
   page.on('pageerror', error => engine.errors.push(error.message));
   page.on('download', file => engine.taken.push(file.suggestedFilename()));
@@ -72,8 +72,17 @@ async function open(browser, base, { phone = false, hash = '', on = false, light
         engine.phone = engine.problem ? { on: true, problem: engine.problem }
           : { on: true, link: `http://192.168.1.20:3988/#k=${String(engine.made).padStart(32, '0')}` };
       }
-      if (action === 'off') engine.phone = { on: false };
+      if (action === 'off') {
+        engine.phone = { on: false };
+        engine.always.on = false;
+      }
       return reply(engine.phone);
+    }
+    if (!phone && pathname.startsWith('/v1/always')) {
+      const action = pathname.split('/')[3];
+      if (action && engine.stuck) return reply({ error: { code: 'cannot_start', message: engine.stuck } }, 409);
+      if (action) engine.always.on = action === 'on';
+      return reply(engine.always);
     }
     if (phone && pathname === '/v1/phone') return reply({ on: true, link: `${base}/#k=${key}`, lasting: `http://my-mac.local:3988/#k=${key}` });
     if (pathname === '/v1/inspect') {
@@ -131,6 +140,20 @@ async function computer(browser, base) {
   const look = await page.locator('#phone-qr path').evaluate(path => [getComputedStyle(path).fill, getComputedStyle(path).stroke]);
   assert.deepEqual(look, ['rgb(0, 0, 0)', 'none'], 'sharp black squares, or no camera can read it');
 
+  // Always ready: offered once a phone can use it, and off until asked for.
+  const always = page.locator('#always-switch');
+  await page.waitForSelector('#always');
+  assert.equal(await always.isChecked(), false, 'off at first');
+  await page.click('#always .pk-switch');
+  await page.waitForFunction(() => !document.querySelector('#always-switch').disabled);
+  assert.ok(await always.isChecked() && engine.always.on);
+  engine.stuck = 'Move Pawket to your Applications folder first.';
+  await always.press('Space');
+  await page.waitForFunction(() => document.querySelector('#phone-status').textContent !== '');
+  assert.equal(await text(page, '#phone-status'), engine.stuck);
+  assert.ok(await always.isChecked(), 'still what the computer does');
+  engine.stuck = null;
+
   await page.click('#phone-forget');
   await page.waitForFunction(before => document.querySelector('#phone-qr path').getAttribute('d') !== before, first);
   assert.equal(await text(page, '#phone-status'), 'New code. Phones need to scan it again.');
@@ -139,6 +162,7 @@ async function computer(browser, base) {
   await page.waitForSelector('#phone-code', { state: 'hidden' });
   assert.equal(await text(page, '#phone-switch'), 'Turn on');
   assert.equal(await page.locator('#phone-forget').isVisible(), false);
+  await page.waitForSelector('#always', { state: 'hidden' });
 
   engine.problem = 'This computer isn’t on Wi-Fi.';
   await page.click('#phone-switch');
@@ -154,7 +178,16 @@ async function computer(browser, base) {
   await linked.page.waitForSelector('#phone-qr svg path');
   assert.equal(await text(linked.page, '#phone-switch'), 'Turn off');
   await linked.close();
-  return 'turn on, code, new code, turn off, no Wi-Fi, link to it';
+
+  // A computer where Pawket can't open by itself doesn't mention it.
+  const plain = await open(browser, base, { hash: '#phone', on: true, always: { can: false, on: false } });
+  await plain.page.waitForSelector('#phone-qr svg path');
+  for (let i = 0; i < 100 && !plain.engine.asked.includes('/v1/always'); i++) await plain.page.waitForTimeout(20);
+  assert.ok(plain.engine.asked.includes('/v1/always'));
+  await plain.page.waitForTimeout(100);
+  assert.equal(await plain.page.locator('#always').isVisible(), false);
+  await plain.close();
+  return 'turn on, code, always ready, new code, turn off, no Wi-Fi, link to it';
 }
 
 const step = (page, name) => page.waitForFunction(name => document.documentElement.dataset.step === name, name);

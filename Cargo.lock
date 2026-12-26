@@ -1181,6 +1181,7 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1216,6 +1217,10 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "pawket-quiet"
+version = "0.6.0"
 
 [[package]]
 name = "percent-encoding"

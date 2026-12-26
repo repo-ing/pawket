@@ -1,3 +1,4 @@
+mod always;
 mod phone;
 
 use std::{
@@ -73,6 +74,7 @@ struct AppState {
     history: Arc<History>,
     jobs: Arc<JobStore>,
     phone: Arc<phone::PhoneLink>,
+    always: Arc<always::Always>,
     port: u16,
 }
 
@@ -95,6 +97,7 @@ impl AppState {
             history: Arc::new(History::load(output).await),
             jobs: Arc::new(JobStore::load(output)?),
             phone: Arc::new(phone::PhoneLink::load(output).named(phone::network_name().await)),
+            always: Arc::new(always::Always::new(port, output)),
             port,
         })
     }
@@ -194,13 +197,24 @@ pub async fn run(
         warm_engine.warm_audio().await;
     });
     // Bind first so --port 0 uses the assigned port in Host and Origin checks.
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port))
-        .await
-        .map_err(|error| anyhow::anyhow!("Could not start Pawket on {host}:{port}: {error}"))?;
+    let place = SocketAddr::new(host, port);
+    let listener = match tokio::net::TcpListener::bind(place).await {
+        Ok(listener) => listener,
+        // Someone clicked Pawket while it is already open, maybe with no window.
+        Err(error)
+            if open && error.kind() == std::io::ErrorKind::AddrInUse && is_pawket(place).await =>
+        {
+            eprintln!("Pawket is already open at http://{place}");
+            let _ = open_browser(&format!("http://{place}/")).join();
+            return Ok(());
+        }
+        Err(error) => anyhow::bail!("Could not start Pawket on {place}: {error}"),
+    };
     let address = listener.local_addr()?;
     let state = AppState::new(engine, address.port(), &output).await?;
     let app = build_router(state.clone(), assets.as_deref());
     let phones = tokio::spawn(phone::keep(state.clone(), assets.clone()));
+    let always = tokio::spawn(always::keep(state.clone()));
     eprintln!("Pawket is ready at http://{address}");
     eprintln!("Open Connection in the website to pair the Chrome extension. Stop with Ctrl+C.");
     if open {
@@ -219,6 +233,7 @@ pub async fn run(
         })
         .await?;
     phones.abort();
+    always.abort();
     Ok(())
 }
 
@@ -238,7 +253,29 @@ pub(crate) async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn open_browser(url: &str) {
+/// Whether the program at `place` is a Pawket, by the page it gives.
+async fn is_pawket(place: SocketAddr) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    let page = async {
+        client
+            .get(format!("http://{place}/"))
+            .send()
+            .await?
+            .text()
+            .await
+    };
+    page.await
+        .is_ok_and(|page| page.contains(r#"name="pawket-token""#))
+}
+
+fn open_browser(url: &str) -> std::thread::JoinHandle<()> {
     let url = url.to_owned();
     // Some launchers wait for the browser to close. Keep that wait independent
     // of the HTTP server and its shutdown.
@@ -259,7 +296,7 @@ fn open_browser(url: &str) {
         if !command.status().is_ok_and(|status| status.success()) {
             eprintln!("Could not open your browser. Open the Pawket address above.");
         }
-    });
+    })
 }
 
 /// The page's own files, which hold nothing private.
@@ -348,6 +385,8 @@ fn build_router(state: AppState, assets: Option<&FilePath>) -> Router {
         .route("/v1/folders/{action}", post(named_folder_action))
         .route("/v1/phone", get(phone::status))
         .route("/v1/phone/{action}", post(phone::set))
+        .route("/v1/always", get(always::status))
+        .route("/v1/always/{action}", post(always::set))
         .route("/v1/inspect", post(inspect))
         .route("/v1/download", post(download))
         .route("/v1/jobs", get(list_jobs).post(start_job))
@@ -612,6 +651,7 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
         || path.starts_with("/v1/folders")
         || path.starts_with("/v1/jobs")
         || path.starts_with("/v1/phone")
+        || path.starts_with("/v1/always")
         || path.starts_with("/v1/routes");
     let requires_token =
         path.starts_with("/v1/") && (request.method() == Method::POST || is_private_read);

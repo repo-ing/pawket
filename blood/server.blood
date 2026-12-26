@@ -53,6 +53,7 @@ pub struct ServerState {
     pub page: Vec<WebFile>,
     pub gate: ServerGate,
     priv phone: PhoneLink,
+    priv always: Always,
 }
 
 /// Takes the engine: `close` releases it, and so does a failure here.
@@ -94,6 +95,7 @@ pub fn ServerState.new(move engine: Engine, port: u16, output: str, assets: Opti
             page: web_page(),
             gate: ServerGate.new(ServerDoor.Here),
             phone: PhoneLink.load(output, std.sys.Env.var_non_empty("PAWKET_PHONE_ADDRESS") ?? ""),
+            always: Always.new(std.sys.Env.var_non_empty("PAWKET_APP") ?? "", std.sys.Env.var_non_empty("HOME") ?? ""),
         },
         .Err(e) => {
             std.sys.Fs.remove_tree(session) ?? {}
@@ -283,7 +285,7 @@ pub fn server_answer(state: ServerState, request: ServerRequest, progress: Progr
     // History, folders and jobs list what the person saved, so reading them needs pairing too.
     // Learned routes name the sites the person visited.
     let path = request.path.clone()
-    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/folders") || path.starts_with("/v1/jobs") || path.starts_with("/v1/phone") || path.starts_with("/v1/routes")
+    let private_read = path.starts_with("/v1/history") || path.starts_with("/v1/folders") || path.starts_with("/v1/jobs") || path.starts_with("/v1/phone") || path.starts_with("/v1/always") || path.starts_with("/v1/routes")
     if path.starts_with("/v1/") && (request.method == "POST" || private_read) && !server_same_secret(request.header("x-pawket-token") ?? "", state.token) {
         // Keep CORS headers on errors so extensions can display pairing help.
         return server_response_headers(ServerReply.error(401, "pairing_required", "Pawket needs pairing. Open Connection and paste your pairing code."), cors)
@@ -379,6 +381,14 @@ priv fn server_route(state: ServerState, request: ServerRequest, progress: Progr
     if path == "/v1/phone" {
         if !reads { return server_wrong_method("GET, HEAD") }
         return ServerReply.json(std.json.encode(state.phone.view()))
+    }
+    if server_one_piece(path, "/v1/always/") is .Some(action) {
+        if !posts { return server_wrong_method("POST") }
+        return always_set(state, action)?
+    }
+    if path == "/v1/always" {
+        if !reads { return server_wrong_method("GET, HEAD") }
+        return always_view(state)
     }
     if path == "/v1/folders" {
         if !reads { return server_wrong_method("GET, HEAD") }
@@ -1084,6 +1094,15 @@ pub fn server_run(move engine: Engine, move updater: Option<Updater>, host: std.
     // Bind first, so that port 0 puts the port it got in the Host and Origin checks.
     let ServerListener { fd: listener, port: actual } = try { server_listen(host, port)? } catch { e => {
         Engine.release(move engine)
+        // Someone opened Pawket while it is already open.
+        if open && server_is_loopback(host) && server_is_pawket(host, port) {
+            let place = "http://${std.sys.SocketAddr.from_ip(host, port).text()}"
+            std.sys.Stdio.eprintln("Pawket is already open at $place")
+            let progress = Progress.new()
+            defer Progress.release(move progress)
+            server_open_browser("$place/", progress)
+            return
+        }
         fail e
     } }
     defer std.sys.Fs.close_quiet(move listener)
@@ -1107,6 +1126,7 @@ pub fn server_run(move engine: Engine, move updater: Option<Updater>, host: std.
         for _ in 0..SERVER_AHEAD_WORKERS { tasks.push_linear(fork { server_ahead_worker(state, background) }) }
         tasks.push_linear(fork { state.engine.warm_audio() })
         tasks.push_linear(fork { phone_keep(state) })
+        tasks.push_linear(fork { always_keep(state) })
         if open { tasks.push_linear(fork { server_open_browser("$address/", background) }) }
         if updater is .Some(_) { tasks.push_linear(fork { server_keep_ytdlp_new(state, updater, background) }) }
         server_wait_for_signal(watcher)
@@ -1136,6 +1156,21 @@ priv fn server_stop(state: ServerState) needs { std.sys.Fs, std.sys.Clock, std.s
         JobSignal.release(move signal)
     }
     state.gate.stopping.notify_all()
+}
+
+/// Whether the program at `port` is a Pawket, by the page it gives.
+priv fn server_is_pawket(host: std.sys.IpAddr, port: u16) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let wait = std.os.Timespec { sec: 3, nsec: 0 }
+    let place = std.sys.SocketAddr.from_ip(host, port)
+    let fd = std.sys.Net.connect(place, .Some(wait)) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Net.send(fd, server_bytes("GET / HTTP/1.1\r\nHost: ${place.text()}\r\nConnection: close\r\n\r\n")) ?? return false
+    let got = std.bytes.Bytes.new()
+    let since = std.sys.Clock.now()
+    while got.len() < 1_048_576 && server_waited(since) < 3_000 {
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { break }
+    }
+    std.text.contains((move got).into_str_lossy(), "name=\"pawket-token\"")
 }
 
 priv fn server_open_browser(url: str, progress: Progress) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {

@@ -191,6 +191,16 @@ Requires `X-Pawket-Token`. The first says whether the phone link is on; the othe
 
 `link` is what the code on the page holds. `lasting` uses the computer's name, which stays the same when its address changes. `problem` says why there is no link, for example without a home network. The setting, the key and the port are kept in `phone.json` in the transfer folder, readable only by you.
 
+## GET /v1/always, POST /v1/always/{on|off}
+
+Requires `X-Pawket-Token`. Whether Pawket opens by itself when this person logs in, and whether it can on this computer:
+
+```json
+{"can":true,"on":false}
+```
+
+It can in the Mac app, and on Windows when `pawket-quiet.exe` is beside `pawket.exe`. `on` adds a login item, `~/Library/LaunchAgents/app.repoing.pawket.start.plist` or the value `Pawket` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and `off` removes it. Nothing else remembers it. While this and the phone link are both on, a computer that is plugged in doesn't go to sleep by itself. Turning the phone link off turns this off too. An app that macOS runs from a disk image or a passing place returns `cannot_start`.
+
 ## The phone link
 
 While it is on, a second listener answers on the computer's home network address, on the first free port from 3988 to 3997, and keeps that port. It never listens on a public address. Send the key (what follows `#k=`) as `X-Pawket-Token`. It is not the pairing code, and the pairing code doesn't work here. `Host` and `Origin` are checked as above.

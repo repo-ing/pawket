@@ -6,6 +6,9 @@ final class Launcher: NSObject, NSApplicationDelegate {
     let pipe = Pipe()
     var page: URL?
     var quitting = false
+    /// Opened by the Mac as someone logged in, to be ready for a phone. Then
+    /// nobody asked to see the page.
+    let isAtLogin = CommandLine.arguments.contains("--at-login")
     var pending = Data()
     /// Links that arrived before the engine was ready.
     var waiting: [String] = []
@@ -38,6 +41,8 @@ final class Launcher: NSObject, NSApplicationDelegate {
         engine.arguments = ["serve", "--port", "0", "--output", data.path]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = root.path + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        // So the page can offer to open this app at login.
+        env["PAWKET_APP"] = Bundle.main.bundlePath
         engine.environment = env
         engine.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -61,7 +66,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
                url.scheme == "http", url.host == "127.0.0.1", url.port != nil {
                 page = url
                 if waiting.isEmpty {
-                    NSWorkspace.shared.open(url)
+                    if !isAtLogin { NSWorkspace.shared.open(url) }
                 } else {
                     waiting.forEach(open)
                     waiting.removeAll()

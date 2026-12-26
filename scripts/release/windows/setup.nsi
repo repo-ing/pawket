@@ -20,9 +20,18 @@ Function LaunchPawket
   ExecShell "open" "$INSTDIR\Start Pawket.cmd"
 FunctionEnd
 
+; An open Pawket holds on to its own files, and it may have no window to close.
+; Only the one in this folder: others may be at work for something else.
+!macro StopPawket
+  nsExec::Exec `powershell -NoProfile -NonInteractive -Command "Get-Process pawket -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '*\Programs\Pawket\pawket.exe' } | Stop-Process -Force -PassThru | Wait-Process -Timeout 10"`
+  Pop $0
+!macroend
+
 Section
+  !insertmacro StopPawket
   SetOutPath "$INSTDIR"
   File "${STAGE}\pawket.exe"
+  File "${STAGE}\pawket-quiet.exe"
   File "${STAGE}\Start Pawket.cmd"
   File "${STAGE}\LICENSE"
   SetOutPath "$INSTDIR\media-tools"
@@ -37,6 +46,9 @@ Section
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro StopPawket
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Pawket"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Pawket"
   Delete "$SMPROGRAMS\Pawket.lnk"
   Delete "$INSTDIR\media-tools\ffmpeg.exe"
   Delete "$INSTDIR\media-tools\yt-dlp.exe"
@@ -48,6 +60,7 @@ Section "Uninstall"
   Delete "$INSTDIR\licenses\yt-dlp.txt"
   RMDir "$INSTDIR\licenses"
   Delete "$INSTDIR\pawket.exe"
+  Delete "$INSTDIR\pawket-quiet.exe"
   Delete "$INSTDIR\Start Pawket.cmd"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"

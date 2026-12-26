@@ -87,7 +87,7 @@ jobs:
           blood build --lto=full -o .blood/pawket
       - name: Build Pawket
         if: matrix.target == '' && matrix.engine == ''
-        run: cargo +stable build --release --locked -p pawket
+        run: cargo +stable build --release --locked -p pawket ${{ runner.os == 'Windows' && '-p pawket-quiet' || '' }}
       - name: Build Pawket as a static Linux program
         if: matrix.target != ''
         run: |
@@ -108,7 +108,7 @@ jobs:
         run: |
           case "${{ runner.os }}" in
             macOS) python scripts/release/mac_sign.py binary "${{ matrix.binary }}" ;;
-            Windows) python scripts/release/windows/sign.py "${{ matrix.binary }}" ;;
+            Windows) python scripts/release/windows/sign.py "${{ matrix.binary }}" target/release/pawket-quiet.exe ;;
           esac
       - name: Package and test the ZIP
         shell: bash
