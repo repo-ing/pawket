@@ -17,7 +17,7 @@ import sign
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("engine_zip", type=Path)
 parser.add_argument("output", type=Path)
-parser.add_argument("--sha256", default="0d9cdad7d37c66180648fcb391f4c32c29c52ac67a69153a4de48a2f2db2472b")
+parser.add_argument("--sha256", required=True)
 args = parser.parse_args()
 # Fail on a missing or partial signing setup before any downloads.
 signing = sign.from_env(os.environ)
@@ -27,7 +27,7 @@ with args.engine_zip.open("rb") as stream:
 with tempfile.TemporaryDirectory() as temp:
     stage = Path(temp)
     with ZipFile(args.engine_zip) as archive:
-        for name in ("pawket.exe", "LICENSE"):
+        for name in ("pawket.exe", "pawket-quiet.exe", "LICENSE"):
             (stage / name).write_bytes(archive.read("Pawket/" + name))
     tools = stage_tools("windows-x64", stage)
     shutil.copytree(HERE.parent / "licenses", stage / "licenses")
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as temp:
     prefix = "/" if os.name == "nt" else "-"
     defines = [prefix + "DSTAGE=" + str(stage), prefix + "DOUTPUT=" + str(args.output.resolve())]
     if signing:
-        sign.sign_files([stage / "pawket.exe", *tools], signing)
+        sign.sign_files([stage / "pawket.exe", stage / "pawket-quiet.exe", *tools], signing)
         # makensis writes the uninstaller inside the installer, so it signs it
         # through this hook. The wrapper keeps Python's path, which may hold
         # spaces, out of the command NSIS passes to cmd.

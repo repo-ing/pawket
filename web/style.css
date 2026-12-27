@@ -403,6 +403,10 @@ body.is-dropping .console { outline: 2px dashed var(--accent); outline-offset: 6
 .phone-status:empty { display: none; }
 .phone-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
 .phone .fine-print { color: var(--muted); font-size: 0.8125rem; }
+.always { margin-bottom: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; }
+.always[hidden] { display: none; }
+.always .pk-switch { min-height: 28px; color: var(--text); font-size: 0.9375rem; font-weight: 550; }
+.always p { margin-top: 6px; font-size: 0.8438rem; line-height: 1.5; }
 .one-tap strong { color: var(--text); font-weight: 550; }
 .one-tap-code { margin-top: 16px; }
 .one-tap-code input { display: block; width: 100%; margin-top: 6px; height: 2.75rem; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-2); font: inherit; font-size: 1rem; }

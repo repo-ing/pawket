@@ -1,0 +1,153 @@
+/// "Always ready": Pawket opens by itself when this computer starts, and the computer stays awake
+/// while it is plugged in, so a phone always finds it.
+///
+/// Off until someone turns it on, and offered only by the Mac app, which can open without getting
+/// in the way. What macOS was told is the setting, so nothing else can say something different.
+namespace pawket_blood
+
+priv const ALWAYS_LABEL: str = "app.repoing.pawket.start"
+/// How often to see whether the computer should stay awake.
+priv const ALWAYS_LOOK_NS: u64 = 1_000_000_000
+
+@derive(Eq)
+pub struct Always {
+    /// The app that started this. Empty when no app did.
+    priv app: str,
+    /// Where macOS looks for what to open when this person logs in.
+    priv file: str,
+}
+
+/// What the computer's own page shows.
+@derive(std.Json)
+pub struct AlwaysView { can: bool, on: bool }
+
+/// `app` is what PAWKET_APP says. Without it or a home folder there is nothing to offer.
+pub fn Always.new(app: str, home: str) -> Always {
+    if app.len == 0 || home.len == 0 { return Always { app: "", file: "" } }
+    Always { app: app.clone(), file: std.path.join(home, "Library/LaunchAgents/$ALWAYS_LABEL.plist") }
+}
+
+/// The app's program, as the file spells it.
+priv fn Always.program(a: Always) -> str {
+    let path = std.path.join(a.app, "Contents/MacOS/Pawket")
+    std.text.replace(std.text.replace(std.text.replace(path, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+}
+
+priv fn Always.text(a: Always) -> str {
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "\t<key>Label</key>",
+        "\t<string>$ALWAYS_LABEL</string>",
+        "\t<key>AssociatedBundleIdentifiers</key>",
+        "\t<string>app.repoing.pawket.launcher</string>",
+        "\t<key>ProgramArguments</key>",
+        "\t<array>",
+        "\t\t<string>${a.program()}</string>",
+        "\t\t<string>--at-login</string>",
+        "\t</array>",
+        "\t<key>RunAtLoad</key>",
+        "\t<true/>",
+        "\t<key>LimitLoadToSessionType</key>",
+        "\t<string>Aqua</string>",
+        "\t<key>ProcessType</key>",
+        "\t<string>Interactive</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn Always.can(a: Always) -> bool { a.app.len > 0 }
+
+pub fn Always.is_on(a: Always) -> bool needs { std.sys.Fs } {
+    if !a.can() { return false }
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(a.file)?) } catch { _ => return false }
+    std.text.contains(text, "<string>${a.program()}</string>")
+}
+
+/// macOS runs an app that was only just downloaded from a place that is gone after a restart, and a
+/// disk image is no place to stay either.
+priv fn Always.passes(a: Always) -> bool {
+    a.app.starts_with("/Volumes/") || std.text.contains(a.app, "/AppTranslocation/")
+}
+
+pub fn Always.turn_on(a: Always) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(a.file) ?? ".")?
+    server_write_private(a.file, server_bytes(a.text()))?
+}
+
+pub fn Always.turn_off(a: Always) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !a.can() { return }
+    try { std.sys.Fs.remove(a.file)? } catch { e => { if !(e.kind is .NotFound) { fail e } } }
+}
+
+pub fn always_view(state: ServerState) -> ServerReply needs { std.sys.Fs } {
+    ServerReply.json(std.json.encode(AlwaysView { can: state.always.can(), on: state.always.is_on() }))
+}
+
+pub fn always_set(state: ServerState, action: str) -> ServerReply needs { std.sys.Fs } fails { ServerRefusal } {
+    let always = state.always
+    if !always.can() || (action != "on" && action != "off") { return server_not_found() }
+    if action == "on" && always.passes() {
+        fail server_refuse(409, "cannot_start", "Move Pawket to your Applications folder first. Then open it again and turn this on.")
+    }
+    try { if action == "on" { always.turn_on()? } else { always.turn_off()? } } catch {
+        e => fail server_refuse(500, "storage_error", "Could not change how Pawket opens: ${e.kind.message()}")
+    }
+    always_view(state)
+}
+
+priv fn always_awake(state: ServerState) -> bool needs { std.sys.Fs } { state.phone.now().on && state.always.is_on() }
+
+/// Keeps the computer awake while phones should find it, until the server stops. `caffeinate -s`
+/// does so only while a Mac is plugged in, and with `-w` it never outlives Pawket. The screen may
+/// still go dark.
+pub fn always_keep(state: ServerState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !state.always.can() { return }
+    while !state.gate.stopping.wait_timeout(ALWAYS_LOOK_NS) {
+        if !always_awake(state) { continue }
+        let cmd = std.sys.command("/usr/bin/caffeinate")
+        cmd.args = ["-s", "-w", "${std.sys.Process.pid()}"]
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = std.sys.StdinMode.Null
+        let child = try { std.sys.spawn_io(cmd, options)? } catch { _ => continue }
+        while !state.gate.stopping.wait_timeout(ALWAYS_LOOK_NS) && always_awake(state) {
+            if (child.try_wait() ?? Option.None) is .Some(_) { break }
+        }
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "says what macOS reads and takes it back" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("pawket-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let always = Always.new("/Applications/Mum & Dad/Pawket.app", home.path())
+        assert always.can() && !always.is_on()
+        always.turn_off()?
+        always.turn_on()?
+        assert always.is_on()
+        assert !Always.new("/Applications/Pawket.app", home.path()).is_on()
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(always.file)?)
+        assert std.text.contains(text, "<string>/Applications/Mum &amp; Dad/Pawket.app/Contents/MacOS/Pawket</string>")
+        always.turn_off()?
+        assert !always.is_on()
+    }
+}
+
+test "an app that will be gone after a restart has to move first" {
+    for app in ["/Applications/Pawket.app", "/Users/me/Downloads/Pawket.app"] { std.test.assert_msg(!Always.new(app, "/Users/me").passes(), app) }
+    for app in ["/Volumes/Pawket/Pawket.app", "/private/var/folders/x/T/AppTranslocation/1-2/d/Pawket.app"] { std.test.assert_msg(Always.new(app, "/Users/me").passes(), app) }
+}
+
+test "without the app there is nothing to turn on" {
+    provide { std.sys.Host } {
+        assert !Always.new("", "/Users/me").can()
+        assert !Always.new("/Applications/Pawket.app", "").can()
+        assert !Always.new("", "/Users/me").is_on()
+    }
+}

@@ -261,7 +261,11 @@ priv fn phone_serve(state: ServerState, ip: std.sys.Ipv4Addr, move listener: Ser
 pub fn phone_set(state: ServerState, action: str) -> ServerReply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ServerRefusal } {
     match action {
         "on" => state.phone.change(true, false)?,
-        "off" => state.phone.change(false, false)?,
+        // Nor does Pawket have to open by itself for phones any more.
+        "off" => {
+            state.phone.change(false, false)?
+            try { state.always.turn_off()? } catch { e => fail server_refuse(500, "storage_error", "Could not save the phone setting: ${e.kind.message()}") }
+        },
         "forget" => state.phone.change(state.phone.now().on, true)?,
         _ => return server_not_found(),
     }

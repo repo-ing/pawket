@@ -1788,9 +1788,15 @@ async fn request_json(
     }
     // Plain GETs such as /health stay header-free; history needs pairing.
     if is_post
-        || ["/v1/history", "/v1/jobs", "/v1/folders", "/v1/phone"]
-            .iter()
-            .any(|private| path.starts_with(private))
+        || [
+            "/v1/history",
+            "/v1/jobs",
+            "/v1/folders",
+            "/v1/phone",
+            "/v1/always",
+        ]
+        .iter()
+        .any(|private| path.starts_with(private))
     {
         request
             .headers()

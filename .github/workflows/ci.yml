@@ -99,6 +99,8 @@ jobs:
         run: |
           (cd blood && blood build --lto=full -o .blood/pawket)
           python3 scripts/security/run.py --pawket blood/.blood/pawket
+      - name: Always ready for a phone
+        run: python3 scripts/tests/always_ready.py blood/.blood/pawket
 
   benchmark:
     name: Benchmark harness smoke test (offline)

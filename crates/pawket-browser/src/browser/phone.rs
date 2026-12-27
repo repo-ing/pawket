@@ -10,7 +10,7 @@ use crate::qr;
 use serde::Deserialize;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{HtmlDocument, HtmlElement};
+use web_sys::{HtmlDocument, HtmlElement, HtmlInputElement};
 
 const PANEL: &str = "phone";
 const CODE: &str = "phone-qr";
@@ -18,6 +18,8 @@ const SWITCH: &str = "phone-switch";
 const COPY: &str = "phone-copy";
 const FORGET: &str = "phone-forget";
 const NOTE: &str = "phone-status";
+const ALWAYS: &str = "always";
+const ALWAYS_SWITCH: &str = "always-switch";
 /// Where the phone remembers that it was given the shortcut.
 const SHORTCUT: &str = "pawket.shortcut.v1";
 const SVG: &str = "http://www.w3.org/2000/svg";
@@ -35,6 +37,14 @@ pub(super) struct Link {
     lasting: Option<String>,
     #[serde(default)]
     problem: Option<String>,
+}
+
+/// Whether Pawket opens by itself to be ready for phones, and whether it can
+/// on this computer.
+#[derive(Default, Deserialize)]
+struct Always {
+    can: bool,
+    on: bool,
 }
 
 // ---- on the computer
@@ -90,6 +100,13 @@ pub(super) fn bind(state: &Shared) -> Result<(), JsValue> {
             });
         }
     })?;
+    super::bind(ALWAYS_SWITCH, "change", {
+        let state = state.clone();
+        move |_| {
+            let state = state.clone();
+            spawn_local(async move { change_always(&state).await });
+        }
+    })?;
     // Another window, or the last time Pawket ran, may have turned it on.
     super::bind("more", "toggle", {
         let state = state.clone();
@@ -110,7 +127,57 @@ async fn look(state: &Shared) {
     let connection = state.borrow().connection.clone();
     if let Ok(value) = request_json(&connection, "/v1/phone", None, 8_000).await {
         show(state, serde_json::from_value(value).unwrap_or_default());
+        look_always(state).await;
     }
+}
+
+/// Only worth offering once a phone can use it.
+async fn look_always(state: &Shared) {
+    let (connection, on) = {
+        let state = state.borrow();
+        (state.connection.clone(), state.phone.on)
+    };
+    let always = match on {
+        true => request_json(&connection, "/v1/always", None, 8_000)
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        false => Always::default(),
+    };
+    show_always(&always);
+}
+
+fn show_always(always: &Always) {
+    hidden(ALWAYS, !always.can);
+    if let Ok(input) = always_switch() {
+        input.set_checked(always.on);
+        input.set_disabled(false);
+    }
+}
+
+fn always_switch() -> Result<HtmlInputElement, JsValue> {
+    Ok(element(ALWAYS_SWITCH)?.dyn_into()?)
+}
+
+async fn change_always(state: &Shared) {
+    let Ok(input) = always_switch() else {
+        return;
+    };
+    let wanted = input.checked();
+    input.set_disabled(true);
+    say("");
+    let connection = state.borrow().connection.clone();
+    let path = format!("/v1/always/{}", if wanted { "on" } else { "off" });
+    match request_json(&connection, &path, Some(serde_json::json!({})), 8_000).await {
+        Ok(value) => show_always(&serde_json::from_value(value).unwrap_or_default()),
+        Err(error) => {
+            input.set_checked(!wanted);
+            input.set_disabled(false);
+            say(&error.message);
+        }
+    }
+    let _ = input.focus();
 }
 
 async fn change(state: Shared, action: &str) {
@@ -132,6 +199,7 @@ async fn change(state: Shared, action: &str) {
             if action == "forget" {
                 say("New code. Phones need to scan it again.");
             }
+            look_always(&state).await;
         }
         Err(error) => say(&error.message),
     }

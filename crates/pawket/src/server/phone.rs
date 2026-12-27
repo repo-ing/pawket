@@ -132,6 +132,10 @@ impl PhoneLink {
         }
     }
 
+    pub fn is_on(&self) -> bool {
+        self.setting().on
+    }
+
     fn allows(&self, key: &str) -> bool {
         let setting = self.setting();
         setting.on && is_key(&setting.key) && same(key.as_bytes(), setting.key.as_bytes())
@@ -315,7 +319,11 @@ pub(super) async fn status(State(state): State<AppState>) -> Response {
 pub(super) async fn set(State(state): State<AppState>, Path(action): Path<String>) -> Response {
     let changed = match action.as_str() {
         "on" => state.phone.change(|setting| setting.on = true),
-        "off" => state.phone.change(|setting| setting.on = false),
+        // Nor does Pawket have to open by itself for phones any more.
+        "off" => state
+            .phone
+            .change(|setting| setting.on = false)
+            .and_then(|()| state.always.turn_off()),
         // Phones that scanned the old code can't use it any more.
         "forget" => state.phone.change(|setting| setting.key = new_key()),
         _ => {
@@ -333,7 +341,7 @@ pub(super) async fn set(State(state): State<AppState>, Path(action): Path<String
             format!("Could not save the phone setting: {error}"),
         );
     }
-    let on = state.phone.setting().on;
+    let on = state.phone.is_on();
     let mut place = state.phone.place.subscribe();
     let _ = tokio::time::timeout(PATIENCE, place.wait_for(|place| place.is_some() == on)).await;
     Json(state.phone.view()).into_response()
@@ -628,7 +636,7 @@ async fn fetch(
     Path(id): Path<String>,
     query: Result<Query<FileQuery>, QueryRejection>,
 ) -> Response {
-    let is_on = state.phone.setting().on;
+    let is_on = state.phone.is_on();
     let job = job_of(&state, PAGE, &id).or_else(|| job_of(&state, SHARE, &id));
     let Some(job) = job.filter(|_| is_on) else {
         return api_error(
