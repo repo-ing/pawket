@@ -26,11 +26,13 @@ def ff(*args):
                 "-threads", "2", *args)
 
 
-def fixtures():
+def fixtures(height):
+    width = height * 16 // 9
+    resolution = f"{width}x{height}"
     Path("en.srt").write_text("1\n00:00:00,150 --> 00:00:01,200\nStay still.\n\n"
                               "2\n00:00:02,200 --> 00:00:03,500\nNow move.\n")
     Path("es.srt").write_text("1\n00:00:00,100 --> 00:00:01,200\nEspera.\n")
-    ff("-f", "lavfi", "-i", "testsrc2=duration=4:size=320x180:rate=24",
+    ff("-f", "lavfi", "-i", f"testsrc2=duration=4:size={resolution}:rate=24",
        "-f", "lavfi", "-i", "sine=frequency=330:duration=4:sample_rate=48000",
        "-f", "lavfi", "-i", "sine=frequency=880:duration=4:sample_rate=48000",
        "-i", "en.srt", "-i", "es.srt", "-map", "0:v", "-map", "1:a", "-map", "2:a",
@@ -64,8 +66,8 @@ def fixtures():
         '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="ja",DEFAULT=YES,URI="ja.m3u8"\n'
         '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="en",DEFAULT=NO,URI="en.m3u8"\n'
         '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",LANGUAGE="en",URI="subs.m3u8"\n'
-        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,CODECS="unsupported",AUDIO="a",SUBTITLES="s"\nskip.m3u8\n'
-        '#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=320x180,CODECS="avc1.64000D,mp4a.40.2",AUDIO="a",SUBTITLES="s"\nvideo.m3u8\n')
+        f'#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION={2*width}x{2*height},CODECS="unsupported",AUDIO="a",SUBTITLES="s"\nskip.m3u8\n'
+        f'#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION={resolution},CODECS="avc1.64000D,mp4a.40.2",AUDIO="a",SUBTITLES="s"\nvideo.m3u8\n')
     ff("-i", "dual.mp4", "-map", "0:v", "-map", "0:a", "-c", "copy", "-f",
        "dash", "-seg_duration", "1", "-use_timeline", "1", "show.mpd")
     ff("-i", "en.srt", "captions.vtt")
@@ -77,7 +79,8 @@ def fixtures():
 
 
 class Driver:
-    def __init__(self, binary, fixture=False):
+    def __init__(self, binary, height, fixture=False):
+        self.height = height
         self.bin = binary
         self.prefix = 'loopback' if fixture else 'local'
         info = json.loads(call(binary, "--info"))
@@ -118,7 +121,7 @@ class Driver:
                                "-of", "json", movie))
         streams = meta["streams"]
         assert [s["codec_name"] for s in streams] == ["h264", "aac"], streams
-        assert streams[0]["height"] == 180 and int(streams[0]["nb_frames"]) == 96
+        assert streams[0]["height"] == self.height and int(streams[0]["nb_frames"]) == 96
         assert abs(float(meta["format"]["duration"]) - 4) < 0.2, meta
         if opts.get("audio"):
             data = ff("-i", movie, "-map", "0:a", "-ar", "8000", "-ac", "1", "-f", "s16le", "-")
@@ -158,6 +161,9 @@ def local(d, rounds):
         d.request(url, error="blocked")
     d.request("https://example.com/file.mp4", action="acquire", out=str(Path.cwd()), error="changed")
     d.request(direct, revision="0" * 64, error="changed")
+    same = str(Path("invalid-out").absolute())
+    d.request(direct, action="acquire", out=same, cache=same, error="invalid")
+    assert not Path(same).exists()
     d.save(direct, error="integrity", expectedSha256="0" * 64, cache="bad")
     d.save(direct, error="selection", audio="de")
     d.save(direct, error="selection", subtitle="de")
@@ -187,6 +193,10 @@ def local(d, rounds):
     Path("locked.mp4").write_bytes(b"\x00\x00\x00\x08pssh")
     for suffix in ("mp4", "mpd", "m3u8"):
         d.request(Path("locked." + suffix).resolve(), error="protected")
+    # A playable fragment alone is insufficient when the manifest promises more.
+    short = Path("short.m3u8").resolve()
+    short.write_text("#EXTM3U\n#EXTINF:4,\ntransport0.ts\n#EXT-X-ENDLIST\n")
+    d.save(short, error="integrity")
     Path("child").mkdir()
     Path("child/link.ts").symlink_to(Path("transport0.ts").resolve())
     for link in ("../transport0.ts", "link.ts", "https://example.com/file.ts"):
@@ -200,6 +210,7 @@ def main():
     p.add_argument("--binary", type=Path, default=ROOT / "target/release/pawket-episode")
     p.add_argument("--fixture-binary", type=Path)
     p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--hd", action="store_true", help="generate and verify full 1920x1080 frames")
     args = p.parse_args()
     assert 1 <= args.rounds <= 10
     binary = args.binary.resolve()
@@ -207,17 +218,18 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="pawket-episode-check-") as td:
         os.chdir(Path(td).resolve())
-        fixtures()
-        d = Driver(binary)
+        height = 1080 if args.hd else 180
+        fixtures(height)
+        d = Driver(binary, height)
         local(d, args.rounds)
         if bench:
             from episode_loopback import verify
-            net = Driver(bench, fixture=True)
+            net = Driver(bench, height, fixture=True)
             verify(net)
             d.checks += net.checks
         for name, rows in d.stats.items():
             print(name, "median ms", statistics.median(r["elapsedMs"] for r in rows))
-        print("PASS", d.checks, "requests", platform.machine(), platform.system(),
+        print("PASS", d.checks, "requests", f"{height}p", platform.machine(), platform.system(),
               f"{time.monotonic()-started:.2f}s")
 
 

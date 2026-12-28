@@ -23,6 +23,7 @@ def loopback():
     data["/file.m3u8"] = b"#EXTM3U\n#EXTINF:2,\nfile:///tmp/x.ts\n#EXT-X-ENDLIST\n"
     data["/blocked.m3u8"] = b"#EXTM3U\n#EXTINF:2,\nhttps://127.0.0.1/segment.ts\n#EXT-X-ENDLIST\n"
     data["/page.mp4"] = b"<html>no offer</html>"
+    data["/masked.mp4"] = b"\x00\x00\x00\x08pssh" + bytes(512)
     etags = {name: '"' + sha256(body).hexdigest() + '"' for name, body in data.items()}
 
     class Handler(BaseHTTPRequestHandler):
@@ -115,6 +116,8 @@ def verify(d):
                             ("page.mp4", "offer_required")]:
             d.request(base + name, error=error)
         assert not any(path.endswith(("secret", "segment.ts", "absent.mpd")) for path, _, _ in handler.calls)
+        d.save(base + "masked.mp4", cache="rejected", error="protected")
+        assert not list(Path("rejected").rglob("*.part*"))
         file_offer = d.request(base + "dual.mp4")
         assert file_offer["provider"] == "anime.nexus" and file_offer["deferred"]
         movie = d.save(base + "dual.mp4", revision=file_offer["revision"], audio="en", subtitle="es")
