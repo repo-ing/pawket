@@ -3,11 +3,7 @@
 
 use super::transfer::Materialized;
 use super::*;
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    process::Stdio,
-};
+use std::{fs::File, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 
 const PIXELS: u64 = 33_554_432;
@@ -30,6 +26,7 @@ struct Stream {
     #[serde(default)]
     codec_name: String,
     codec_tag_string: Option<String>,
+    duration: Option<String>,
     pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -122,59 +119,6 @@ fn demux(path: &Path) -> Result<&'static str> {
     })
 }
 
-/// Reject CENC markers before decoding. Skip media payloads so a coincidental
-/// byte pattern in compressed picture data is never a protection decision.
-fn check_atoms(file: &mut File, size: u64) -> Result<()> {
-    let mut offset = 0;
-    let mut remaining = 64 * 1024 * 1024u64;
-    let mut count = 0usize;
-    while offset < size {
-        file.seek(SeekFrom::Start(offset))?;
-        let mut header = [0u8; 8];
-        file.read_exact(&mut header)
-            .map_err(|_| Error::Unsupported)?;
-        let kind = &header[4..];
-        let (len, h) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
-            0 => (size - offset, 8),
-            1 => {
-                let mut n = [0u8; 8];
-                file.read_exact(&mut n).map_err(|_| Error::Unsupported)?;
-                (u64::from_be_bytes(n), 16)
-            }
-            n => (n as u64, 8),
-        };
-        count += 1;
-        if len < h || len > size - offset {
-            return Err(Error::Unsupported);
-        }
-        if count > 65_536 {
-            return Err(Error::Limit);
-        }
-        if matches!(kind, b"pssh" | b"senc" | b"encv" | b"enca" | b"tenc") {
-            return Err(Error::Protected);
-        }
-        if matches!(kind, b"moov" | b"moof") {
-            let bytes = len - h;
-            remaining = remaining.checked_sub(bytes).ok_or(Error::Limit)?;
-            let mut data = vec![0; bytes as usize];
-            file.read_exact(&mut data)?;
-            for (i, p) in data.windows(8).enumerate() {
-                if matches!(
-                    &p[4..],
-                    b"pssh" | b"encv" | b"enca" | b"tenc" | b"senc" | b"drms" | b"drmi"
-                ) {
-                    let n = u32::from_be_bytes(p[..4].try_into().unwrap()) as usize;
-                    if n == 0 || n == 1 || n >= 8 && n <= data.len() - i {
-                        return Err(Error::Protected);
-                    }
-                }
-            }
-        }
-        offset += len;
-    }
-    Ok(())
-}
-
 fn guard(path: &Path) -> Result<()> {
     let mut file = File::open(path)?;
     let m = file.metadata()?;
@@ -185,19 +129,9 @@ fn guard(path: &Path) -> Result<()> {
         return Err(Error::Limit);
     }
     match demux(path)? {
-        "mov" => check_atoms(&mut file, m.len())?,
-        "mpegts" => {
-            let mut b = Vec::new();
-            file.take(1024 * 1024).read_to_end(&mut b)?;
-            if b.first() == Some(&0x47)
-                && b.as_chunks::<188>()
-                    .0
-                    .iter()
-                    .any(|packet| packet[0] == 0x47 && packet[3] & 0xc0 != 0)
-            {
-                return Err(Error::Protected);
-            }
-        }
+        "mov" => protection::check_atoms(&mut file, m.len())?,
+        "matroska" => protection::check_matroska(&mut file, m.len())?,
+        "mpegts" => protection::check_transport(&mut file, m.len())?,
         "webvtt" | "srt" if m.len() > crate::captions::MAX_CAPTION_BYTES => {
             return Err(Error::Limit)
         }
@@ -273,7 +207,7 @@ async fn probe(path: &Path) -> Result<Probe> {
         .await
         .map_err(|_| Error::Storage)??;
     let mut c = command("ffprobe");
-    c.args(["-show_entries","stream=index,codec_name,codec_type,codec_tag_string,pix_fmt,width,height:stream_tags=language:stream_disposition=attached_pic,default:format=duration","-of","json"]);
+    c.args(["-show_entries","stream=index,codec_name,codec_type,codec_tag_string,duration,pix_fmt,width,height:stream_tags=language:stream_disposition=attached_pic,default:format=duration","-of","json"]);
     input(&mut c, path, false)?;
     let mut proc = c.stdout(Stdio::piped()).spawn().map_err(|_| Error::Codec)?;
     let mut bytes = Vec::new();
@@ -449,7 +383,7 @@ pub(super) async fn normalize(
                 "-map",
                 &format!("{}:{}", usize::from(sound.is_some()), a.index),
             ]);
-            if audio_copy && i == 0 {
+            if audio_copy {
                 c.args(["-c:a", "copy"]);
                 stats.audio_mode = "copy".into()
             } else {
@@ -499,9 +433,22 @@ pub(super) async fn normalize(
 
 /// Force the complete result through a decoder. Hashing alone proves repeatability,
 /// not whether a segment assembled into a valid movie.
-pub(super) async fn verify(path: &Path) -> Result<u64> {
+pub(super) async fn verify(path: &Path, expected_seconds: Option<f64>) -> Result<u64> {
     let out = probe(path).await?;
-    if !out.video(None)?.editable()
+    let video = out.video(None)?;
+    if let Some(expected) = expected_seconds {
+        let actual = video
+            .duration
+            .as_ref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| out.seconds())
+            .ok_or(Error::Integrity)?;
+        // Segment clocks are rounded. A valid but truncated presentation must fail.
+        if !actual.is_finite() || (actual - expected).abs() > 0.25 + 0.001 * expected {
+            return Err(Error::Integrity);
+        }
+    }
+    if !video.editable()
         || out.seconds().is_none()
         || out
             .streams

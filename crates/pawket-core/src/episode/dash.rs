@@ -301,7 +301,7 @@ impl<'a> Choice<'a> {
                     return Err(Error::Limit);
                 }
                 for i in 0..count {
-                    segment(i * d, d)?
+                    segment(i * d, d.min(ticks - i * d))?
                 }
             }
         } else {

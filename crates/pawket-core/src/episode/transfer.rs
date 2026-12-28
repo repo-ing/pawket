@@ -101,10 +101,16 @@ struct Batch<'a> {
 }
 
 impl Batch<'_> {
-    async fn part(&self, index: usize, piece: &Piece, initial: Option<Fetched>) -> Result<Item> {
+    async fn part(
+        &self,
+        index: usize,
+        piece: &Piece,
+        initial: Option<Fetched>,
+        single: Option<&'static str>,
+    ) -> Result<Item> {
         let _active = self.meter.enter();
         let size = range_length(piece.range)?;
-        let slot = self.cache.slot(piece, index, self.role);
+        let slot = self.cache.slot(piece, index, self.role, single);
         let cached = slot.load().await?;
         let text = self.role == Role::Subtitle;
         let (path, record) = if !self.src.remote() {
@@ -130,11 +136,11 @@ impl Batch<'_> {
                 file.seek(SeekFrom::Start(a)).await?;
             }
             let (mut dst, path) = storage::create_temporary(&self.cache.dir).await?;
-            let mut limited = file.take(bytes);
-            if tokio::io::copy(&mut limited, &mut dst).await? != bytes {
+            let mut limited = tokio::io::BufReader::with_capacity(256 * 1024, file.take(bytes));
+            if tokio::io::copy_buf(&mut limited, &mut dst).await? != bytes {
                 return Err(Error::Integrity);
             }
-            if stamp(&limited.into_inner().metadata().await?) != id {
+            if stamp(&limited.into_inner().into_inner().metadata().await?) != id {
                 return Err(Error::Changed);
             }
             dst.sync_all().await?;
@@ -246,9 +252,9 @@ impl Batch<'_> {
                 },
             )
         };
-        slot.store(path, &record)?;
+        let path = self.cache.store(slot, path, &record)?;
         Ok(Item {
-            path: slot.data,
+            path,
             record,
             hit: false,
         })
@@ -367,12 +373,13 @@ async fn materialize_track(
             return Err(Error::Unsupported);
         }
     }
+    let single = (track.pieces.len() == 1).then_some(suffix);
     let items: Vec<Item> = stream::iter(
         track
             .pieces
             .iter()
             .enumerate()
-            .map(|(i, p)| batch.part(i, p, initial.take())),
+            .map(|(i, p)| batch.part(i, p, initial.take(), single)),
     )
     .buffered(PLAN.parallel)
     .try_collect()
@@ -399,14 +406,21 @@ async fn materialize_track(
             stats.transferred_bytes += item.record.bytes
         }
     }
-    let path = work.join(format!("{:?}.{suffix}", track.role));
-    if suffix == "vtt" && items.len() > 1 {
-        join_text(&items, &path).await?;
+    let path = if single.is_some() {
+        items[0].path.clone()
     } else {
+        work.join(format!("{:?}.{suffix}", track.role))
+    };
+    if single.is_none() && suffix == "vtt" {
+        join_text(&items, &path).await?;
+    } else if single.is_none() {
         let mut dst = tokio::fs::File::create_new(&path).await?;
         for item in &items {
-            let mut input = tokio::fs::File::open(&item.path).await?;
-            if tokio::io::copy(&mut input, &mut dst).await? != item.record.bytes {
+            let mut input = tokio::io::BufReader::with_capacity(
+                256 * 1024,
+                tokio::fs::File::open(&item.path).await?,
+            );
+            if tokio::io::copy_buf(&mut input, &mut dst).await? != item.record.bytes {
                 return Err(Error::Integrity);
             }
         }

@@ -100,6 +100,7 @@ pub(super) async fn hash_file(path: &Path) -> Result<String> {
 
 pub(super) struct Cache {
     _lock: Locked,
+    written: std::sync::Mutex<Vec<Slot>>,
     pub dir: PathBuf,
     pub interrupted: bool,
     pub revision: String,
@@ -145,19 +146,49 @@ impl Cache {
         }
         Ok(Self {
             _lock: lock,
+            written: std::sync::Mutex::new(Vec::new()),
             dir,
             interrupted,
             revision: revision.to_owned(),
         })
     }
+    pub fn store(&self, slot: Slot, path: TempPath, record: &Record) -> Result<PathBuf> {
+        slot.store(path, record)?;
+        let data = slot.data.clone();
+        self.written.lock().map_err(|_| Error::Storage)?.push(slot);
+        Ok(data)
+    }
+    /// A manifest can omit a container's protection declaration. If a probe
+    /// discovers one, roll back the new objects recorded by this job alone.
+    pub fn checked<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(Error::Protected)) {
+            for slot in self.written.lock().map_err(|_| Error::Storage)?.drain(..) {
+                fs::remove_file(slot.data)?;
+                fs::remove_file(slot.meta)?;
+            }
+            self.completed()?;
+        }
+        result
+    }
     pub fn completed(&self) -> Result<()> {
         fs::remove_file(self.dir.join("active"))?;
         Ok(())
     }
-    pub fn slot(&self, piece: &Piece, index: usize, role: Role) -> Slot {
+    pub fn slot(
+        &self,
+        piece: &Piece,
+        index: usize,
+        role: Role,
+        single: Option<&'static str>,
+    ) -> Slot {
         let key = digest(format!("{role:?}:{index}:{}:{:?}", piece.url, piece.range));
         Slot {
-            data: self.dir.join(format!("{key}.part")),
+            // A single object is already a complete demuxer input. Keep a
+            // closed, application-defined extension and avoid a second copy.
+            data: self.dir.join(match single {
+                Some(ext) => format!(".{key}.part.{ext}"),
+                None => format!("{key}.part"),
+            }),
             meta: self.dir.join(format!("{key}.json")),
         }
     }
@@ -200,7 +231,7 @@ impl Slot {
         }
         Ok(Some(r))
     }
-    pub fn store(&self, path: TempPath, record: &Record) -> Result<()> {
+    fn store(&self, path: TempPath, record: &Record) -> Result<()> {
         let mut meta = NamedTempFile::new_in(self.meta.parent().ok_or(Error::Storage)?)?;
         meta.write_all(&serde_json::to_vec(record).map_err(|_| Error::Storage)?)?;
         meta.as_file().sync_all()?;

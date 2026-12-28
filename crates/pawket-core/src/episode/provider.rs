@@ -49,9 +49,10 @@ impl Adapter for Nexus {
         if u.host_str() != Some("anime.nexus") {
             return Err(Error::Blocked);
         }
+        let path = u.path().to_ascii_lowercase();
         if ["/watch/", "/series/", "/login/", "/account/"]
             .iter()
-            .any(|prefix| u.path().starts_with(prefix))
+            .any(|prefix| path.starts_with(prefix))
         {
             return Err(Error::Offer);
         }
@@ -189,9 +190,11 @@ impl Source {
             StatusCode::OK if range.is_none() => (),
             StatusCode::OK => return Err(Error::RangeIgnored),
             StatusCode::PARTIAL_CONTENT if range.is_some() => (),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-                return Err(Error::Restricted)
-            }
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::PAYMENT_REQUIRED
+            | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => return Err(Error::Restricted),
             status if status.is_redirection() => return Err(Error::Blocked),
             status if status.is_success() => return Err(Error::Integrity),
             _ => return Err(Error::Network),

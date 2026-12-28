@@ -7,6 +7,7 @@ mod cache;
 mod dash;
 mod hls;
 mod media;
+mod protection;
 mod provider;
 mod transfer;
 
@@ -350,6 +351,10 @@ async fn execute(q: Request) -> Result<Receipt> {
             .any(|s| s.as_deref().is_some_and(|h| !hex(h)))
         || q.height.is_some_and(|v| v == 0 || v > 8192)
         || (q.action == Action::Acquire) != q.out.is_some()
+        || q.out
+            .as_ref()
+            .zip(q.cache.as_ref())
+            .is_some_and(|(out, cache)| cache.starts_with(out))
         || q.action == Action::Inspect && (q.cache.is_some() || q.expected_sha256.is_some())
     {
         return Err(Error::Invalid);
@@ -426,14 +431,18 @@ async fn execute(q: Request) -> Result<Receipt> {
     let movie = work.path().join("movie.mp4");
     let side = work.path().join("subtitles.vtt");
     if receipt.deferred {
-        receipt.tracks = media::inspect(&files[0].file).await?;
+        receipt.tracks = cache.checked(media::inspect(&files[0].file).await)?;
         receipt.tracks.tidy();
         receipt.deferred = false;
     }
-    media::normalize(&files, &q, &movie, &side, &mut stats).await?;
+    cache.checked(media::normalize(&files, &q, &movie, &side, &mut stats).await)?;
     stats.conversion_ms = millis(t);
     let t = Instant::now();
-    let bytes = media::verify(&movie).await?;
+    let expected_seconds = plan
+        .streams
+        .first()
+        .map(|t| t.pieces.iter().map(|s| s.seconds).sum::<f64>());
+    let bytes = media::verify(&movie, expected_seconds).await?;
     let sha = cache::hash_file(&movie).await?;
     if q.expected_sha256.as_ref().is_some_and(|s| s != &sha) {
         return Err(Error::Integrity);

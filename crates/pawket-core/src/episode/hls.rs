@@ -11,8 +11,10 @@ fn validate(text: &str) -> Result<()> {
         return Err(Error::Unsupported);
     }
     let mut maps = 0;
+    let mut resources = 0;
     for (i, line) in text.lines().map(str::trim).enumerate() {
-        if i > MAX_SEGMENTS * 6 {
+        resources += usize::from(!line.is_empty() && !line.starts_with('#'));
+        if i > MAX_SEGMENTS * 6 || resources > MAX_SEGMENTS {
             return Err(Error::Limit);
         }
         if line.starts_with("#EXT-X-MAP:") {
