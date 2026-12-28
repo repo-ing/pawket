@@ -148,12 +148,24 @@ pub struct Request {
     pub expected_sha256: Option<String>,
 }
 
+/// Original container stream numbering, never an ordinal within a language.
+#[derive(Debug, Serialize)]
+pub struct EmbeddedTrack {
+    pub index: u32,
+    pub kind: &'static str,
+    pub language: String,
+    pub codec: String,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Tracks {
     pub audio: Vec<String>,
     pub subtitles: Vec<String>,
     pub heights: Vec<u32>,
     pub codecs: Vec<String>,
+    /// Local files only. Keep ffprobe order and duplicate languages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded: Vec<EmbeddedTrack>,
 }
 impl Tracks {
     fn tidy(&mut self) {
@@ -294,8 +306,28 @@ fn hex(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
+// Reserve the stream prefix so malformed selectors cannot fall back to a
+// language match. FFmpeg is capped at 128 streams, indexed from zero.
+fn stream_index(value: Option<&str>) -> Result<Option<u32>> {
+    let Some(value) = value else { return Ok(None) };
+    if !is_plain_language(value) {
+        return Err(Error::Invalid);
+    }
+    if !value
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("stream"))
+    {
+        return Ok(None);
+    }
+    let suffix = value.strip_prefix("stream-").ok_or(Error::Invalid)?;
+    let index = suffix.parse::<u32>().map_err(|_| Error::Invalid)?;
+    if index >= 128 || (suffix.len() > 1 && suffix.starts_with('0')) {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(index))
+}
 fn language(raw: Option<&str>) -> String {
-    raw.filter(|s| is_plain_language(s))
+    raw.filter(|s| stream_index(Some(s)) == Ok(None))
         .unwrap_or("und")
         .to_ascii_lowercase()
 }
@@ -372,12 +404,11 @@ async fn execute(q: Request) -> Result<Receipt> {
     if !q.authorized {
         return Err(Error::Permission);
     }
-    if [&q.audio, &q.subtitle]
+    let audio_index = stream_index(q.audio.as_deref())?;
+    let subtitle_index = stream_index(q.subtitle.as_deref())?;
+    if [&q.expected_sha256, &q.revision]
         .iter()
-        .any(|s| s.as_deref().is_some_and(|l| !is_plain_language(l)))
-        || [&q.expected_sha256, &q.revision]
-            .iter()
-            .any(|s| s.as_deref().is_some_and(|h| !hex(h)))
+        .any(|s| s.as_deref().is_some_and(|h| !hex(h)))
         || q.height.is_some_and(|v| v == 0 || v > 8192)
         || (q.action == Action::Acquire) != q.out.is_some()
         || q.out
@@ -389,6 +420,11 @@ async fn execute(q: Request) -> Result<Receipt> {
         return Err(Error::Invalid);
     }
     let src = Source::open(&q.source)?;
+    if (audio_index.is_some() || subtitle_index.is_some())
+        && (src.remote() || src.kind()? != "file")
+    {
+        return Err(Error::Selection);
+    }
     if src.remote() && q.action == Action::Acquire && q.revision.is_none() {
         return Err(Error::Changed);
     }
@@ -407,7 +443,7 @@ async fn execute(q: Request) -> Result<Receipt> {
                 if path.metadata()?.len() > MAX_BYTES {
                     return Err(Error::Limit);
                 }
-                p.tracks = media::inspect(&path).await?;
+                p.tracks = media::inspect(&path, Some(&q)).await?;
                 version(&src.url, cache::hash_file(&path).await?.as_bytes())
             };
             (rev, p)
@@ -468,7 +504,7 @@ async fn execute(q: Request) -> Result<Receipt> {
     let movie = work.path().join("movie.mp4");
     let side = work.path().join("subtitles.vtt");
     if receipt.deferred {
-        receipt.tracks = cache.checked(media::inspect(&files[0].file).await)?;
+        receipt.tracks = cache.checked(media::inspect(&files[0].file, None).await)?;
         receipt.tracks.tidy();
         receipt.deferred = false;
     }

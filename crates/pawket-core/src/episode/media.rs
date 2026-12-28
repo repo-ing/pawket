@@ -76,12 +76,25 @@ impl Probe {
             .max_by_key(|s| (s.height, s.editable(), s.disposition.default))
             .ok_or(Error::Selection)
     }
+    fn numbered_stream(&self, kind: &str, index: u32) -> Result<&Stream> {
+        self.streams
+            .iter()
+            .find(|s| s.index == index)
+            .filter(|s| s.codec_type == kind && s.disposition.attached_pic == 0)
+            .ok_or(Error::Selection)
+    }
     fn stream(
         &self,
         kind: &str,
         requested: Option<&str>,
         declared: Option<&str>,
     ) -> Result<Option<&Stream>> {
+        if let Some(index) = stream_index(requested)? {
+            if declared.is_some() {
+                return Err(Error::Selection);
+            }
+            return self.numbered_stream(kind, index).map(Some);
+        }
         let declared = declared.filter(|tag| *tag != "und");
         let wanted = requested.or(declared);
         let matches = |s: &Stream| {
@@ -97,7 +110,7 @@ impl Probe {
         let best = self
             .streams
             .iter()
-            .filter(|s| s.codec_type == kind && matches(s))
+            .filter(|s| s.codec_type == kind && s.disposition.attached_pic == 0 && matches(s))
             .max_by_key(|s| {
                 (
                     wanted.is_some_and(|tag| tag.eq_ignore_ascii_case(&s.lang())),
@@ -240,7 +253,12 @@ async fn probe(path: &Path) -> Result<Probe> {
     if probe.streams.len() > 128 || probe.seconds().is_some_and(|n| n > MAX_SECONDS + 1.) {
         return Err(Error::Limit);
     }
+    let mut seen = [false; 128];
     for stream in &probe.streams {
+        let slot = seen.get_mut(stream.index as usize).ok_or(Error::Limit)?;
+        if std::mem::replace(slot, true) {
+            return Err(Error::Codec);
+        }
         if matches!(
             stream.codec_tag_string.as_deref(),
             Some("encv" | "enca" | "drms" | "drmi")
@@ -255,21 +273,53 @@ async fn probe(path: &Path) -> Result<Probe> {
     Ok(probe)
 }
 
-pub(super) async fn inspect(path: &Path) -> Result<Tracks> {
-    let p = probe(path).await?;
-    p.video(None)?;
+pub(super) async fn inspect(path: &Path, local: Option<&Request>) -> Result<Tracks> {
+    tracks(&probe(path).await?, local)
+}
+
+fn tracks(probe: &Probe, local: Option<&Request>) -> Result<Tracks> {
+    probe.video(None)?;
+    if let Some(q) = local {
+        for (kind, wanted) in [("audio", &q.audio), ("subtitle", &q.subtitle)] {
+            if let Some(index) = stream_index(wanted.as_deref())? {
+                probe.numbered_stream(kind, index)?;
+            }
+        }
+    }
     let mut tracks = Tracks::default();
-    for s in p.streams {
+    for s in &probe.streams {
         if s.disposition.attached_pic != 0 {
             continue;
         }
-        match s.codec_type.as_str() {
-            "video" => tracks.heights.extend(s.height),
-            "audio" => tracks.audio.push(s.lang()),
-            "subtitle" => tracks.subtitles.push(s.lang()),
+        let kind = match s.codec_type.as_str() {
+            "video" => {
+                tracks.heights.extend(s.height);
+                tracks.codecs(&s.codec_name);
+                continue;
+            }
+            "audio" => "audio",
+            "subtitle" => "subtitle",
             _ => continue,
+        };
+        let language = s.lang();
+        if kind == "audio" {
+            tracks.audio.push(language.clone());
+        } else {
+            tracks.subtitles.push(language.clone());
         }
         tracks.codecs(&s.codec_name);
+        if local.is_some() {
+            tracks.embedded.push(EmbeddedTrack {
+                index: s.index,
+                kind,
+                language,
+                codec: if is_plain_language(&s.codec_name) {
+                    s.codec_name.to_ascii_lowercase()
+                } else {
+                    "unknown".into()
+                },
+            });
+        }
     }
     Ok(tracks)
 }
@@ -507,4 +557,167 @@ pub(super) async fn verify(path: &Path, tracks: &[Track]) -> Result<u64> {
     ]);
     execute(c).await?;
     Ok(path.metadata()?.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request() -> Request {
+        serde_json::from_value(json!({"action":"inspect","source":"fixture","authorized":true}))
+            .unwrap()
+    }
+
+    fn fixture() -> Probe {
+        let mut streams = vec![
+            json!({"index":0,"codec_type":"video","codec_name":"h264","height":720}),
+            json!({"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"JPN","title":"ignored"}}),
+        ];
+        for index in 2..=18 {
+            streams.push(
+                json!({"index":index,"codec_type":"subtitle","codec_name":"mov_text",
+                "tags":{"language":"und","handler_name":"ignored","title":"ignored"}}),
+            );
+        }
+        streams.extend([
+            json!({"index":19,"codec_type":"audio","codec_name":"opus","tags":{"language":"eng"},"disposition":{"default":1}}),
+            json!({"index":20,"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":1}}),
+            json!({"index":21,"codec_type":"video","height":4096,"codec_name":"h264","disposition":{"attached_pic":1}}),
+            json!({"index":22,"codec_type":"data","codec_name":"bin_data"}),
+        ]);
+        serde_json::from_value(json!({"streams":streams,"format":{"duration":"1.0"}})).unwrap()
+    }
+
+    #[test]
+    fn embedded_metadata_preserves_every_untagged_stream_and_only_the_declared_fields() {
+        let mut p = fixture();
+        // ffprobe order and the absolute stream index are independent.
+        p.streams.swap(2, 18);
+        let mut local = tracks(&p, Some(&request())).unwrap();
+        local.tidy();
+        assert_eq!(local.audio, ["eng", "jpn"]);
+        assert_eq!(local.subtitles, ["und"]);
+        assert_eq!(local.heights, [720]);
+        assert_eq!(local.embedded.len(), 19);
+        assert_eq!(
+            serde_json::to_value(&local.embedded[0]).unwrap(),
+            json!({"index":1,"kind":"audio","language":"jpn","codec":"aac"})
+        );
+        for (track, stream) in local.embedded[1..18].iter().zip(&p.streams[2..=18]) {
+            assert_eq!(
+                serde_json::to_value(track).unwrap(),
+                json!({"index":stream.index,"kind":"subtitle","language":"und","codec":"mov_text"})
+            );
+        }
+        let mut remote = tracks(&p, None).unwrap();
+        remote.tidy();
+        assert_eq!(remote.audio, local.audio);
+        assert_eq!(remote.subtitles, local.subtitles);
+        assert!(serde_json::to_value(remote)
+            .unwrap()
+            .get("embedded")
+            .is_none());
+    }
+
+    #[test]
+    fn exact_index_wins_over_defaults_and_retains_the_real_language() {
+        let mut p = fixture();
+        p.streams.swap(1, 19);
+        let mut q = request();
+        q.audio = Some("stream-1".into());
+        q.subtitle = Some("stream-18".into());
+        assert!(tracks(&p, Some(&q)).is_ok());
+        let audio = |key| p.stream("audio", key, None).unwrap().unwrap();
+        assert_eq!(audio(None).index, 19);
+        assert_eq!(audio(Some("ja")).index, 1);
+        let selected = audio(q.audio.as_deref());
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.lang(), "jpn");
+        assert_eq!(
+            p.stream("subtitle", q.subtitle.as_deref(), None)
+                .unwrap()
+                .unwrap()
+                .index,
+            18
+        );
+        assert!(matches!(
+            p.stream("audio", q.audio.as_deref(), Some("eng")),
+            Err(Error::Selection)
+        ));
+    }
+
+    #[test]
+    fn reject_missing_attached_or_wrong_kind_even_when_another_track_is_available() {
+        let p = fixture();
+        for (kind, index) in [
+            ("subtitle", 0),
+            ("subtitle", 1),
+            ("audio", 2),
+            ("audio", 20),
+            ("audio", 21),
+            ("audio", 22),
+            ("subtitle", 127),
+        ] {
+            let select = format!("stream-{index}");
+            let mut q = request();
+            if kind == "audio" {
+                q.audio = Some(select.clone());
+            } else {
+                q.subtitle = Some(select.clone());
+            }
+            assert!(matches!(tracks(&p, Some(&q)), Err(Error::Selection)));
+            assert!(matches!(
+                p.stream(kind, Some(&select), None),
+                Err(Error::Selection)
+            ));
+        }
+    }
+
+    #[test]
+    fn ids_are_canonical_bounded_and_never_treated_as_a_language() {
+        assert_eq!(stream_index(Some("stream-0")), Ok(Some(0)));
+        assert_eq!(stream_index(Some("stream-127")), Ok(Some(127)));
+        assert_eq!(stream_index(Some("pt-BR")), Ok(None));
+        assert_eq!(language(Some("stream-2")), "und");
+        for malformed in [
+            "stream",
+            "stream2",
+            "STREAM-2",
+            "stream_2",
+            "stream-",
+            "stream--1",
+            "stream-+2",
+            "stream-02",
+            "stream-128",
+            "stream-2x",
+            "stream-2:0",
+            "stream-99999999999",
+        ] {
+            assert_eq!(
+                stream_index(Some(malformed)),
+                Err(Error::Invalid),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_stream_ids_before_fetching_https_or_expanding_any_playlist() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["empty.m3u8", "empty.mpd"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, b"").unwrap();
+            let mut q = request();
+            q.source = file.to_string_lossy().into_owned();
+            q.audio = Some("stream-1".into());
+            assert!(matches!(run(q).await, Err(Error::Selection)));
+        }
+        for name in ["movie.mp4", "master.m3u8", "show.mpd"] {
+            let mut q = request();
+            q.source = format!("https://example.org/{name}");
+            q.subtitle = Some("stream-2".into());
+            assert!(matches!(run(q).await, Err(Error::Selection)));
+        }
+    }
 }
