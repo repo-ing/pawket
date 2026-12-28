@@ -47,5 +47,33 @@ async fn request() -> Result<Value> {
         return Err(Error::Limit);
     }
     let q: Request = serde_json::from_slice(&buf).map_err(|_| Error::Invalid)?;
-    serde_json::to_value(run(q).await?).map_err(|_| Error::Invalid)
+    #[cfg(unix)]
+    let result = tokio::select! {
+        biased;
+        result=run(q)=>result?,
+        _=stop_requested()=>return Err(Error::Cancelled),
+    };
+    #[cfg(not(unix))]
+    let result = run(q).await?;
+    serde_json::to_value(result).map_err(|_| Error::Invalid)
+}
+
+#[cfg(unix)]
+async fn stop_requested() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn signal(_: libc::c_int) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    // SAFETY: A private process running one job owns these signal handlers.
+    // The callback performs only a lock-free atomic store. Cleanup runs on
+    // the ordinary Tokio task by dropping the acquisition future.
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(sig, signal as *const () as libc::sighandler_t);
+        }
+    }
+    while !STOP.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }

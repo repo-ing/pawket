@@ -111,7 +111,11 @@ impl Batch<'_> {
         let _active = self.meter.enter();
         let size = range_length(piece.range)?;
         let slot = self.cache.slot(piece, index, self.role, single);
-        let cached = slot.load().await?;
+        let cached = if self.cache.persistent {
+            slot.load().await?
+        } else {
+            None
+        };
         let text = self.role == Role::Subtitle;
         let (path, record) = if !self.src.remote() {
             let local = self.src.local(&piece.url)?;
@@ -143,7 +147,11 @@ impl Batch<'_> {
             if stamp(&limited.into_inner().into_inner().metadata().await?) != id {
                 return Err(Error::Changed);
             }
-            dst.sync_all().await?;
+            if self.cache.persistent {
+                dst.sync_all().await?;
+            } else {
+                dst.flush().await?;
+            }
             let sha256 = cache::hash_file(&path).await?;
             (
                 path,
@@ -238,7 +246,11 @@ impl Batch<'_> {
                 if bytes == 0 || size.is_some_and(|expected| bytes != expected) {
                     return Err(Error::Integrity);
                 }
-                dst.sync_all().await?;
+                if self.cache.persistent {
+                    dst.sync_all().await?;
+                } else {
+                    dst.flush().await?;
+                }
                 (path, bytes)
             };
             let sha256 = cache::hash_file(&path).await?;
@@ -359,6 +371,30 @@ async fn join_text(items: &[Item], path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Recheck every object while copying it. A changed or growing cache file
+/// cannot silently alter the result or inflate the assembly past its budget.
+async fn append(dst: &mut tokio::fs::File, item: &Item, buffer: &mut [u8]) -> Result<()> {
+    let mut input = tokio::fs::File::open(&item.path).await?;
+    let mut hash = Sha256::new();
+    let mut copied = 0;
+    loop {
+        let n = input.read(buffer).await?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        if copied > item.record.bytes {
+            return Err(Error::Integrity);
+        }
+        hash.update(&buffer[..n]);
+        dst.write_all(&buffer[..n]).await?;
+    }
+    if copied != item.record.bytes || hex_bytes(&hash.finalize()) != item.record.sha256 {
+        return Err(Error::Integrity);
+    }
+    Ok(())
+}
+
 async fn materialize_track(
     batch: &Batch<'_>,
     track: &Track,
@@ -374,25 +410,34 @@ async fn materialize_track(
         }
     }
     let single = (track.pieces.len() == 1).then_some(suffix);
-    let items: Vec<Item> = stream::iter(
+    let mut path = work.join(format!("{:?}.{suffix}", track.role));
+    let mut spool = if single.is_none() && suffix != "vtt" {
+        Some(tokio::fs::File::create_new(&path).await?)
+    } else {
+        None
+    };
+    let mut buffer = vec![0; 256 * 1024];
+    let mut text = vec![];
+    let mut tags = HashMap::new();
+    // Futures are polled concurrently, then consumed in source order. In
+    // ephemeral mode this keeps at most one window of unassembled objects.
+    let mut items = stream::iter(
         track
             .pieces
             .iter()
             .enumerate()
             .map(|(i, p)| batch.part(i, p, initial.take(), single)),
     )
-    .buffered(PLAN.parallel)
-    .try_collect()
-    .await?;
-    let mut tags = HashMap::new();
-    for (item, piece) in items.iter().zip(&track.pieces) {
+    .buffered(PLAN.parallel);
+    for piece in &track.pieces {
+        let item = items.try_next().await?.ok_or(Error::Integrity)?;
         if piece.range.is_some() && batch.src.remote() {
             let Some(tag) = item.record.etag.as_ref() else {
                 return Err(Error::Integrity);
             };
             if tags
-                .insert(&piece.url, tag)
-                .is_some_and(|prior| prior != tag)
+                .insert(&piece.url, tag.clone())
+                .is_some_and(|prior| &prior != tag)
             {
                 return Err(Error::Changed);
             }
@@ -405,32 +450,29 @@ async fn materialize_track(
         } else {
             stats.transferred_bytes += item.record.bytes
         }
-    }
-    let path = if single.is_some() {
-        items[0].path.clone()
-    } else {
-        work.join(format!("{:?}.{suffix}", track.role))
-    };
-    if single.is_none() && suffix == "vtt" {
-        join_text(&items, &path).await?;
-    } else if single.is_none() {
-        let mut dst = tokio::fs::File::create_new(&path).await?;
-        for item in &items {
-            let mut input = tokio::io::BufReader::with_capacity(
-                256 * 1024,
-                tokio::fs::File::open(&item.path).await?,
-            );
-            if tokio::io::copy_buf(&mut input, &mut dst).await? != item.record.bytes {
-                return Err(Error::Integrity);
+        if let Some(dst) = spool.as_mut() {
+            append(dst, &item, &mut buffer).await?;
+            if !batch.cache.persistent {
+                tokio::fs::remove_file(item.path).await?;
             }
+        } else if single.is_some() {
+            if batch.src.kind()? == "file"
+                && !batch.src.remote()
+                && version(&batch.src.url, item.record.sha256.as_bytes()) != batch.cache.revision
+            {
+                return Err(Error::Changed);
+            }
+            path = item.path;
+        } else {
+            // Text has a separate global 8 MiB budget, including all segments.
+            text.push(item);
         }
+    }
+    if let Some(mut dst) = spool {
         dst.flush().await?;
     }
-    if batch.src.kind()? == "file"
-        && !batch.src.remote()
-        && version(&batch.src.url, items[0].record.sha256.as_bytes()) != batch.cache.revision
-    {
-        return Err(Error::Changed);
+    if !text.is_empty() {
+        join_text(&text, &path).await?;
     }
     Ok(Materialized {
         file: path,
@@ -534,4 +576,32 @@ pub(super) async fn materialize(
     }
     stats.peak_parallel = meter.peak.load(Relaxed);
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn a_part_modified_during_assembly_fails_even_at_the_same_size() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("part");
+        fs::write(&path, b"alternate").unwrap();
+        let item = Item {
+            path,
+            hit: true,
+            record: Record {
+                bytes: 9,
+                sha256: digest("unchanged"),
+                etag: None,
+                stamp: None,
+            },
+        };
+        let mut out = tokio::fs::File::create_new(root.path().join("movie"))
+            .await
+            .unwrap();
+        assert_eq!(
+            append(&mut out, &item, &mut [0; 4]).await,
+            Err(Error::Integrity)
+        );
+    }
 }

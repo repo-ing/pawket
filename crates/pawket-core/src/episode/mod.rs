@@ -72,6 +72,8 @@ pub enum Error {
     Codec,
     #[error("The acquisition timed out.")]
     Timeout,
+    #[error("The acquisition was cancelled. Retry with the same cache to resume.")]
+    Cancelled,
 }
 impl Error {
     pub fn code(self) -> &'static str {
@@ -95,6 +97,7 @@ impl Error {
             Self::Busy => "busy",
             Self::Codec => "codec",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
         }
     }
 }
