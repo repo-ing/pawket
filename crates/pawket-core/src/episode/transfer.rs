@@ -1,0 +1,523 @@
+//! Reuse Pawket's pinned transport and native writer. At this layer the unit
+//! of parallelism is a hashed VOD segment or a validator-bound direct range.
+
+use super::cache::{Cache, Record};
+use super::*;
+use crate::{
+    captions::MAX_CAPTION_BYTES,
+    network::{Connections, Fetched},
+    storage,
+    transfer::{self, Job, Plan, PLAN},
+    Progress,
+};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use std::{
+    collections::HashMap,
+    fs,
+    io::SeekFrom,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+pub(super) struct Materialized {
+    pub file: PathBuf,
+    pub role: Role,
+    pub language: Option<String>,
+}
+#[derive(Default)]
+struct Meter {
+    bytes: AtomicU64,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    captions: AtomicU64,
+}
+impl Meter {
+    fn reserve(&self, n: u64, text: bool) -> Result<()> {
+        if n > MAX_BYTES || self.bytes.fetch_add(n, Relaxed) > MAX_BYTES - n {
+            return Err(Error::Limit);
+        }
+        if text
+            && (n > MAX_CAPTION_BYTES
+                || self.captions.fetch_add(n, Relaxed) > MAX_CAPTION_BYTES - n)
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    fn enter(&self) -> Active<'_> {
+        self.peak
+            .fetch_max(1 + self.active.fetch_add(1, Relaxed), Relaxed);
+        Active(self)
+    }
+}
+struct Active<'a>(&'a Meter);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
+
+struct Item {
+    path: PathBuf,
+    record: Record,
+    hit: bool,
+}
+fn stamp(m: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{:?}", m.len(), m.modified())
+    }
+}
+
+fn range_length(range: Option<(u64, u64)>) -> Result<Option<u64>> {
+    match range {
+        Some((first, last)) if first > last || last >= MAX_BYTES => Err(Error::Limit),
+        Some((first, last)) => Ok(Some(last - first + 1)),
+        None => Ok(None),
+    }
+}
+
+struct Batch<'a> {
+    src: &'a Source,
+    cache: &'a Cache,
+    meter: &'a Meter,
+    role: Role,
+    /// For direct range downloads, all responses must identify this revision.
+    direct: Option<(&'a str, u64)>,
+}
+
+impl Batch<'_> {
+    async fn part(&self, index: usize, piece: &Piece, initial: Option<Fetched>) -> Result<Item> {
+        let _active = self.meter.enter();
+        let size = range_length(piece.range)?;
+        let slot = self.cache.slot(piece, index, self.role);
+        let cached = slot.load().await?;
+        let text = self.role == Role::Subtitle;
+        let (path, record) = if !self.src.remote() {
+            let local = self.src.local(&piece.url)?;
+            let mut file = tokio::fs::File::open(local).await?;
+            let meta = file.metadata().await?;
+            let bytes = size.unwrap_or(meta.len());
+            if bytes == 0 || piece.range.is_some_and(|(_, b)| b >= meta.len()) {
+                return Err(Error::Integrity);
+            }
+            self.meter.reserve(bytes, text)?;
+            let id = stamp(&meta);
+            if let Some(record) =
+                cached.filter(|r| r.stamp.as_deref() == Some(&id) && r.bytes == bytes)
+            {
+                return Ok(Item {
+                    path: slot.data,
+                    record,
+                    hit: true,
+                });
+            }
+            if let Some((a, _)) = piece.range {
+                file.seek(SeekFrom::Start(a)).await?;
+            }
+            let (mut dst, path) = storage::create_temporary(&self.cache.dir).await?;
+            let mut limited = file.take(bytes);
+            if tokio::io::copy(&mut limited, &mut dst).await? != bytes {
+                return Err(Error::Integrity);
+            }
+            if stamp(&limited.into_inner().metadata().await?) != id {
+                return Err(Error::Changed);
+            }
+            dst.sync_all().await?;
+            let sha256 = cache::hash_file(&path).await?;
+            (
+                path,
+                Record {
+                    bytes,
+                    sha256,
+                    etag: None,
+                    stamp: Some(id),
+                },
+            )
+        } else {
+            let known = cached.as_ref().and_then(|r| r.etag.as_deref());
+            let fetched = match initial {
+                Some(got) => got,
+                None => self.src.fetch(&piece.url, piece.range, known).await?,
+            };
+            let response = &fetched.response;
+            let etag = provider::strong_tag(response).map(str::to_owned);
+            if let Some((expected, _)) = self.direct {
+                if etag.as_deref() != Some(expected) {
+                    return Err(Error::Changed);
+                }
+            }
+            let unchanged = response.status() == reqwest::StatusCode::NOT_MODIFIED;
+            if let Some(record) = cached.filter(|r| {
+                etag.is_some()
+                    && r.etag == etag
+                    && size.is_none_or(|n| n == r.bytes)
+                    && (unchanged || response.content_length() == Some(r.bytes))
+            }) {
+                self.meter.reserve(record.bytes, text)?;
+                return Ok(Item {
+                    path: slot.data,
+                    record,
+                    hit: true,
+                });
+            }
+            if unchanged {
+                return Err(Error::Integrity);
+            }
+            if let Some((a, b)) = piece.range {
+                let value = response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(Error::Integrity)?;
+                let total = value
+                    .strip_prefix(&format!("bytes {a}-{b}/"))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .ok_or(Error::Integrity)?;
+                if total <= b || self.direct.is_some_and(|(_, expected)| expected != total) {
+                    return Err(Error::Integrity);
+                }
+            }
+            let (path, bytes) = if let Some(n) = response.content_length() {
+                if n == 0 || size.is_some_and(|expected| n != expected) {
+                    return Err(Error::Integrity);
+                }
+                self.meter.reserve(n, text)?;
+                // Already parallel across pieces, never recurse into the range
+                // scheduler or allow a redirect via a fallback GET.
+                let plan = Plan {
+                    part_size: MAX_BYTES,
+                    ..PLAN
+                };
+                let job = Job {
+                    connections: Connections::shared(),
+                    allowed: |_| false,
+                    directory: &self.cache.dir,
+                    progress: &Progress::default(),
+                    already: 0,
+                    plan: &plan,
+                };
+                let (path, bytes) = transfer::save(&job, fetched).await?;
+                if bytes != n {
+                    return Err(Error::Integrity);
+                }
+                (path, bytes)
+            } else {
+                let (mut dst, path) = storage::create_temporary(&self.cache.dir).await?;
+                let mut bytes = 0u64;
+                let mut body = fetched.response.bytes_stream();
+                while let Some(next) = body.next().await {
+                    let chunk = next.map_err(|_| Error::Network)?;
+                    self.meter.reserve(chunk.len() as u64, text)?;
+                    bytes += chunk.len() as u64;
+                    if size.is_some_and(|expected| bytes > expected) {
+                        return Err(Error::Integrity);
+                    }
+                    dst.write_all(&chunk).await?;
+                }
+                if bytes == 0 || size.is_some_and(|expected| bytes != expected) {
+                    return Err(Error::Integrity);
+                }
+                dst.sync_all().await?;
+                (path, bytes)
+            };
+            let sha256 = cache::hash_file(&path).await?;
+            (
+                path,
+                Record {
+                    bytes,
+                    sha256,
+                    etag,
+                    stamp: None,
+                },
+            )
+        };
+        slot.store(path, &record)?;
+        Ok(Item {
+            path: slot.data,
+            record,
+            hit: false,
+        })
+    }
+}
+
+fn suffix(extension: &str, role: Role) -> Result<&'static str> {
+    match (role, extension) {
+        (Role::Subtitle, "vtt" | "webvtt") => Ok("vtt"),
+        (Role::Subtitle, "srt") => Ok("srt"),
+        (Role::Audio, "aac") => Ok("aac"),
+        (_, "mp4" | "m4v" | "m4a" | "m4s" | "mov" | "cmfv" | "cmfa" | "cmft") => Ok("mp4"),
+        (_, "ts" | "m2ts") if role != Role::Subtitle => Ok("ts"),
+        (_, "webm" | "mkv") => Ok("mkv"),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// WebVTT's timeline is absolute unless a segment explicitly supplies a
+/// LOCAL/MPEGTS timestamp map. Anchor that timeline to its first map.
+fn map_base(text: &str) -> Result<Option<i64>> {
+    let Some(line) = text
+        .lines()
+        .find_map(|line| line.strip_prefix("X-TIMESTAMP-MAP="))
+    else {
+        return Ok(None);
+    };
+    let field = |key: &str| {
+        line.split(',')
+            .find_map(|item| item.trim().strip_prefix(key))
+            .ok_or(Error::Unsupported)
+    };
+    let ticks = field("MPEGTS:")?
+        .parse::<u64>()
+        .map_err(|_| Error::Unsupported)?;
+    let parts = field("LOCAL:")?
+        .split([':', '.'])
+        .map(|s| s.parse::<u32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::Unsupported)?;
+    let [h, m, s, ms] = parts.as_slice() else {
+        return Err(Error::Unsupported);
+    };
+    if *h > 24 || *m >= 60 || *s >= 60 || *ms >= 1000 || ticks >= 1 << 33 {
+        return Err(Error::Unsupported);
+    }
+    Ok(Some(
+        (ticks / 90) as i64 - (((h * 60 + m) * 60 + s) * 1000 + ms) as i64,
+    ))
+}
+async fn join_text(items: &[Item], path: &Path) -> Result<()> {
+    let mut cues = Vec::new();
+    let mut origin = None;
+    for item in items {
+        let text = tokio::fs::read_to_string(&item.path).await?;
+        if !text.trim_start_matches('\u{feff}').starts_with("WEBVTT") {
+            return Err(Error::Unsupported);
+        }
+        let delta = match map_base(&text)? {
+            Some(base) => base - *origin.get_or_insert(base),
+            None => 0,
+        };
+        for mut cue in crate::subtitle::every_segment(&crate::CaptionTrack::default(), &text) {
+            cue.start_ms = cue
+                .start_ms
+                .checked_add_signed(delta)
+                .ok_or(Error::Integrity)?;
+            cue.end_ms = cue
+                .end_ms
+                .checked_add_signed(delta)
+                .ok_or(Error::Integrity)?;
+            if cue.end_ms > (MAX_SECONDS * 1000.) as u64 {
+                return Err(Error::Limit);
+            }
+            cues.push(cue);
+        }
+    }
+    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    cues.dedup();
+    if cues.is_empty() {
+        return Err(Error::Selection);
+    }
+    let clock = |t: u64| {
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            t / 3600000,
+            t / 60000 % 60,
+            t / 1000 % 60,
+            t % 1000
+        )
+    };
+    let mut data = String::from("WEBVTT\n\n");
+    for c in cues {
+        data.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            clock(c.start_ms),
+            clock(c.end_ms),
+            c.text
+        ))
+    }
+    tokio::fs::write(path, data).await?;
+    Ok(())
+}
+
+async fn materialize_track(
+    batch: &Batch<'_>,
+    track: &Track,
+    mut initial: Option<Fetched>,
+    work: &Path,
+    stats: &mut Stats,
+) -> Result<Materialized> {
+    let first = track.pieces.first().ok_or(Error::Unsupported)?;
+    let suffix = suffix(&provider::extension(&first.url), track.role)?;
+    for piece in &track.pieces {
+        if self::suffix(&provider::extension(&piece.url), track.role)? != suffix {
+            return Err(Error::Unsupported);
+        }
+    }
+    let items: Vec<Item> = stream::iter(
+        track
+            .pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| batch.part(i, p, initial.take())),
+    )
+    .buffered(PLAN.parallel)
+    .try_collect()
+    .await?;
+    let mut tags = HashMap::new();
+    for (item, piece) in items.iter().zip(&track.pieces) {
+        if piece.range.is_some() && batch.src.remote() {
+            let Some(tag) = item.record.etag.as_ref() else {
+                return Err(Error::Integrity);
+            };
+            if tags
+                .insert(&piece.url, tag)
+                .is_some_and(|prior| prior != tag)
+            {
+                return Err(Error::Changed);
+            }
+        }
+        stats.parts += 1;
+        if item.hit {
+            stats.cache_hits += 1;
+            stats.cached_bytes += item.record.bytes;
+            stats.resumed |= batch.cache.interrupted;
+        } else {
+            stats.transferred_bytes += item.record.bytes
+        }
+    }
+    let path = work.join(format!("{:?}.{suffix}", track.role));
+    if suffix == "vtt" && items.len() > 1 {
+        join_text(&items, &path).await?;
+    } else {
+        let mut dst = tokio::fs::File::create_new(&path).await?;
+        for item in &items {
+            let mut input = tokio::fs::File::open(&item.path).await?;
+            if tokio::io::copy(&mut input, &mut dst).await? != item.record.bytes {
+                return Err(Error::Integrity);
+            }
+        }
+        dst.flush().await?;
+    }
+    if batch.src.kind()? == "file"
+        && !batch.src.remote()
+        && version(&batch.src.url, items[0].record.sha256.as_bytes()) != batch.cache.revision
+    {
+        return Err(Error::Changed);
+    }
+    Ok(Materialized {
+        file: path,
+        role: track.role,
+        language: track.language.clone(),
+    })
+}
+
+pub(super) async fn materialize(
+    src: &Source,
+    tracks: &[Track],
+    mut initial: Option<Fetched>,
+    cache: &Cache,
+    work: &Path,
+    stats: &mut Stats,
+) -> Result<Vec<Materialized>> {
+    let meter = Meter::default();
+    let mut files = vec![];
+    if tracks.is_empty() {
+        let full = || Track {
+            role: Role::Video,
+            pieces: vec![Piece {
+                url: src.url.clone(),
+                range: None,
+                seconds: 0.,
+            }],
+            language: None,
+        };
+        let parallel = initial.as_ref().and_then(|f| {
+            let r = &f.response;
+            let size = r.content_length()?;
+            let tag = provider::strong_tag(r)?;
+            let range = r
+                .headers()
+                .get("accept-ranges")?
+                .to_str()
+                .ok()?
+                .eq_ignore_ascii_case("bytes");
+            (range && size > PLAN.part_size).then_some((tag.to_owned(), size))
+        });
+        let mut track = full();
+        if let Some((_, size)) = &parallel {
+            track.pieces = (0..*size)
+                .step_by(PLAN.part_size as usize)
+                .map(|a| Piece {
+                    url: src.url.clone(),
+                    range: Some((a, (a + PLAN.part_size).min(*size) - 1)),
+                    seconds: 0.,
+                })
+                .collect();
+            initial = None;
+        }
+        let direct = parallel.as_ref().map(|(tag, n)| (tag.as_str(), *n));
+        let batch = Batch {
+            src,
+            cache,
+            meter: &meter,
+            role: Role::Video,
+            direct,
+        };
+        match materialize_track(&batch, &track, initial, work, stats).await {
+            Ok(file) => files.push(file),
+            // A server may advertise byte ranges but return a full body. Only
+            // retry the exact offer after re-checking its revision.
+            Err(Error::RangeIgnored) if parallel.is_some() => {
+                let got = src.fetch(&src.url, None, None).await?;
+                if provider::file_revision(&src.url, &got.response)? != cache.revision {
+                    return Err(Error::Changed);
+                }
+                stats.fallback = true;
+                files.push(
+                    materialize_track(
+                        &Batch {
+                            direct: None,
+                            ..batch
+                        },
+                        &full(),
+                        Some(got),
+                        work,
+                        stats,
+                    )
+                    .await?,
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        if tracks.iter().map(|t| t.pieces.len()).sum::<usize>() > MAX_SEGMENTS {
+            return Err(Error::Limit);
+        }
+        for track in tracks {
+            let batch = Batch {
+                src,
+                cache,
+                meter: &meter,
+                role: track.role,
+                direct: None,
+            };
+            files.push(materialize_track(&batch, track, None, work, stats).await?)
+        }
+    }
+    stats.peak_parallel = meter.peak.load(Relaxed);
+    Ok(files)
+}

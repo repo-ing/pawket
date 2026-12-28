@@ -7,6 +7,7 @@ mod captions;
 mod choice;
 mod convert;
 mod edit;
+pub mod episode;
 mod facts;
 #[cfg(any(test, feature = "bench-fixtures"))]
 mod fixture;
