@@ -241,6 +241,34 @@ impl Connections {
         self.get(url, allowed, None, false).await
     }
 
+    /// One exact GET for a validated media resource. Do not follow redirects.
+    /// The episode cache may revalidate a strong ETag but never sends cookies,
+    /// platform credentials or page-controlled HTTP headers.
+    pub(crate) async fn exact(
+        &self,
+        url: Url,
+        range: Option<(u64, u64)>,
+        cached_etag: Option<&str>,
+    ) -> Result<Fetched> {
+        refuse_proxies()?;
+        let url = validate_url(url.as_str())?;
+        let pinned = self.pinned(&url).await?;
+        let mut request = pinned.client.get(url.clone());
+        if let Some((first, last)) = range {
+            request = request.header(reqwest::header::RANGE, format!("bytes={first}-{last}"));
+        }
+        if let Some(tag) = cached_etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        let response = request.send().await?;
+        Ok(Fetched {
+            url,
+            response,
+            pinned,
+            arrived: Instant::now(),
+        })
+    }
+
     /// Like `fetch`, for bytes `first..=last` of `url` when `range` is
     /// given. With `separate`, the request goes over a connection of its
     /// own (HTTP/1.1), as one of several fetched side by side; see

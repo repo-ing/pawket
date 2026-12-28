@@ -20,6 +20,7 @@ pub(crate) struct Variant {
     pub codecs: String,
     /// The GROUP-ID of its audio renditions.
     pub audio: Option<String>,
+    pub subtitles: Option<String>,
 }
 
 /// An `EXT-X-MEDIA` audio rendition. Without a URI its sound is inside the
@@ -28,6 +29,7 @@ pub(crate) struct Variant {
 pub(crate) struct Rendition {
     pub group: String,
     pub uri: Option<String>,
+    pub language: Option<String>,
     pub default: bool,
 }
 
@@ -35,6 +37,7 @@ pub(crate) struct Rendition {
 pub(crate) struct Master {
     pub variants: Vec<Variant>,
     pub audio: Vec<Rendition>,
+    pub subtitles: Vec<Rendition>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,12 +84,15 @@ pub(crate) fn master(text: &str) -> Result<Master> {
             return Err(PawketError::Unsupported);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
             let found = attributes(rest);
-            if value(&found, "TYPE") != Some("AUDIO") {
-                continue;
-            }
-            master.audio.push(Rendition {
+            let renditions = match value(&found, "TYPE") {
+                Some("AUDIO") => &mut master.audio,
+                Some("SUBTITLES") => &mut master.subtitles,
+                _ => continue,
+            };
+            renditions.push(Rendition {
                 group: value(&found, "GROUP-ID").unwrap_or_default().into(),
                 uri: value(&found, "URI").map(str::to_owned),
+                language: value(&found, "LANGUAGE").map(str::to_owned),
                 default: value(&found, "DEFAULT") == Some("YES"),
             });
         } else if !line.starts_with('#') {
@@ -103,6 +109,7 @@ pub(crate) fn master(text: &str) -> Result<Master> {
                 frame_rate: number("FRAME-RATE").unwrap_or(0.0),
                 codecs: value(&found, "CODECS").unwrap_or_default().into(),
                 audio: value(&found, "AUDIO").map(str::to_owned),
+                subtitles: value(&found, "SUBTITLES").map(str::to_owned),
             });
         }
     }
@@ -268,7 +275,10 @@ pub(crate) fn media(text: &str, base: &Url) -> Result<Media> {
                         (None, _) => return Err(PawketError::Unsupported),
                     };
                     let found = span(start, length).ok_or(PawketError::Unsupported)?;
-                    next_offset = Some((url.clone(), found.1 + 1));
+                    next_offset = Some((
+                        url.clone(),
+                        found.1.checked_add(1).ok_or(PawketError::Unsupported)?,
+                    ));
                     Some(found)
                 }
             };

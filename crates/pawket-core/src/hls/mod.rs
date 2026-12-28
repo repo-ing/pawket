@@ -19,7 +19,7 @@ mod clock;
 mod fetch;
 mod join;
 mod mp4;
-mod playlist;
+pub(crate) mod playlist;
 mod sniff;
 mod soundcloud;
 mod source;
@@ -71,11 +71,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Bytes to fetch: a whole file or a range of one, and the key to it.
 #[derive(Clone, Debug, PartialEq)]
-struct Part {
-    url: Url,
+pub(crate) struct Part {
+    pub(crate) url: Url,
     /// The first and last byte.
-    range: Option<(u64, u64)>,
+    pub(crate) range: Option<(u64, u64)>,
     key: Option<Key>,
+}
+
+impl Part {
+    pub(crate) fn encrypted(&self) -> bool {
+        self.key.is_some()
+    }
 }
 
 /// An AES-128 key's address, and the IV it is used with.
