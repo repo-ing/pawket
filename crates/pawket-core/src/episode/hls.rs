@@ -61,7 +61,7 @@ fn select<'a>(
         })
 }
 
-fn piece(src: &Source, part: &Part, seconds: f64) -> Result<Piece> {
+fn piece(src: &Source, part: &Part, seconds: f64, run: usize) -> Result<Piece> {
     if part.encrypted() {
         return Err(Error::Protected);
     }
@@ -70,6 +70,7 @@ fn piece(src: &Source, part: &Part, seconds: f64) -> Result<Piece> {
         url: part.url.clone(),
         range: part.range,
         seconds,
+        run,
     })
 }
 
@@ -87,19 +88,28 @@ fn media(src: &Source, u: &Url, text: &str, role: Role, language: Option<String>
     }
     let mut duration = 0.;
     let mut pieces = Vec::new();
-    let init = p.segments[0].init;
-    if let Some(i) = init {
-        pieces.push(piece(src, &p.inits[i], 0.)?)
-    }
+    let mut init = None;
+    let mut run = 0;
     for segment in p.segments {
-        if segment.init != init || segment.run != 0 || segment.seconds <= 0. {
+        if segment.seconds <= 0. || segment.run > 128 {
             return Err(Error::Unsupported);
         }
+        if segment.init != init {
+            // A new initialization is lawful only on a new timeline. The
+            // native HLS clock also checks the complete track descriptions.
+            if !pieces.is_empty() && (segment.run == run || init.is_none()) {
+                return Err(Error::Unsupported);
+            }
+            let i = segment.init.ok_or(Error::Unsupported)?;
+            pieces.push(piece(src, &p.inits[i], 0., segment.run)?);
+            init = segment.init;
+        }
+        run = segment.run;
         duration += segment.seconds;
         if duration > MAX_SECONDS {
             return Err(Error::Limit);
         }
-        pieces.push(piece(src, &segment.part, segment.seconds)?)
+        pieces.push(piece(src, &segment.part, segment.seconds, run)?)
     }
     Ok(Track {
         role,
@@ -190,6 +200,16 @@ pub(super) async fn parse(src: &Source, q: &Request, text: &str) -> Result<Prese
             )
             .await?,
         )
+    }
+    // Subtitle maps refer to their own clock. Never guess their offset
+    // through a discontinuity or let separate sound follow the wrong run.
+    let runs = p.streams[0].pieces.last().ok_or(Error::Unsupported)?.run;
+    for track in &p.streams[1..] {
+        if track.pieces.last().is_none_or(|piece| piece.run != runs)
+            || runs != 0 && track.role == Role::Subtitle
+        {
+            return Err(Error::Unsupported);
+        }
     }
     Ok(p)
 }

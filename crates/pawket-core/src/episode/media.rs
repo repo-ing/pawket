@@ -187,6 +187,8 @@ fn input(c: &mut Command, path: &Path, separate: bool) -> Result<()> {
         "2",
         "-max_pixels",
         "33554432",
+        "-max_streams",
+        "128",
     ]);
     if format == "mov" {
         c.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);

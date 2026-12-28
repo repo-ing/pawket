@@ -21,7 +21,7 @@ const CONTINUES_WITHIN: f64 = 0.5;
 
 /// How far each run of the pictures has moved, for the sound to follow.
 #[derive(Debug, Default)]
-pub(super) struct Shifts {
+pub(crate) struct Shifts {
     /// Seconds by run, and whether no more will come.
     known: Mutex<(Vec<f64>, bool)>,
     changed: Condvar,
@@ -54,7 +54,7 @@ impl Shifts {
         }
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         super::lock(&self.known).1 = true;
         self.changed.notify_all();
     }
@@ -69,18 +69,18 @@ pub(super) struct Mark {
     end: Option<f64>,
 }
 
-pub(super) struct Clock {
+pub(crate) struct Clock {
     /// More than one run or init section: timestamps need looking at.
     active: bool,
     /// The pictures lead; separate sound follows them.
     follows: bool,
     pub shifts: Arc<Shifts>,
-    pub mark: Mark,
+    pub(super) mark: Mark,
     tracks: Option<Vec<mp4::Track>>,
 }
 
 impl Clock {
-    pub(super) fn new(active: bool, follows: bool, shifts: Arc<Shifts>) -> Self {
+    pub(crate) fn new(active: bool, follows: bool, shifts: Arc<Shifts>) -> Self {
         Self {
             active,
             follows,
@@ -98,7 +98,7 @@ impl Clock {
 
     /// Take an init section. Whether to write it: only the first is needed,
     /// and later ones must describe the same tracks.
-    pub(super) fn init(&mut self, data: &[u8]) -> Result<bool> {
+    pub(crate) fn init(&mut self, data: &[u8]) -> Result<bool> {
         if !self.active {
             return Ok(true);
         }
@@ -115,7 +115,7 @@ impl Clock {
     }
 
     /// Put a segment of `run` on the joined timeline.
-    pub(super) fn place(&mut self, run: usize, data: &mut [u8]) -> Result<()> {
+    pub(crate) fn place(&mut self, run: usize, data: &mut [u8]) -> Result<()> {
         if !self.active {
             return Ok(());
         }

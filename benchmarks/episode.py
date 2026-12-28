@@ -55,6 +55,19 @@ def fixtures(height):
         ff("-i", "dual.mp4", "-map", "0:v", "-map", "0:a:0", "-c", "copy",
            "-f", "hls", "-hls_time", "1", "-hls_flags", flag,
            "-hls_playlist_type", "vod", name + ".m3u8")
+    # The source clock really returns to zero at the two-second boundary.
+    # Both video and separate audio must shift by the same amount.
+    for name, stem, ext in [("reset-ts", "transport", "ts"), ("reset-picture", "video", "m4s"),
+                            ("reset-sound", "en", "m4s")]:
+        init = f'#EXT-X-MAP:URI="{stem}-init.mp4"\n' if ext == "m4s" else ""
+        run = "".join(f"#EXTINF:1,\n{stem}{i}.{ext}\n" for i in range(2))
+        Path(name+".m3u8").write_text("#EXTM3U\n#EXT-X-TARGETDURATION:1\n" +
+                                     init + run + "#EXT-X-DISCONTINUITY\n" + init + run +
+                                     "#EXT-X-ENDLIST\n")
+    Path("reset.m3u8").write_text(
+        '#EXTM3U\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="en",DEFAULT=YES,URI="reset-sound.m3u8"\n'
+        f'#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION={resolution},CODECS="avc1.64000D,mp4a.40.2",AUDIO="a"\nreset-picture.m3u8\n')
     Path("c1.vtt").write_text("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:90000\n\n"
                               "00:00:00.150 --> 00:00:01.200\nStay still.\n")
     Path("c2.vtt").write_text("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:270000\n\n"
@@ -70,6 +83,10 @@ def fixtures(height):
         f'#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION={resolution},CODECS="avc1.64000D,mp4a.40.2",AUDIO="a",SUBTITLES="s"\nvideo.m3u8\n')
     ff("-i", "dual.mp4", "-map", "0:v", "-map", "0:a", "-c", "copy", "-f",
        "dash", "-seg_duration", "1", "-use_timeline", "1", "show.mpd")
+    Path("lists").mkdir()
+    ff("-i", "dual.mp4", "-map", "0:v", "-map", "0:a:0", "-c", "copy",
+       "-f", "dash", "-seg_duration", "1", "-single_file", "1", "-use_template", "0",
+       "-use_timeline", "0", "lists/show.mpd")
     ff("-i", "en.srt", "captions.vtt")
     xml = Path("show.mpd").read_text()
     Path("show.mpd").write_text(xml.replace(
@@ -188,6 +205,16 @@ def local(d, rounds):
             recovered = d.save(source, cache=f"round-{n}", **opts)
             assert recovered["sha256"] == warm["sha256"]
             assert recovered["stats"]["cacheHits"] == recovered["stats"]["parts"] - 1
+    d.save(Path("lists/show.mpd").resolve(), audio="ja")
+    for name, lang in [("reset-ts.m3u8", None), ("reset.m3u8", "en")]:
+        reset = d.save(Path(name).resolve(), audio=lang)
+        checksums = ff("-i", reset["movie"], "-map", "0:v", "-f", "framemd5", "-")
+        frames = [line.split(b",")[-1].strip() for line in checksums.splitlines()
+                  if not line.startswith(b"#")]
+        assert len(frames) == 96 and frames[:48] == frames[48:], name
+    split = Path("split-clock.m3u8").resolve()
+    split.write_text(Path("reset.m3u8").read_text().replace("reset-sound.m3u8", "en.m3u8"))
+    d.request(split, error="unsupported")
     Path("locked.m3u8").write_text('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="secret"\n#EXT-X-ENDLIST\n')
     Path("locked.mpd").write_text('<MPD type="static"><Period><ContentProtection/></Period></MPD>')
     Path("locked.mp4").write_bytes(b"\x00\x00\x00\x08pssh")

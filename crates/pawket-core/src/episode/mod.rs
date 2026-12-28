@@ -231,6 +231,8 @@ struct Piece {
     url: Url,
     range: Option<(u64, u64)>,
     seconds: f64,
+    /// The HLS discontinuity run. Other inputs always use one clock.
+    run: usize,
 }
 #[derive(Debug)]
 struct Track {
@@ -427,8 +429,9 @@ async fn execute(q: Request) -> Result<Receipt> {
         ..Stats::default()
     };
     let t = Instant::now();
-    let files =
-        transfer::materialize(&src, &plan.streams, direct, &cache, work.path(), &mut stats).await?;
+    let files = cache.checked(
+        transfer::materialize(&src, &plan.streams, direct, &cache, work.path(), &mut stats).await,
+    )?;
     stats.transport_ms = millis(t);
     let t = Instant::now();
     let movie = work.path().join("movie.mp4");

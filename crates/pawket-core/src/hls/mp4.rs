@@ -170,6 +170,7 @@ pub(super) fn fragments(data: &[u8], tracks: &[Track]) -> Option<Vec<Fragment>> 
             for trun in children(data, &traf, b"trun")? {
                 ticks = ticks.checked_add(run_length(data, &trun, default_duration)?)?;
             }
+            start.checked_add(ticks)?;
             found.push(Fragment {
                 track,
                 start,

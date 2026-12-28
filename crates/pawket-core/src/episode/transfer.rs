@@ -5,6 +5,7 @@ use super::cache::{Cache, Record};
 use super::*;
 use crate::{
     captions::MAX_CAPTION_BYTES,
+    hls::clock::{Clock, Shifts},
     network::{Connections, Fetched},
     storage,
     transfer::{self, Job, Plan, PLAN},
@@ -15,7 +16,10 @@ use std::{
     collections::HashMap,
     fs,
     io::SeekFrom,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -98,6 +102,7 @@ struct Batch<'a> {
     role: Role,
     /// For direct range downloads, all responses must identify this revision.
     direct: Option<(&'a str, u64)>,
+    shifts: Option<Arc<Shifts>>,
 }
 
 impl Batch<'_> {
@@ -317,11 +322,23 @@ fn map_base(text: &str) -> Result<Option<i64>> {
         (ticks / 90) as i64 - (((h * 60 + m) * 60 + s) * 1000 + ms) as i64,
     ))
 }
+async fn read_checked(item: &Item) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(item.record.bytes as usize + 1);
+    tokio::fs::File::open(&item.path)
+        .await?
+        .take(item.record.bytes + 1)
+        .read_to_end(&mut data)
+        .await?;
+    if data.len() as u64 != item.record.bytes || digest(&data) != item.record.sha256 {
+        return Err(Error::Integrity);
+    }
+    Ok(data)
+}
 async fn join_text(items: &[Item], path: &Path) -> Result<()> {
     let mut cues = Vec::new();
     let mut origin = None;
     for item in items {
-        let text = tokio::fs::read_to_string(&item.path).await?;
+        let text = String::from_utf8(read_checked(item).await?).map_err(|_| Error::Unsupported)?;
         if !text.trim_start_matches('\u{feff}').starts_with("WEBVTT") {
             return Err(Error::Unsupported);
         }
@@ -395,6 +412,89 @@ async fn append(dst: &mut tokio::fs::File, item: &Item, buffer: &mut [u8]) -> Re
     Ok(())
 }
 
+/// A timestamp reset can restart each MPEG-TS packet identifier's 4-bit
+/// continuity counter. Rebase only the first counter of each declared run.
+/// The same offset then applies throughout that run, so missing packets
+/// still reach FFmpeg as a discontinuity rather than being silently fixed.
+struct Counters {
+    run: usize,
+    previous: Vec<u8>,
+    offsets: Vec<u8>,
+}
+impl Counters {
+    fn new() -> Self {
+        Self {
+            run: 0,
+            previous: vec![0xff; 8192],
+            offsets: vec![0; 8192],
+        }
+    }
+    fn place(&mut self, run: usize, data: &mut [u8]) -> Result<()> {
+        if self.run != run {
+            self.run = run;
+            self.offsets.fill(0xff);
+        }
+        let (packets, rest) = data.as_chunks_mut::<188>();
+        if !rest.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        for p in packets {
+            if p[0] != 0x47 || p[1] & 0x80 != 0 {
+                return Err(Error::Integrity);
+            }
+            if p[3] & 0xc0 != 0 {
+                return Err(Error::Protected);
+            }
+            let id = usize::from(u16::from_be_bytes([p[1] & 0x1f, p[2]]));
+            if id == 0x1fff {
+                continue;
+            }
+            let raw = p[3] & 0xf;
+            if self.offsets[id] == 0xff {
+                let step = u8::from(p[3] & 0x10 != 0);
+                self.offsets[id] = if self.previous[id] == 0xff {
+                    0
+                } else {
+                    (self.previous[id] + step).wrapping_sub(raw) & 0xf
+                };
+            }
+            self.previous[id] = (raw + self.offsets[id]) & 0xf;
+            p[3] = (p[3] & 0xf0) | self.previous[id];
+        }
+        Ok(())
+    }
+}
+
+/// Clock resets require a mutable view of one segment. Keep this path
+/// separate from ordinary sequential copying and cap the workspace.
+async fn append_timed(
+    dst: &mut tokio::fs::File,
+    item: &Item,
+    piece: &Piece,
+    clock: &mut Clock,
+    counters: Option<&mut Counters>,
+) -> Result<()> {
+    if item.record.bytes > 16 * 1024 * 1024 {
+        return Err(Error::Limit);
+    }
+    let mut data = read_checked(item).await?;
+    if piece.seconds == 0. {
+        // A matching alternate initialization may be discarded by Clock.
+        // Check it for protection markers before that decision.
+        protection::check_atoms(&mut std::io::Cursor::new(&data), item.record.bytes)?;
+        if !clock.init(&data)? {
+            return Ok(());
+        }
+    } else {
+        if let Some(c) = counters {
+            c.place(piece.run, &mut data)?;
+        }
+        clock.place(piece.run, &mut data)?;
+    }
+    dst.write_all(&data).await?;
+    Ok(())
+}
+
 async fn materialize_track(
     batch: &Batch<'_>,
     track: &Track,
@@ -416,6 +516,14 @@ async fn materialize_track(
     } else {
         None
     };
+    let mut clock = batch
+        .shifts
+        .as_ref()
+        .map(|s| Clock::new(true, track.role == Role::Audio, s.clone()));
+    let mut counters = (clock.is_some() && suffix == "ts").then(Counters::new);
+    if clock.is_some() && !(suffix == "ts" || suffix == "mp4" && first.seconds == 0.) {
+        return Err(Error::Unsupported);
+    }
     let mut buffer = vec![0; 256 * 1024];
     let mut text = vec![];
     let mut tags = HashMap::new();
@@ -451,7 +559,11 @@ async fn materialize_track(
             stats.transferred_bytes += item.record.bytes
         }
         if let Some(dst) = spool.as_mut() {
-            append(dst, &item, &mut buffer).await?;
+            if let Some(clock) = clock.as_mut() {
+                append_timed(dst, &item, piece, clock, counters.as_mut()).await?;
+            } else {
+                append(dst, &item, &mut buffer).await?;
+            }
             if !batch.cache.persistent {
                 tokio::fs::remove_file(item.path).await?;
             }
@@ -498,6 +610,7 @@ pub(super) async fn materialize(
                 url: src.url.clone(),
                 range: None,
                 seconds: 0.,
+                run: 0,
             }],
             language: None,
         };
@@ -521,6 +634,7 @@ pub(super) async fn materialize(
                     url: src.url.clone(),
                     range: Some((a, (a + PLAN.part_size).min(*size) - 1)),
                     seconds: 0.,
+                    run: 0,
                 })
                 .collect();
             initial = None;
@@ -532,6 +646,7 @@ pub(super) async fn materialize(
             meter: &meter,
             role: Role::Video,
             direct,
+            shifts: None,
         };
         match materialize_track(&batch, &track, initial, work, stats).await {
             Ok(file) => files.push(file),
@@ -563,6 +678,11 @@ pub(super) async fn materialize(
         if tracks.iter().map(|t| t.pieces.len()).sum::<usize>() > MAX_SEGMENTS {
             return Err(Error::Limit);
         }
+        let shifts = tracks[0]
+            .pieces
+            .last()
+            .filter(|p| p.run != 0)
+            .map(|_| Arc::new(Shifts::default()));
         for track in tracks {
             let batch = Batch {
                 src,
@@ -570,8 +690,16 @@ pub(super) async fn materialize(
                 meter: &meter,
                 role: track.role,
                 direct: None,
+                shifts: shifts.clone(),
             };
-            files.push(materialize_track(&batch, track, None, work, stats).await?)
+            files.push(materialize_track(&batch, track, None, work, stats).await?);
+            // Tracks are sequential here. Close before an audio follower
+            // attempts to consume shifts so it can never wait for a missing run.
+            if track.role == Role::Video {
+                if let Some(s) = &shifts {
+                    s.close();
+                }
+            }
         }
     }
     stats.peak_parallel = meter.peak.load(Relaxed);
@@ -581,6 +709,21 @@ pub(super) async fn materialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transport_restarts_only_rebase_at_the_declared_boundary() {
+        let mut c = Counters::new();
+        let mut packet = [0u8; 188];
+        packet[0] = 0x47;
+        packet[3] = 0x19;
+        c.place(0, &mut packet).unwrap();
+        packet[3] = 0x10;
+        c.place(1, &mut packet).unwrap();
+        assert_eq!(packet[3], 0x1a);
+        packet[3] = 0x12; // one packet was skipped after the run began
+        c.place(1, &mut packet).unwrap();
+        assert_eq!(packet[3], 0x1c);
+    }
+
     #[tokio::test]
     async fn a_part_modified_during_assembly_fails_even_at_the_same_size() {
         let root = tempfile::tempdir().unwrap();

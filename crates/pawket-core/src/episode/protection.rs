@@ -9,7 +9,7 @@ use std::{
 
 /// Reject CENC markers before decoding. Skip media payloads so a coincidental
 /// byte pattern in compressed picture data is never a protection decision.
-pub(super) fn check_atoms(file: &mut File, size: u64) -> Result<()> {
+pub(super) fn check_atoms(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
     let mut offset = 0;
     let mut remaining = 64 * 1024 * 1024u64;
     let mut count = 0usize;

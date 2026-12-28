@@ -206,6 +206,7 @@ impl<'a> Choice<'a> {
                 url,
                 range: span(range)?,
                 seconds,
+                run: 0,
             });
             Ok(())
         };

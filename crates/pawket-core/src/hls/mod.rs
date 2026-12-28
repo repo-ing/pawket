@@ -15,7 +15,7 @@
 //! Whatever is beyond this engine ends in an error that sends the link to
 //! yt-dlp; see `falls_back`.
 
-mod clock;
+pub(crate) mod clock;
 mod fetch;
 mod join;
 mod mp4;
