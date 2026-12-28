@@ -134,13 +134,16 @@ class Driver:
         assert movie.parent == out and movie.stat().st_size == reply["bytes"]
         assert hashlib.sha256(movie.read_bytes()).hexdigest() == reply["sha256"]
         meta = json.loads(call("ffprobe", "-v", "error", "-show_entries",
-                               "stream=codec_name,nb_frames,codec_type,height:format=duration",
+                               "stream=codec_name,nb_frames,codec_type,height:stream_tags=language:format=duration",
                                "-of", "json", movie))
         streams = meta["streams"]
         assert [s["codec_name"] for s in streams] == ["h264", "aac"], streams
         assert streams[0]["height"] == self.height and int(streams[0]["nb_frames"]) == 96
         assert abs(float(meta["format"]["duration"]) - 4) < 0.2, meta
         if opts.get("audio"):
+            expected = "eng" if opts["audio"] in ("eng", "en") else "jpn"
+            assert reply["selectedAudio"] in (("eng", "en") if expected == "eng" else ("jpn", "ja"))
+            assert streams[1]["tags"]["language"] == expected
             data = ff("-i", movie, "-map", "0:a", "-ar", "8000", "-ac", "1", "-f", "s16le", "-")
             pcm = array("h", data)[4000:12000]
             hz = sum(a < 0 <= b for a, b in zip(pcm, pcm[1:]))
@@ -186,6 +189,11 @@ def local(d, rounds):
     d.save(direct, error="selection", subtitle="de")
     d.save(direct, error="selection", height=144)
     d.save(direct, audio="ja", subtitle="es")
+    assert d.save(direct, subtitle="en")["selectedAudio"] == "jpn"
+    # Manifest declares English but points to an explicitly tagged Japanese rendition.
+    misleading = Path("misleading.m3u8").resolve()
+    misleading.write_text(Path("main.m3u8").read_text().replace('URI="en.m3u8"', 'URI="ja.m3u8"'))
+    d.save(misleading, audio="en", error="selection")
     for name in ("dual.mp4", "main.m3u8", "ranges.m3u8", "transport.m3u8",
                  "show.mpd", "av1.webm", "hevc.mp4"):
         source = Path(name).resolve()

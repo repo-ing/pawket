@@ -82,21 +82,31 @@ impl Probe {
         requested: Option<&str>,
         declared: Option<&str>,
     ) -> Result<Option<&Stream>> {
-        let lang = |s: &Stream| declared.map(str::to_string).unwrap_or_else(|| s.lang());
+        let declared = declared.filter(|tag| *tag != "und");
+        let wanted = requested.or(declared);
+        let matches = |s: &Stream| {
+            let actual = s.lang();
+            // A rendition declaration may fill an untagged stream. It must
+            // never relabel a different explicitly identified language.
+            if actual == "und" {
+                return wanted.is_none_or(|tag| same_language(tag, declared.unwrap_or("und")));
+            }
+            wanted.is_none_or(|tag| same_language(tag, &actual))
+                && declared.is_none_or(|tag| same_language(tag, &actual))
+        };
         let best = self
             .streams
             .iter()
-            .filter(|s| {
-                s.codec_type == kind && requested.is_none_or(|l| same_language(l, &lang(s)))
-            })
+            .filter(|s| s.codec_type == kind && matches(s))
             .max_by_key(|s| {
                 (
-                    requested.is_some_and(|l| l.eq_ignore_ascii_case(&lang(s))),
+                    wanted.is_some_and(|tag| tag.eq_ignore_ascii_case(&s.lang())),
+                    wanted.is_some() && s.lang() != "und",
                     s.disposition.default,
                     std::cmp::Reverse(s.index),
                 )
             });
-        if requested.is_some() && best.is_none() {
+        if wanted.is_some() && best.is_none() {
             return Err(Error::Selection);
         }
         Ok(best)
@@ -325,7 +335,7 @@ pub(super) async fn normalize(
     movie: &Path,
     side: &Path,
     stats: &mut Stats,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let main = files.first().ok_or(Error::Unsupported)?;
     let picture = probe(&main.file).await?;
     let video = picture.video(q.height)?;
@@ -343,6 +353,13 @@ pub(super) async fn normalize(
     if sound.is_some() && audio.is_none() {
         return Err(Error::Codec);
     }
+    let selected_audio = audio.map(|s| {
+        sound
+            .and_then(|track| track.language.as_deref())
+            .filter(|tag| *tag != "und")
+            .map(str::to_owned)
+            .unwrap_or_else(|| s.lang())
+    });
     if let Some(lang) = q.subtitle.as_deref() {
         let text = files.iter().find(|f| f.role == Role::Subtitle);
         let sub = if let Some(t) = text {
@@ -407,6 +424,12 @@ pub(super) async fn normalize(
             "-c:v",
             mode,
         ]);
+        if let Some(language) = selected_audio.as_deref() {
+            let label = code(language);
+            if label.len() == 3 && label.bytes().all(|b| b.is_ascii_lowercase()) {
+                c.args(["-metadata:s:a:0", &format!("language={label}")]);
+            }
+        }
         if mode != "copy" {
             c.args([
                 "-vf",
@@ -425,7 +448,7 @@ pub(super) async fn normalize(
         match output(c, movie, "mp4", MAX_BYTES).await {
             Ok(()) => {
                 stats.video_mode = mode.into();
-                return Ok(());
+                return Ok(selected_audio);
             }
             Err(Error::Codec) if mode != "libx264" => continue,
             Err(e) => return Err(e),

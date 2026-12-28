@@ -211,6 +211,9 @@ pub struct Receipt {
     pub revision: String,
     pub tracks: Tracks,
     pub deferred: bool,
+    /// Language of the audio actually selected, including a provider default.
+    #[serde(rename = "selectedAudio", skip_serializing_if = "Option::is_none")]
+    pub selected_audio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub movie: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,33 +299,36 @@ fn language(raw: Option<&str>) -> String {
         .unwrap_or("und")
         .to_ascii_lowercase()
 }
-fn same_language(a: &str, b: &str) -> bool {
-    fn code(lang: String) -> String {
-        match lang.as_str() {
-            "eng" => "en",
-            "jpn" => "ja",
-            "spa" => "es",
-            "deu" | "ger" => "de",
-            "fra" | "fre" => "fr",
-            "por" => "pt",
-            "zho" | "chi" => "zh",
-            "kor" => "ko",
-            "rus" => "ru",
-            "ara" => "ar",
-            "ita" => "it",
-            "hin" => "hi",
-            "nld" | "dut" => "nl",
-            "pol" => "pl",
-            "tur" => "tr",
-            "tha" => "th",
-            "vie" => "vi",
-            "ind" => "id",
-            "ukr" => "uk",
-            _ => return lang,
-        }
-        .to_owned()
+// MP4 stores a three-letter language. Use the same known aliases for
+// matching and tagging. Preserve the original regional tag in the receipt.
+fn code(tag: &str) -> String {
+    let primary = main_language(tag);
+    match primary.as_str() {
+        "en" => "eng",
+        "ja" => "jpn",
+        "es" => "spa",
+        "de" | "ger" => "deu",
+        "fr" | "fre" => "fra",
+        "pt" => "por",
+        "zh" | "chi" => "zho",
+        "ko" => "kor",
+        "ru" => "rus",
+        "ar" => "ara",
+        "it" => "ita",
+        "hi" => "hin",
+        "nl" | "dut" => "nld",
+        "pl" => "pol",
+        "tr" => "tur",
+        "th" => "tha",
+        "vi" => "vie",
+        "id" => "ind",
+        "uk" => "ukr",
+        _ => return primary,
     }
-    code(main_language(a)) == code(main_language(b))
+    .to_owned()
+}
+fn same_language(a: &str, b: &str) -> bool {
+    code(a) == code(b)
 }
 fn supported_video(codecs: &str) -> bool {
     codecs.is_empty()
@@ -437,6 +443,7 @@ async fn execute(q: Request) -> Result<Receipt> {
         revision,
         tracks: plan.tracks,
         deferred: direct.is_some(),
+        selected_audio: None,
         movie: None,
         subtitles: None,
         bytes: None,
@@ -465,7 +472,8 @@ async fn execute(q: Request) -> Result<Receipt> {
         receipt.tracks.tidy();
         receipt.deferred = false;
     }
-    cache.checked(media::normalize(&files, &q, &movie, &side, &mut stats).await)?;
+    receipt.selected_audio =
+        cache.checked(media::normalize(&files, &q, &movie, &side, &mut stats).await)?;
     stats.conversion_ms = millis(t);
     let t = Instant::now();
     let bytes = media::verify(&movie, &plan.streams).await?;
