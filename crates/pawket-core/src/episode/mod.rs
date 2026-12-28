@@ -214,6 +214,8 @@ pub struct Stats {
     pub video_mode: String,
     pub audio_mode: String,
     pub fallback: bool,
+    /// Empty display intervals omitted from the derived MOV text sidecar.
+    pub zero_length_cues: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct Receipt {

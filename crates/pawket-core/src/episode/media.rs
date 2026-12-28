@@ -349,7 +349,43 @@ async fn output(mut command: Command, path: &Path, format: &str, limit: u64) -> 
     Ok(())
 }
 
-async fn captions(file: &Materialized, subtitle: &Stream, path: &Path) -> Result<()> {
+// Some MP4 muxers emit timed-text samples at an adjacent cue's exact
+// boundary. WebVTT has no display interval for a zero-duration sample.
+// Keep every positive interval and all original markup. Never invent a
+// duration, trim overlaps or reinterpret an inverted interval.
+fn checked_captions(text: &str, mov_text: bool) -> Result<Option<(String, usize)>> {
+    let limit = (MAX_SECONDS * 1000.) as u64;
+    let mut omitted = 0;
+    let mut cleaned = String::new();
+    if mov_text {
+        let normalized = text.replace("\r\n", "\n");
+        for block in normalized.split_inclusive("\n\n") {
+            if let Some(line) = block.lines().find(|s| s.contains("-->")) {
+                let (start, end) = crate::subtitle::timing(line).ok_or(Error::Integrity)?;
+                if end < start || end > limit {
+                    return Err(Error::Integrity);
+                }
+                if start == end {
+                    omitted += 1;
+                    continue;
+                }
+            }
+            cleaned.push_str(block);
+        }
+    }
+    let draft = if omitted > 0 { &cleaned } else { text };
+    let cues = crate::subtitle::every_segment(&crate::CaptionTrack::default(), draft);
+    if cues.is_empty()
+        || cues
+            .iter()
+            .any(|c| c.end_ms <= c.start_ms || c.end_ms > limit)
+    {
+        return Err(Error::Integrity);
+    }
+    Ok((omitted > 0).then_some((cleaned, omitted)))
+}
+
+async fn captions(file: &Materialized, subtitle: &Stream, path: &Path) -> Result<usize> {
     if !matches!(
         subtitle.codec_name.as_str(),
         "mov_text" | "subrip" | "webvtt" | "ass" | "ssa" | "text"
@@ -368,15 +404,22 @@ async fn captions(file: &Materialized, subtitle: &Stream, path: &Path) -> Result
     ]);
     output(c, path, "webvtt", crate::captions::MAX_CAPTION_BYTES).await?;
     let text = tokio::fs::read_to_string(path).await?;
-    let cues = crate::subtitle::every_segment(&crate::CaptionTrack::default(), &text);
-    if cues.is_empty()
-        || cues
-            .iter()
-            .any(|c| c.end_ms <= c.start_ms || c.end_ms > (MAX_SECONDS * 1000.) as u64)
-    {
-        return Err(Error::Integrity);
+    if let Some((cleaned, count)) = checked_captions(&text, subtitle.codec_name == "mov_text")? {
+        use tokio::io::AsyncWriteExt;
+        // Both paths are private to the worker, before verification or publication.
+        let temp = path.with_extension("checked.vtt");
+        let mut f = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .await?;
+        f.write_all(cleaned.as_bytes()).await?;
+        f.flush().await?;
+        drop(f);
+        tokio::fs::rename(temp, path).await?;
+        return Ok(count);
     }
-    Ok(())
+    Ok(0)
 }
 
 pub(super) async fn normalize(
@@ -426,7 +469,7 @@ pub(super) async fn normalize(
                 text.and_then(|s| s.language.as_deref()),
             )?
             .ok_or(Error::Selection)?;
-        captions(text.unwrap_or(main), selected, side).await?;
+        stats.zero_length_cues = captions(text.unwrap_or(main), selected, side).await?;
     }
     let mut modes = vec![];
     if video.editable() {
@@ -563,6 +606,32 @@ pub(super) async fn verify(path: &Path, tracks: &[Track]) -> Result<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn zero_duration_mov_text_is_counted_and_only_that_cue_is_removed() {
+        let first = "WEBVTT\n\n00:01.031 --> 00:03.031\n<i>One</i>\n\n";
+        let zero = "00:03.031 --> 00:03.031\nBoundary\n\n";
+        let last = "00:03.031 --> 00:04.188\nTwo\nlines\n";
+        let raw = [first, zero, zero, last].concat().replace('\n', "\r\n");
+        let (clean, removed) = checked_captions(&raw, true).unwrap().unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(clean, [first, last].concat());
+        assert!(checked_captions(&clean, true).unwrap().is_none());
+        assert!(checked_captions(&raw, false).is_err());
+    }
+
+    #[test]
+    fn no_empty_track_and_no_bad_interval_repair() {
+        let first = "WEBVTT\n\n00:01.000 --> 00:02.000\nStart\n\n";
+        assert!(checked_captions("WEBVTT\n\n00:00.500 --> 00:00.500\nOnly\n", true).is_err());
+        for bad in [
+            "00:05.000 --> 00:04.900",
+            "99:05:00.000 --> 99:05:00.000",
+            "--> 00:02.000",
+        ] {
+            assert!(checked_captions(&format!("{first}{bad}\nBad\n"), true).is_err());
+        }
+    }
 
     fn request() -> Request {
         serde_json::from_value(json!({"action":"inspect","source":"fixture","authorized":true}))

@@ -23,6 +23,10 @@ printf '%s\n' '{"action":"acquire","authorized":true,"source":"/absolute/path/ep
 
 Omit `audio` to choose the default or first available audio track. Omit `subtitle` to skip captions. A requested language must match. Common two- and three-letter language codes and regional variants are matched, preferring exact matches. `und` means unspecified. Text captions become a separate WebVTT. No OCR or burned-in subtitle replacement is performed.
 
+For a local movie, `tracks.embedded` lists each audio and subtitle stream in probe order with its absolute index, kind, language and codec. Pick `"subtitle":"stream-2"` to choose the subtitle with index 2, even when several tracks share a language or have no label. The same syntax works for audio. A stream number refers to the full file, including video. Check the kind before selecting it. Remote sources and manifests accept language selection only.
+
+Some MP4 text tracks include entries with no display time. Pawket omits those entries from the derived WebVTT and reports the count in `stats.zeroLengthCues`. It preserves the source, all positive durations and overlapping cues. Reversed timestamps and tracks with no remaining cues fail verification.
+
 ## JSON contract
 
 Send one UTF-8 object on stdin, at most 16 KiB. Unknown keys fail. Stdout contains one object. Success exits 0 and failure exits 1. Error objects contain `ok: false`, a stable `code` and a short `error`. Remote diagnostic text, URLs and request bodies are excluded.

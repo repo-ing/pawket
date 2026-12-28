@@ -173,7 +173,7 @@ fn cue<'a>(block: &[&'a str]) -> Option<Cue<'a>> {
 }
 
 /// `00:01:02.500 --> 00:01:04.000 align:start` (or SRT's commas).
-fn timing(line: &str) -> Option<(u64, u64)> {
+pub(crate) fn timing(line: &str) -> Option<(u64, u64)> {
     let (start, rest) = line.split_once("-->")?;
     let end = rest.split_whitespace().next()?;
     Some((timestamp(start.trim())?, timestamp(end)?))
