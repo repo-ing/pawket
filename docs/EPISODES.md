@@ -60,7 +60,7 @@ Acquisition adds `movie`, `bytes`, `sha256`, optional `subtitles`, and `stats`. 
 
 The library adapter confines manifest resources to regular files under the selected manifest's canonical directory. HTTPS adapters accept explicit video or manifest paths on one origin. Public DNS addresses are validated and pinned. Redirects, proxy settings, cookies, credentials, queries, fragments, percent escapes in remote paths, private addresses and nested cross-origin requests are rejected. FFmpeg and ffprobe receive open file descriptors with explicit demuxers. They cannot follow manifest URLs.
 
-The Anime Nexus adapter accepts explicit, authorized public media offers on `anime.nexus` through these same rules. A `/watch/` URL is a page. It returns `offer_required` before a request. No catalog API, logged-in session or provider-specific download endpoint is assumed. The test server exercises the adapter offline. Whether a particular site publishes a compatible offer remains unverified.
+The Anime Nexus adapter accepts explicit, authorized public media offers on `anime.nexus` through these same rules. A `/watch/` URL is a page. It returns `offer_required` before a request. An explicit public file link under `/download/` or `/downloads/` may omit a file extension. Pawket chooses a fixed demuxer from a single video Content-Type, checks the returned container and rejects HTML or ambiguous headers. No catalog API, logged-in session or provider-specific download endpoint is assumed. The test server exercises the adapter offline. Whether a particular site publishes a compatible offer remains unverified.
 
 | Input | Supported profile |
 | --- | --- |

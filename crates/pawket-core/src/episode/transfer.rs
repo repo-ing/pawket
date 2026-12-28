@@ -102,6 +102,9 @@ struct Batch<'a> {
     role: Role,
     /// For direct range downloads, all responses must identify this revision.
     direct: Option<(&'a str, u64)>,
+    /// A single-file response has a validated Content-Type. Keep the
+    /// demuxer pinned to this offer even when range requests run in parallel.
+    media_suffix: Option<&'static str>,
     shifts: Option<Arc<Shifts>>,
 }
 
@@ -503,12 +506,17 @@ async fn materialize_track(
     stats: &mut Stats,
 ) -> Result<Materialized> {
     let first = track.pieces.first().ok_or(Error::Unsupported)?;
-    let suffix = suffix(&provider::extension(&first.url), track.role)?;
-    for piece in &track.pieces {
-        if self::suffix(&provider::extension(&piece.url), track.role)? != suffix {
-            return Err(Error::Unsupported);
+    let suffix = if let Some(actual) = batch.media_suffix {
+        actual
+    } else {
+        let kind = suffix(&provider::extension(&first.url), track.role)?;
+        for piece in &track.pieces {
+            if suffix(&provider::extension(&piece.url), track.role)? != kind {
+                return Err(Error::Unsupported);
+            }
         }
-    }
+        kind
+    };
     let single = (track.pieces.len() == 1).then_some(suffix);
     let mut path = work.join(format!("{:?}.{suffix}", track.role));
     let mut spool = if single.is_none() && suffix != "vtt" {
@@ -614,6 +622,10 @@ pub(super) async fn materialize(
             }],
             language: None,
         };
+        let media_suffix = initial
+            .as_ref()
+            .map(|f| provider::video_type(&f.response).map(|(_, kind)| kind))
+            .transpose()?;
         let parallel = initial.as_ref().and_then(|f| {
             let r = &f.response;
             let size = r.content_length()?;
@@ -646,6 +658,7 @@ pub(super) async fn materialize(
             meter: &meter,
             role: Role::Video,
             direct,
+            media_suffix,
             shifts: None,
         };
         match materialize_track(&batch, &track, initial, work, stats).await {
@@ -690,6 +703,7 @@ pub(super) async fn materialize(
                 meter: &meter,
                 role: track.role,
                 direct: None,
+                media_suffix: None,
                 shifts: shifts.clone(),
             };
             files.push(materialize_track(&batch, track, None, work, stats).await?);

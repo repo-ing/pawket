@@ -129,6 +129,9 @@ impl Source {
             "m3u8" => "hls",
             "mpd" => "dash",
             "mp4" | "m4v" | "mov" | "mkv" | "webm" | "ts" => "file",
+            // Mirror the public catalogue's explicit, extensionless download
+            // routes. file_revision must still observe a typed video response.
+            "" if self.name() == "anime.nexus" && public_download(self.url.path()) => "file",
             _ => return Err(Error::Offer),
         })
     }
@@ -222,6 +225,22 @@ impl Source {
         String::from_utf8(bytes).map_err(|_| Error::Unsupported)
     }
 }
+fn public_download(path: &str) -> bool {
+    let Some(rest) = path
+        .strip_prefix("/download/")
+        .or_else(|| path.strip_prefix("/downloads/"))
+    else {
+        return false;
+    };
+    rest.rsplit('/').next().is_some_and(|id| !id.contains('.'))
+        && rest.split('/').all(|piece| {
+            (1..=320).contains(&piece.len())
+                && piece
+                    .bytes()
+                    .all(|v| v.is_ascii_alphanumeric() || b"._~-".contains(&v))
+        })
+}
+
 pub(super) fn extension(url: &Url) -> String {
     Path::new(url.path())
         .extension()
@@ -243,27 +262,32 @@ pub(super) fn valid_tag(tag: &str) -> bool {
             .bytes()
             .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
 }
-pub(super) fn file_revision(u: &Url, response: &Response) -> Result<String> {
-    let mime = response
-        .headers()
-        .get("content-type")
+pub(super) fn video_type(response: &Response) -> Result<(String, &'static str)> {
+    let mut values = response.headers().get_all("content-type").iter();
+    let mime = values
+        .next()
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
+        .filter(|_| values.next().is_none())
+        .ok_or(Error::Offer)?
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(
-        mime.as_str(),
-        "video/mp4"
-            | "video/webm"
-            | "video/x-matroska"
-            | "video/quicktime"
-            | "video/mp2t"
-            | "video/x-m4v"
-    ) {
-        return Err(Error::Offer);
+    let suffix = match mime.as_str() {
+        "video/mp4" | "video/quicktime" | "video/x-m4v" => "mp4",
+        "video/webm" | "video/x-matroska" => "mkv",
+        "video/mp2t" => "ts",
+        _ => return Err(Error::Offer),
+    };
+    Ok((mime, suffix))
+}
+pub(super) fn file_revision(u: &Url, response: &Response) -> Result<String> {
+    let (mime, container) = video_type(response)?;
+    match (extension(u).as_str(), container) {
+        ("mp4" | "m4v" | "mov", "mp4") | ("mkv" | "webm", "mkv") | ("ts", "ts") => (),
+        ("", _) if u.host_str() == Some("anime.nexus") && public_download(u.path()) => (),
+        _ => return Err(Error::Offer),
     }
     let size = response.content_length().ok_or(Error::Integrity)?;
     if !(256..=MAX_BYTES).contains(&size) {
@@ -281,6 +305,28 @@ pub(super) fn file_revision(u: &Url, response: &Response) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extensionless_files_are_limited_to_public_catalogue_routes() {
+        for url in [
+            "https://anime.nexus/download/123",
+            "https://anime.nexus/downloads/s2/id-2",
+        ] {
+            assert_eq!(Source::open(url).unwrap().kind().unwrap(), "file");
+        }
+        for url in [
+            "https://example.org/download/123",
+            "https://anime.nexus/downloads/",
+            "https://anime.nexus/downloads//x",
+            "https://anime.nexus/downloads/.hidden",
+            "https://anime.nexus/downloads/test.html",
+            "https://anime.nexus/play/123",
+        ] {
+            assert!(
+                Source::open(url).and_then(|src| src.kind()).is_err(),
+                "{url}"
+            );
+        }
+    }
     #[test]
     fn links_never_switch_provider() {
         for url in [
