@@ -4,4 +4,6 @@ The engine behind [Pawket](https://github.com/repo-ing/pawket): it looks up a li
 
 The `pawket` program wraps it as a local web app, a command line, an MCP server and an HTTP API. See the [guide](https://github.com/repo-ing/pawket/blob/main/docs/GUIDE.md).
 
+[Pawket Episode](../../docs/EPISODES.md) prepares authorized local video and public VOD for editing. Its Rust API and single-request CLI produce verified H.264/AAC MP4 files and optional WebVTT captions.
+
 MIT licensed.

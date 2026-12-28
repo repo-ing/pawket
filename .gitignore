@@ -1,4 +1,5 @@
 /target/
+/graphify-out/
 /downloads/
 /.local/
 *.part
