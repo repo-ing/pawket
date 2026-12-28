@@ -58,6 +58,8 @@ pub enum Error {
     Limit,
     #[error("Media integrity checks failed.")]
     Integrity,
+    #[error("The selected tracks do not share a supported presentation clock.")]
+    Timing,
     #[error("The provider did not honor byte ranges.")]
     RangeIgnored,
     #[error("A transfer failed or was interrupted. Retry with the same cache.")]
@@ -90,6 +92,7 @@ impl Error {
             Self::Changed => "changed",
             Self::Limit => "limit",
             Self::Integrity => "integrity",
+            Self::Timing => "timing",
             Self::RangeIgnored => "range_ignored",
             Self::Network => "network",
             Self::Storage => "storage",
@@ -241,6 +244,21 @@ struct Track {
     /// A manifest identifies the selected track even when a codec omits a language tag.
     language: Option<String>,
 }
+impl Track {
+    fn seconds(&self) -> f64 {
+        self.pieces.iter().map(|piece| piece.seconds).sum()
+    }
+}
+
+// Allow rounded segment ends and codec padding. A longer episode must not
+// turn a multi-second mismatch into an accepted rounding error.
+fn same_duration(actual: f64, expected: f64) -> bool {
+    actual.is_finite()
+        && expected.is_finite()
+        && expected > 0.
+        && (actual - expected).abs() <= (0.1 * expected).min(0.25)
+}
+
 #[derive(Debug, Default)]
 struct Presentation {
     tracks: Tracks,
@@ -405,6 +423,12 @@ async fn execute(q: Request) -> Result<Receipt> {
     if q.revision.as_ref().is_some_and(|s| s != &revision) {
         return Err(Error::Changed);
     }
+    if let Some(audio) = plan.streams.iter().find(|t| t.role == Role::Audio) {
+        let picture = plan.streams.first().ok_or(Error::Unsupported)?;
+        if !same_duration(audio.seconds(), picture.seconds()) {
+            return Err(Error::Timing);
+        }
+    }
     plan.tracks.tidy();
     let mut receipt = Receipt {
         ok: true,
@@ -444,11 +468,7 @@ async fn execute(q: Request) -> Result<Receipt> {
     cache.checked(media::normalize(&files, &q, &movie, &side, &mut stats).await)?;
     stats.conversion_ms = millis(t);
     let t = Instant::now();
-    let expected_seconds = plan
-        .streams
-        .first()
-        .map(|t| t.pieces.iter().map(|s| s.seconds).sum::<f64>());
-    let bytes = media::verify(&movie, expected_seconds).await?;
+    let bytes = media::verify(&movie, &plan.streams).await?;
     let sha = cache::hash_file(&movie).await?;
     if q.expected_sha256.as_ref().is_some_and(|s| s != &sha) {
         return Err(Error::Integrity);

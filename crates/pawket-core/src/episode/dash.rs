@@ -30,7 +30,7 @@ fn duration(raw: &str) -> Result<f64> {
             rest = tail;
         }
     }
-    if !rest.is_empty() || seconds <= 0. {
+    if !rest.is_empty() || raw == "PT" {
         return Err(Error::Unsupported);
     }
     if !seconds.is_finite() || seconds > MAX_SECONDS {
@@ -46,6 +46,65 @@ fn span(text: Option<&str>) -> Result<Option<(u64, u64)>> {
         return Err(Error::Limit);
     }
     Ok(Some((a, b)))
+}
+
+// This importer assembles complete, continuous tracks. It does not insert
+// silence, crop preroll or stretch time. Keep the source ticks for $Time$
+// expansion and require the selected presentation to start at its offset.
+fn intervals(
+    timeline: Element<'_>,
+    scale: u64,
+    offset: u64,
+    length: f64,
+) -> Result<Vec<(u64, u64)>> {
+    if scale == 0 || scale > 1_000_000_000 {
+        return Err(Error::Limit);
+    }
+    let ticks = (length * scale as f64).round().max(1.) as u64;
+    let end = offset.checked_add(ticks).ok_or(Error::Limit)?;
+    let mut entries = timeline
+        .children()
+        .filter(|n| n.has_tag_name("S"))
+        .peekable();
+    let mut spans = Vec::new();
+    let mut t = offset;
+    while let Some(s) = entries.next() {
+        let at = number(s.attribute("t"), if spans.is_empty() { 0 } else { t })?;
+        if at != t {
+            return Err(Error::Timing);
+        }
+        let d = number(s.attribute("d"), 0)?;
+        if d == 0 || d as f64 / scale as f64 > MAX_SECONDS {
+            return Err(Error::Unsupported);
+        }
+        let count = match s.attribute("r") {
+            Some("-1") => {
+                let next = match entries.peek() {
+                    Some(node) => number(Some(node.attribute("t").ok_or(Error::Unsupported)?), 0)?,
+                    None => end,
+                };
+                next.checked_sub(t)
+                    .filter(|n| *n > 0)
+                    .ok_or(Error::Unsupported)?
+                    .div_ceil(d)
+            }
+            raw => number(raw, 0)?.checked_add(1).ok_or(Error::Limit)?,
+        };
+        if count > (MAX_SEGMENTS - spans.len()) as u64 {
+            return Err(Error::Limit);
+        }
+        for _ in 0..count {
+            spans.push((t, d));
+            t = t.checked_add(d).ok_or(Error::Limit)?;
+        }
+    }
+    if spans.is_empty() {
+        return Err(Error::Unsupported);
+    }
+    if !same_duration((t - offset) as f64 / scale as f64, length) {
+        return Err(Error::Timing);
+    }
+    Ok(spans)
 }
 
 struct Choice<'a> {
@@ -224,9 +283,26 @@ impl<'a> Choice<'a> {
             if segs.peek().is_none() {
                 return Err(Error::Unsupported);
             }
-            let segment = length / segs.clone().count() as f64;
-            for s in segs {
-                push(s.attribute("media"), s.attribute("mediaRange"), segment)?
+            let scale = number(l.attribute("timescale"), 1)?;
+            let offset = number(l.attribute("presentationTimeOffset"), 0)?;
+            let count = segs.clone().count();
+            let durations = if let Some(timeline) = only(l, "SegmentTimeline")? {
+                let spans = intervals(timeline, scale, offset, length)?;
+                if spans.len() != count {
+                    return Err(Error::Timing);
+                }
+                spans
+                    .into_iter()
+                    .map(|(_, d)| d as f64 / scale as f64)
+                    .collect::<Vec<_>>()
+            } else {
+                if offset != 0 {
+                    return Err(Error::Timing);
+                }
+                vec![length / count as f64; count]
+            };
+            for (s, seconds) in segs.zip(durations) {
+                push(s.attribute("media"), s.attribute("mediaRange"), seconds)?
             }
         } else if !templates.is_empty() {
             let attr = |key: &str| templates.iter().rev().find_map(|t| t.attribute(key));
@@ -235,9 +311,7 @@ impl<'a> Choice<'a> {
                 return Err(Error::Limit);
             }
             let ticks = (length * scale as f64).round().max(1.) as u64;
-            let end = number(attr("presentationTimeOffset"), 0)?
-                .checked_add(ticks)
-                .ok_or(Error::Limit)?;
+            let offset = number(attr("presentationTimeOffset"), 0)?;
             let mut num = number(attr("startNumber"), 1)?;
             let path = attr("media").ok_or(Error::Unsupported)?;
             if let Some(pattern) = attr("initialization") {
@@ -260,39 +334,13 @@ impl<'a> Choice<'a> {
                 }
             }
             if let Some(timeline) = timeline {
-                let mut entries = timeline
-                    .children()
-                    .filter(|n| n.has_tag_name("S"))
-                    .peekable();
-                if entries.peek().is_none() {
-                    return Err(Error::Unsupported);
-                }
-                let mut t = 0u64;
-                while let Some(s) = entries.next() {
-                    t = number(s.attribute("t"), t)?;
-                    let d = number(s.attribute("d"), 0)?;
-                    if d == 0 || d as f64 / scale as f64 > MAX_SECONDS {
-                        return Err(Error::Unsupported);
-                    }
-                    let count = match s.attribute("r") {
-                        Some("-1") => {
-                            let next = number(entries.peek().and_then(|n| n.attribute("t")), end)?;
-                            next.checked_sub(t)
-                                .filter(|n| *n > 0)
-                                .ok_or(Error::Unsupported)?
-                                .div_ceil(d)
-                        }
-                        raw => number(raw, 0)?.checked_add(1).ok_or(Error::Limit)?,
-                    };
-                    if count > MAX_SEGMENTS as u64 {
-                        return Err(Error::Limit);
-                    }
-                    for _ in 0..count {
-                        segment(t, d)?;
-                        t = t.checked_add(d).ok_or(Error::Limit)?;
-                    }
+                for (time, d) in intervals(timeline, scale, offset, length)? {
+                    segment(time, d)?;
                 }
             } else {
+                if offset != 0 {
+                    return Err(Error::Timing);
+                }
                 let d = number(attr("duration"), 0)?;
                 if d == 0 {
                     return Err(Error::Unsupported);
@@ -351,12 +399,28 @@ pub(super) fn parse(src: &Source, q: &Request, text: &str) -> Result<Presentatio
         }
     }
     let period = only(mpd, "Period")?.ok_or(Error::Unsupported)?;
+    if period
+        .attribute("start")
+        .map(duration)
+        .transpose()?
+        .is_some_and(|t| t != 0.)
+    {
+        return Err(Error::Timing);
+    }
     let length = duration(
         period
             .attribute("duration")
             .or_else(|| mpd.attribute("mediaPresentationDuration"))
             .ok_or(Error::Unsupported)?,
     )?;
+    if length <= 0. {
+        return Err(Error::Unsupported);
+    }
+    if let Some(declared) = mpd.attribute("mediaPresentationDuration") {
+        if !same_duration(length, duration(declared)?) {
+            return Err(Error::Timing);
+        }
+    }
     let mut p = Presentation::default();
     let mut choices = vec![];
     for set in period
@@ -420,6 +484,41 @@ mod tests {
         let q = serde_json::from_str(r#"{"source":"ignored","action":"inspect"}"#).unwrap();
         parse(&src, &q, xml)
     }
+    #[test]
+    fn preserve_offset_clock_and_refuse_unmapped_starts_gaps_and_tails() {
+        let xml = r#"<MPD mediaPresentationDuration="PT4S"><Period start="PT0S">
+          <AdaptationSet contentType="video"><Representation id="v">
+          <SegmentTemplate timescale="10" presentationTimeOffset="30" media="v-$Time$.m4s">
+            <SegmentTimeline><S t="30" d="20"/><S t="50" d="20"/></SegmentTimeline>
+          </SegmentTemplate>
+          </Representation></AdaptationSet></Period></MPD>"#;
+        let p = read(xml).unwrap();
+        assert_eq!(p.streams[0].pieces[1].url.path(), "/v-50.m4s");
+        assert_eq!(p.streams[0].seconds(), 4.);
+        for invalid in [
+            xml.replace("presentationTimeOffset=\"30\"", ""),
+            xml.replace("t=\"50\"", "t=\"49\""),
+            xml.replace("t=\"50\"", "t=\"51\""),
+            xml.replace("PT4S", "PT7S"),
+            xml.replace("PT0S", "PT3S"),
+        ] {
+            assert_eq!(read(&invalid).unwrap_err(), Error::Timing);
+        }
+        let list = xml.replace("SegmentTemplate", "SegmentList").replace(
+            "</SegmentList>",
+            r#"<SegmentURL media="a.m4s"/><SegmentURL media="b.m4s"/></SegmentList>"#,
+        );
+        assert_eq!(read(&list).unwrap().streams[0].seconds(), 4.);
+        assert_eq!(
+            read(&list.replace(r#"<SegmentURL media="b.m4s"/>"#, "")).unwrap_err(),
+            Error::Timing
+        );
+        assert_eq!(
+            read(&list.replace("t=\"30\"", "t=\"31\"")).unwrap_err(),
+            Error::Timing
+        );
+    }
+
     #[test]
     fn timeline_expansion_and_codec_fallback() {
         let xml = r#"<MPD mediaPresentationDuration="PT4S"><Period><AdaptationSet contentType="video">

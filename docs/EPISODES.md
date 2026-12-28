@@ -41,7 +41,7 @@ Send one UTF-8 object on stdin, at most 16 KiB. Unknown keys fail. Stdout contai
 
 Both actions return `ok`, `provider` (`local`, `https`, `anime.nexus`), `kind` (`file`, `hls`, `dash`), `revision`, `tracks` and `deferred`. The track summary lists `audio`, `subtitles`, `heights` and `codecs`. A manifest can omit track information. A remote file inspection checks response headers, leaves the body unsaved and reports `deferred: true` until acquisition probes its streams.
 
-Acquisition adds `movie`, `bytes`, `sha256`, optional `subtitles`, and `stats`. Paths are absolute. The editor can open `movie.mp4` and associate `subtitles.vtt` directly. The MP4 contains one H.264 4:2:0 video and AAC audio when present. Compatible streams copy through. When encoding video, macOS tries VideoToolbox and falls back to libx264 if unavailable. AAC-compatible input is preserved. Opus is converted to AAC. Full decode, reported video duration against the selected presentation where available, and the optional digest check run before publication.
+Acquisition adds `movie`, `bytes`, `sha256`, optional `subtitles`, and `stats`. Paths are absolute. The editor can open `movie.mp4` and associate `subtitles.vtt` directly. The MP4 contains one H.264 4:2:0 video and AAC audio when present. Compatible streams copy through. When encoding video, macOS tries VideoToolbox and falls back to libx264 if unavailable. AAC-compatible input is preserved. Opus is converted to AAC. Pawket fully decodes the result and verifies the optional digest before publication. For VOD, it compares the picture and separately declared audio durations against their own manifest tracks. Their lengths may differ by up to 250 ms or 10% of the run time, whichever is smaller. Separate output tracks must start within 100 ms of each other.
 
 `stats` reports `parts`, `cacheHits`, `cachedBytes`, `transferredBytes`, `resumed`, `peakParallel`, `transportMs`, `conversionMs`, `verifyMs`, `elapsedMs`, `videoMode`, `audioMode` and `fallback`. Bytes count accepted media objects, excluding protocol overhead and discarded attempts. Parallelism counts active part jobs, including local reads and cache checks. A fallback can be a compatible rendition, a single-stream retry after a range refusal, or a software encoder retry.
 
@@ -52,6 +52,7 @@ Acquisition adds `movie`, `bytes`, `sha256`, optional `subtitles`, and `stats`. 
 | `changed` | Inspect again and review the new source revision. |
 | `selection` | Pick an available track or resolution. |
 | `network`, `timeout`, `busy`, `cancelled` | Retry later with the same destination, revision and cache. |
+| `timing` | Choose continuous tracks on a common clock. An unsupported offset, a gap or a mismatched length prevents import. |
 | `integrity`, `range_ignored` | Check the source and expected digest. No output was approved. |
 | `exists`, `storage` | Choose a new destination or check disk space and permissions. |
 | `invalid`, `live`, `unsupported`, `limit`, `codec` | Check the request, VOD profile and local codec tools. |
@@ -90,7 +91,7 @@ python3 benchmarks/episode.py --fixture-binary target/debug/pawket-episode --rou
 python3 benchmarks/episode_recovery.py
 ```
 
-The harness verifies decoded frame count, duration, audio test frequencies, subtitle timing, output digests and cache repair. It compares the decoded frame hashes of both halves of TS and fragmented MP4 presentations with a repeated two-second source after a clock reset. It checks a separate audio rendition against the video timeline and a single-file DASH SegmentList with byte ranges. It simulates a failed segment, a lying range server, a corrupted range response, protected media, denied requests and foreign origins. It checks that a refused job does not publish a destination.
+The harness verifies decoded frame count, duration, audio test frequencies, subtitle timing, output digests and cache repair. A complete video paired with a truncated audio rendition or a disjoint DASH clock must be refused. DASH timelines start at their declared presentation offset and must be contiguous. The single period starts at zero. Explicit starts that would require inserting silence or trimming a track are unsupported. It compares the decoded frame hashes of both halves of TS and fragmented MP4 presentations with a repeated two-second source after a clock reset. It checks a separate audio rendition against the video timeline and a single-file DASH SegmentList with byte ranges. It simulates a failed segment, a lying range server, a corrupted range response, protected media, denied requests and foreign origins. It checks that a refused job does not publish a destination.
 
 The following measurements used an 8-core Apple M3 with 16 GB, a release build with LTO disabled, and FFmpeg 9.0.2. Each timing column is a separate run. Each value is the median of three fresh-cache acquisitions of generated four-second 1920×1080 footage at 24 fps, including verification. The separate initial inspection request, fixture generation and Python assertions are excluded.
 

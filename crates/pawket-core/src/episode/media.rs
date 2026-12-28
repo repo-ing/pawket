@@ -26,6 +26,7 @@ struct Stream {
     #[serde(default)]
     codec_name: String,
     codec_tag_string: Option<String>,
+    start_time: Option<String>,
     duration: Option<String>,
     pix_fmt: Option<String>,
     width: Option<u32>,
@@ -209,7 +210,7 @@ async fn probe(path: &Path) -> Result<Probe> {
         .await
         .map_err(|_| Error::Storage)??;
     let mut c = command("ffprobe");
-    c.args(["-show_entries","stream=index,codec_name,codec_type,codec_tag_string,duration,pix_fmt,width,height:stream_tags=language:stream_disposition=attached_pic,default:format=duration","-of","json"]);
+    c.args(["-show_entries","stream=index,codec_name,codec_type,codec_tag_string,start_time,duration,pix_fmt,width,height:stream_tags=language:stream_disposition=attached_pic,default:format=duration","-of","json"]);
     input(&mut c, path, false)?;
     let mut proc = c.stdout(Stdio::piped()).spawn().map_err(|_| Error::Codec)?;
     let mut bytes = Vec::new();
@@ -435,19 +436,36 @@ pub(super) async fn normalize(
 
 /// Force the complete result through a decoder. Hashing alone proves repeatability,
 /// not whether a segment assembled into a valid movie.
-pub(super) async fn verify(path: &Path, expected_seconds: Option<f64>) -> Result<u64> {
+pub(super) async fn verify(path: &Path, tracks: &[Track]) -> Result<u64> {
     let out = probe(path).await?;
     let video = out.video(None)?;
-    if let Some(expected) = expected_seconds {
-        let actual = video
+    for track in tracks {
+        let stream = match track.role {
+            Role::Video => video,
+            Role::Audio => out.stream("audio", None, None)?.ok_or(Error::Integrity)?,
+            Role::Subtitle => continue,
+        };
+        // Validate the actual stream, never the format duration. An intact
+        // picture can conceal a missing tail in a separate audio rendition.
+        let actual = stream
             .duration
             .as_ref()
             .and_then(|s| s.parse::<f64>().ok())
-            .or_else(|| out.seconds())
             .ok_or(Error::Integrity)?;
-        // Segment clocks are rounded. A valid but truncated presentation must fail.
-        if !actual.is_finite() || (actual - expected).abs() > 0.25 + 0.001 * expected {
+        if !same_duration(actual, track.seconds()) {
             return Err(Error::Integrity);
+        }
+        if track.role == Role::Audio {
+            let start = |s: &Stream| {
+                s.start_time
+                    .as_ref()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or(Error::Timing)
+            };
+            if (start(video)? - start(stream)?).abs() > 0.1 {
+                return Err(Error::Timing);
+            }
         }
     }
     if !video.editable()

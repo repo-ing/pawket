@@ -224,6 +224,21 @@ def local(d, rounds):
     short = Path("short.m3u8").resolve()
     short.write_text("#EXTM3U\n#EXTINF:4,\ntransport0.ts\n#EXT-X-ENDLIST\n")
     d.save(short, error="integrity")
+    # The picture is intact. One playable AAC segment accounts for only
+    # the first second, despite claiming to cover the complete rendition.
+    truncated = Path("audio-truncated.m3u8").resolve()
+    truncated.write_text('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI="en-init.mp4"\n'
+                         '#EXTINF:4,\nen0.m4s\n#EXT-X-ENDLIST\n')
+    wrong_sound = Path("bad-sound.m3u8").resolve()
+    wrong_sound.write_text(Path("main.m3u8").read_text().replace('URI="en.m3u8"', 'URI="audio-truncated.m3u8"'))
+    d.save(wrong_sound, audio="en", error="integrity")
+    truncated.write_text(truncated.read_text().replace("EXTINF:4", "EXTINF:1"))
+    d.request(wrong_sound, audio="en", error="timing")
+    # Moving just the first picture timestamp is never a legal way to
+    # shorten the presentation. Both rendition clocks must be preserved.
+    shifted = Path("shifted.mpd").resolve()
+    shifted.write_text(Path("show.mpd").read_text().replace('<S t="0"', '<S t="36789"', 1))
+    d.request(shifted, error="timing")
     Path("child").mkdir()
     Path("child/link.ts").symlink_to(Path("transport0.ts").resolve())
     for link in ("../transport0.ts", "link.ts", "https://example.com/file.ts"):
