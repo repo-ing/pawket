@@ -14,7 +14,7 @@ python3 benchmarks/episode.py
 
 The production binary reports `{"format":"pawket.episode/1","fixture":false}`. Editors should check both fields before use. The demo needs no provider account.
 
-For a file you are authorized to edit, replace the paths below. The parent directory of `out` must already exist. Pawket will create the final directory exclusively.
+For a file you are authorized to edit, replace the paths below. The parent directory of `out` must already exist. Pawket locks the destination during transfer. On macOS, it publishes the verified movie and captions together with one exclusive directory rename.
 
 ```sh
 printf '%s\n' '{"action":"inspect","authorized":true,"source":"/absolute/path/episode.mkv"}' | target/release/pawket-episode
@@ -51,7 +51,7 @@ Acquisition adds `movie`, `bytes`, `sha256`, optional `subtitles`, and `stats`. 
 | `permission`, `blocked`, `restricted`, `protected` | Stop. Do not substitute a different host or extraction method. |
 | `changed` | Inspect again and review the new source revision. |
 | `selection` | Pick an available track or resolution. |
-| `network`, `timeout`, `busy` | Retry later with the same revision and cache. |
+| `network`, `timeout`, `busy`, `cancelled` | Retry later with the same destination, revision and cache. |
 | `integrity`, `range_ignored` | Check the source and expected digest. No output was approved. |
 | `exists`, `storage` | Choose a new destination or check disk space and permissions. |
 | `invalid`, `live`, `unsupported`, `limit`, `codec` | Check the request, VOD profile and local codec tools. |
@@ -65,11 +65,17 @@ The Anime Nexus adapter accepts explicit, authorized public media offers on `ani
 | Input | Supported profile |
 | --- | --- |
 | Direct | MP4, M4V, MOV, MKV, WebM and MPEG-TS. Remote files need a matching video MIME type and length. |
-| HLS | Complete VOD playlists with ENDLIST, master and audio/subtitle groups, byte ranges, MPEG-TS, single-init fragmented MP4, AAC and WebVTT. A change of initialization, a discontinuity or a live playlist is rejected. |
+| HLS | Complete VOD playlists with ENDLIST, master and audio/subtitle groups, byte ranges, MPEG-TS, fragmented MP4, AAC and WebVTT. Compatible TS and fragmented MP4 clock resets use Pawket’s native timestamp repair. |
 | DASH | Static single-period MPD, nested BaseURL, SegmentList, SegmentTemplate, SegmentTimeline, Number/Time substitutions and bounded repeats. No SegmentBase index walk, dynamic presentation, external XML references or multi-period clock reset. |
 | Protection | No license, key, extraction or decryption path. Reject protected manifests and recognized MP4, Matroska and MPEG-TS protection markers. A late protection finding rolls back parts written by the job. |
 
+For HLS discontinuities the video clock leads. Separate audio must declare the same runs. Each MPEG-TS packet identifier receives a constant continuity-counter offset for the run. A gap within that run remains visible to the decoder. A changed MP4 initialization must describe the same tracks. The repair path buffers a single segment of at most 16 MiB. Incompatible track changes, missing audio runs, more than 128 resets, and subtitle selection across a reset fail closed.
+
 Use a separate cache directory owned by the editor. Source revisions bind the URL or path to the top-level manifest, local file digest, or remote file headers including total size and validators. A revision alone does not certify every referenced byte. Segments are hashed and saved with atomic cache records. A hit requires a fresh digest and a matching local file stamp or a revalidated strong ETag. Range downloads require a strong remote ETag and matching Content-Range. A large direct file can resume in 8 MiB parts when the server offers byte ranges. A server without validators requires a fresh body on subsequent requests. An interrupted job with a persistent cache resumes from verified completed parts. The digest of the completed MP4 is the final check available to an editor with an independent reference.
+
+Without a persistent cache, Pawket copies completed media segments into the assembled track in source order, verifies each digest again during assembly and releases each temporary part. At most eight unassembled media parts are pending. Text has its own 8 MiB aggregate limit. Persistent mode keeps completed objects for retry. The output and assembled tracks still require disk space.
+
+SIGINT, SIGTERM and SIGHUP cancel a Unix CLI job and close its staged files. A hard kill can leave a private workspace. Retrying the same destination checks its owner marker and takes the released OS lock before reclaiming that workspace. A live owner returns `busy`. Another process cannot publish over a directory that appeared while a job was running. A persistent cache has its own revision lock. Interrupted records are validated before reuse.
 
 Each job is bounded to 4 GiB of accepted input, 4 GiB of output, 4 hours of footage, 16,384 total parts, 8 concurrent part jobs, 2 MiB per manifest and 8 MiB of text captions. Inspection times out after 120 seconds and acquisition after two hours. Allow disk space for cached data, assembled tracks and output. The caller manages retention across revisions.
 
@@ -81,9 +87,10 @@ Build the test binary separately. It rewrites allowed HTTPS requests to the loop
 cargo test --locked -p pawket-core
 cargo build --locked -p pawket-core --bin pawket-episode --features bench-fixtures
 python3 benchmarks/episode.py --fixture-binary target/debug/pawket-episode --rounds 3 --hd
+python3 benchmarks/episode_recovery.py
 ```
 
-The harness verifies decoded frame count, duration, audio test frequencies, subtitle timing, output digests and cache repair. It simulates a failed segment, a lying range server, a corrupted range response, protected media, denied requests and foreign origins. It checks that a refused job does not publish a destination.
+The harness verifies decoded frame count, duration, audio test frequencies, subtitle timing, output digests and cache repair. It compares the decoded frame hashes of both halves of TS and fragmented MP4 presentations with a repeated two-second source after a clock reset. It checks a separate audio rendition against the video timeline and a single-file DASH SegmentList with byte ranges. It simulates a failed segment, a lying range server, a corrupted range response, protected media, denied requests and foreign origins. It checks that a refused job does not publish a destination.
 
 The following measurements used an 8-core Apple M3 with 16 GB, a release build with LTO disabled, and FFmpeg 9.0.2. Each timing column is a separate run. Each value is the median of three fresh-cache acquisitions of generated four-second 1920×1080 footage at 24 fps, including verification. The separate initial inspection request, fixture generation and Python assertions are excluded.
 
@@ -97,4 +104,12 @@ The following measurements used an 8-core Apple M3 with 16 GB, a release build w
 | AV1/Opus WebM to H.264/AAC via VideoToolbox | 1,209 ms | 982 ms |
 | HEVC/AAC to H.264/AAC via VideoToolbox | 1,259 ms | 963 ms |
 
-The expanded test suite passed 106 requests. The loopback transport test observed six simultaneous responses and resumed with four of thirteen parts cached. These short generated samples do not measure Internet bandwidth, real episode quality, thermal behavior over a season or M4 performance.
+These paired timing runs preceded the spool and discontinuity changes. The earlier three-round suite passed 106 requests. The final single-round 1080p verification passed 85 requests, including the additional reset and single-file DASH cases. Its loopback transport test observed six concurrent responses and resumed with four of thirteen parts cached.
+
+### Cancellation and resource checks
+
+The recovery harness generates a 24-minute, 160×90 HLS presentation at 24 fps. It suspends one acquisition, confirms competing writers cannot claim its destination or persistent cache, then requests cancellation. It force-kills a retry during assembly and checks that the next attempt reclaims only its own working area. Finally it checks all 34,560 frames, duration, and the SHA-256 against a second acquisition with no persistent cache.
+
+Two runs processed 145 objects totaling about 19.2 MB each. The retries reused eight and seven completed parts, respectively. Both transient jobs showed a sampled peak of three completed parts awaiting assembly. The two transient acquisitions took 2.32 s and 4.91 s, with `wait4` reporting 21.20 MiB and 22.42 MiB maximum RSS for the observed job. The sampler checks pending parts every 5 ms and can miss short peaks. Process high-water marks do not establish aggregate simultaneous usage of all codec processes.
+
+These generated samples do not measure Internet bandwidth, sustained 1080p episode performance, real episode quality, thermal behavior over a season or M4 performance.
